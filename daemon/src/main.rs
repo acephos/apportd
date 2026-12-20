@@ -1,0 +1,312 @@
+//! apportd-server: ultra-low-latency dual-monitor deck control daemon.
+//!
+//! Listens on Tailscale (THE-COMPUTER:7668) + loopback (127.0.0.1:7668).
+//! - HTTP `GET /apportd.apk` (or `/`) serves the signed Android APK.
+//! - Persistent `APPORT1` TCP_NODELAY clients send `L <look>\n` (~10 bytes) to
+//!   switch walls on both omace and acephos in <1 frame via link.py (127.0.0.1:7669).
+
+use std::env;
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+const VALID_LOOKS: &[&str] = &[
+    "calm", "eyes", "ribbons", "clockwork", "prism", "mercury", "tectonic", "synapse",
+];
+
+struct State {
+    look: Mutex<String>,
+    clients: Mutex<Vec<TcpStream>>,
+    wall_tx: Sender<String>,
+    persist_tx: Sender<String>,
+    apk_path: PathBuf,
+}
+
+fn home_dir() -> PathBuf {
+    PathBuf::from(env::var("HOME").unwrap_or_else(|_| "/home/acephos".into()))
+}
+
+fn read_initial_look(conf_path: &PathBuf) -> String {
+    if let Ok(raw) = fs::read_to_string(conf_path)
+        && let Some(idx) = raw.find("\"look\"")
+    {
+        let rest = &raw[idx + 6..];
+        if let Some(colon) = rest.find(':') {
+            let after = rest[colon + 1..].trim_start();
+            if let Some(stripped) = after.strip_prefix('"')
+                && let Some(end) = stripped.find('"')
+            {
+                let candidate = &stripped[..end];
+                if VALID_LOOKS.contains(&candidate) {
+                    return candidate.to_string();
+                }
+            }
+        }
+    }
+    "ribbons".into()
+}
+
+fn persist_look(conf_path: &PathBuf, look: &str) {
+    let raw = match fs::read_to_string(conf_path) {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let updated = if let Some(idx) = raw.find("\"look\"") {
+        let head = &raw[..idx + 6];
+        let rest = &raw[idx + 6..];
+        if let Some(colon) = rest.find(':') {
+            let after = &rest[colon + 1..];
+            let trimmed_offset = after.len() - after.trim_start().len();
+            let val_part = &after[trimmed_offset..];
+            if let Some(stripped) = val_part.strip_prefix('"')
+                && let Some(end) = stripped.find('"')
+            {
+                let tail = &stripped[end + 1..];
+                format!("{head}:\"{look}\"{tail}")
+            } else {
+                raw
+            }
+        } else {
+            raw
+        }
+    } else if let Some(brace) = raw.rfind('}') {
+        let prefix = raw[..brace].trim_end();
+        let comma = if prefix.ends_with('{') { "" } else { "," };
+        format!("{prefix}{comma}\"look\":\"{look}\"}}")
+    } else {
+        raw
+    };
+    let tmp = conf_path.with_extension("json.tmp");
+    if fs::write(&tmp, updated).is_ok() {
+        let _ = fs::rename(&tmp, conf_path);
+    }
+}
+
+/// Holds a persistent TCP_NODELAY connection to link.py's local control port (127.0.0.1:7669).
+fn run_wall_bridge(rx: mpsc::Receiver<String>) {
+    let mut conn: Option<TcpStream> = None;
+    for look in rx {
+        let payload = format!("L {look}\n");
+        let mut sent = false;
+        for _ in 0..2 {
+            if conn.is_none() {
+                if let Ok(s) = TcpStream::connect_timeout(
+                    &"127.0.0.1:7669".parse().unwrap(),
+                    Duration::from_millis(250),
+                ) {
+                    let _ = s.set_nodelay(true);
+                    let _ = s.set_write_timeout(Some(Duration::from_millis(300)));
+                    conn = Some(s);
+                }
+            }
+            if let Some(ref mut s) = conn {
+                if s.write_all(payload.as_bytes()).is_ok() {
+                    sent = true;
+                    break;
+                } else {
+                    conn = None;
+                }
+            }
+        }
+        if !sent {
+            // link.py may be restarting; wall.json persistence will still pick it up.
+        }
+    }
+}
+
+fn broadcast(state: &State, line: &[u8]) {
+    let mut guard = state.clients.lock().unwrap();
+    guard.retain_mut(|c| c.write_all(line).is_ok());
+}
+
+fn set_look(state: &State, look: &str) {
+    if !VALID_LOOKS.contains(&look) {
+        return;
+    }
+    {
+        let mut cur = state.look.lock().unwrap();
+        *cur = look.to_string();
+    }
+    let _ = state.wall_tx.send(look.to_string());
+    let _ = state.persist_tx.send(look.to_string());
+    let msg = format!("L {look}\n");
+    broadcast(state, msg.as_bytes());
+}
+
+fn serve_http(mut stream: TcpStream, first_line: String, state: &State) {
+    // Drain request headers quickly
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut h = String::new();
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    for _ in 0..48 {
+        h.clear();
+        match reader.read_line(&mut h) {
+            Ok(0) | Err(_) => break,
+            Ok(_) if h == "\r\n" || h == "\n" => break,
+            _ => {}
+        }
+    }
+
+    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+    let head_only = first_line.starts_with("HEAD ");
+    if path == "/health" {
+        let look = state.look.lock().unwrap().clone();
+        let body = format!("{{\"ok\":true,\"look\":\"{look}\"}}\n");
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            if head_only { "" } else { &body }
+        );
+        let _ = stream.write_all(resp.as_bytes());
+        return;
+    }
+
+    if path == "/" || path.starts_with("/apportd.apk") {
+        match File::open(&state.apk_path) {
+            Ok(mut file) => {
+                let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.android.package-archive\r\nContent-Disposition: attachment; filename=\"apportd.apk\"\r\nContent-Length: {len}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+                );
+                if stream.write_all(header.as_bytes()).is_ok() && !head_only {
+                    let mut buf = [0u8; 65536];
+                    while let Ok(n) = file.read(&mut buf) {
+                        if n == 0 || stream.write_all(&buf[..n]).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                let body = "apportd.apk not built yet\n";
+                let resp = format!(
+                    "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    if head_only { "" } else { body }
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        }
+        return;
+    }
+
+    let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let _ = stream.write_all(resp.as_bytes());
+}
+
+fn handle_client(stream: TcpStream, state: Arc<State>) {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(4)));
+
+    let mut peek_buf = [0u8; 5];
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(80)));
+    let peeked = stream.peek(&mut peek_buf).unwrap_or(0);
+    if peeked >= 4 && (&peek_buf[..4] == b"GET " || &peek_buf[..5] == b"HEAD ") {
+        let mut reader = BufReader::new(match stream.try_clone() {
+            Ok(s) => s,
+            Err(_) => return,
+        });
+        let mut first_line = String::new();
+        if reader.read_line(&mut first_line).is_ok() {
+            serve_http(stream, first_line, &state);
+        }
+        return;
+    }
+
+    // Persistent APPORT1 deck client!
+    let _ = stream.set_read_timeout(None);
+    let writer = match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    {
+        let mut w = match writer.try_clone() {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        let cur = state.look.lock().unwrap().clone();
+        let _ = w.write_all(format!("L {cur}\n").as_bytes());
+    }
+    state.clients.lock().unwrap().push(writer);
+
+    let mut reader = BufReader::new(match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    });
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let cmd = line.trim();
+                if let Some(look) = cmd.strip_prefix("L ").or_else(|| cmd.strip_prefix("look ")) {
+                    set_look(&state, look.trim());
+                } else if cmd == "S" || cmd == "status" {
+                    let cur = state.look.lock().unwrap().clone();
+                    let _ = (&stream).write_all(format!("L {cur}\n").as_bytes());
+                } else if cmd == "P" || cmd == "ping" {
+                    let _ = (&stream).write_all(b"P\n");
+                }
+            }
+        }
+    }
+    let _ = stream.shutdown(Shutdown::Both);
+}
+
+fn spawn_listener(addr: String, state: Arc<State>) {
+    thread::spawn(move || loop {
+        match TcpListener::bind(&addr) {
+            Ok(listener) => {
+                eprintln!("apportd-server listening on {addr}");
+                for stream in listener.incoming().flatten() {
+                    let st = Arc::clone(&state);
+                    thread::spawn(move || handle_client(stream, st));
+                }
+            }
+            Err(e) => {
+                eprintln!("apportd-server bind {addr} failed: {e}, retrying...");
+                thread::sleep(Duration::from_secs(2));
+            }
+        }
+    });
+}
+
+fn main() -> io::Result<()> {
+    let home = home_dir();
+    let conf_path = home.join(".config/omarchy/wall.json");
+    let apk_path = home.join(".local/share/apportd/apportd.apk");
+    let initial_look = read_initial_look(&conf_path);
+
+    let (wall_tx, wall_rx) = mpsc::channel::<String>();
+    let (persist_tx, persist_rx) = mpsc::channel::<String>();
+
+    thread::spawn(move || run_wall_bridge(wall_rx));
+    let conf_for_thread = conf_path.clone();
+    thread::spawn(move || {
+        for look in persist_rx {
+            persist_look(&conf_for_thread, &look);
+        }
+    });
+
+    let state = Arc::new(State {
+        look: Mutex::new(initial_look),
+        clients: Mutex::new(Vec::new()),
+        wall_tx,
+        persist_tx,
+        apk_path,
+    });
+
+    let bind_ts = env::var("APPORTD_BIND").unwrap_or_else(|_| "THE-COMPUTER:7668".into());
+    spawn_listener(bind_ts, Arc::clone(&state));
+    spawn_listener("127.0.0.1:7668".into(), Arc::clone(&state));
+
+    loop {
+        thread::sleep(Duration::from_secs(3600));
+    }
+}

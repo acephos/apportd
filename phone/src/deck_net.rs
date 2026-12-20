@@ -1,0 +1,122 @@
+//! Persistent `APPORT1` TCP_NODELAY client for sub-millisecond dual-monitor wall switching.
+
+use rune::Waker;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
+
+pub const PORT: u16 = 7668;
+
+pub enum DeckNews {
+    Look(String, Option<u16>),
+    Online,
+    Offline,
+}
+
+pub fn run(host: String, commands: Receiver<String>, news: Sender<DeckNews>, wake: Waker) {
+    let mut wait = Duration::ZERO;
+    let mut pending: Option<String> = None;
+    loop {
+        if pending.is_none() {
+            match commands.recv_timeout(wait) {
+                Ok(cmd) => pending = Some(cmd),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+        if let Ok(stream) = connect(&host) {
+            wait = Duration::ZERO;
+            let _ = news.send(DeckNews::Online);
+            wake();
+            talk(stream, pending.take(), &commands, &news, &wake);
+        }
+        wait = if wait.is_zero() {
+            Duration::from_millis(250)
+        } else {
+            (wait * 2).min(Duration::from_secs(5))
+        };
+        if news.send(DeckNews::Offline).is_err() {
+            return;
+        }
+        wake();
+    }
+}
+
+fn connect(host: &str) -> std::io::Result<TcpStream> {
+    let clean = host.split(':').next().unwrap_or(host);
+    let full = format!("{clean}:{PORT}");
+    let to = full.to_socket_addrs()?.next().ok_or(std::io::ErrorKind::NotFound)?;
+    let stream = TcpStream::connect_timeout(&to, Duration::from_secs(3))?;
+    stream.set_nodelay(true)?;
+    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+    Ok(stream)
+}
+
+fn talk(
+    mut stream: TcpStream,
+    first: Option<String>,
+    commands: &Receiver<String>,
+    news: &Sender<DeckNews>,
+    wake: &Waker,
+) {
+    let Ok(reading) = stream.try_clone() else { return };
+    let (sent_at_tx, sent_at_rx) = std::sync::mpsc::channel::<Instant>();
+    let (news_r, wake_r) = (news.clone(), wake.clone());
+    let reader = std::thread::spawn(move || {
+        let mut r = BufReader::new(reading);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let Ok(n) = r.read_line(&mut line) else { break };
+            if n == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            if let Some(look) = trimmed.strip_prefix("L ") {
+                let rtt = sent_at_rx
+                    .try_recv()
+                    .ok()
+                    .map(|t0| t0.elapsed().as_millis().min(9999) as u16);
+                if news_r.send(DeckNews::Look(look.to_owned(), rtt)).is_err() {
+                    break;
+                }
+                wake_r();
+            }
+        }
+    });
+
+    // Immediately query live look (and send any queued tap).
+    if stream.write_all(b"S\n").is_err() {
+        let _ = stream.shutdown(Shutdown::Both);
+        let _ = reader.join();
+        return;
+    }
+    if let Some(cmd) = first {
+        let _ = sent_at_tx.send(Instant::now());
+        if stream.write_all(format!("{cmd}\n").as_bytes()).is_err() {
+            let _ = stream.shutdown(Shutdown::Both);
+            let _ = reader.join();
+            return;
+        }
+    }
+
+    loop {
+        match commands.recv_timeout(Duration::from_secs(20)) {
+            Ok(cmd) => {
+                let _ = sent_at_tx.send(Instant::now());
+                if stream.write_all(format!("{cmd}\n").as_bytes()).is_err() {
+                    break;
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if stream.write_all(b"P\n").is_err() {
+                    break;
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let _ = stream.shutdown(Shutdown::Both);
+    let _ = reader.join();
+}
