@@ -32,7 +32,8 @@ const DEFAULT_HOST: &str = "THE-COMPUTER";
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum Route {
     #[default]
-    Deck,
+    Home,
+    Wall,
     Doom,
     Host,
 }
@@ -127,7 +128,7 @@ impl Default for Remote {
     fn default() -> Self {
         let host = saved_address().unwrap_or_else(|| DEFAULT_HOST.to_owned());
         Self {
-            route: Route::Deck,
+            route: Route::Home,
             deck: DeckState::new(host),
             status: Status::default(), online: false, tried: false, out: None, inbox: None, wake: None,
             asking: false, own_address: false, choosing: false, editing: false, picked: None, layouts: load_layouts(), last: HashMap::new(),
@@ -413,7 +414,8 @@ fn view(s: &Remote, cx: &mut Cx<Remote>) -> El {
     let ([top, right, bottom, left], (width, height)) = (cx.safe_area(), cx.window_size());
     let (w, h) = (width - left - right - ui::EDGE * 2.0, height - top - bottom - ui::EDGE * 1.5);
     let (name, page) = match s.route {
-        Route::Deck => ("deck", deck::view(s, w, h)),
+        Route::Home => ("home", deck::home_view(s, w, h)),
+        Route::Wall => ("wall", deck::wall_view(s, w, h)),
         Route::Host => ("host", deck::host_sheet(s, w, h)),
         Route::Doom => {
             if let Some(page) = &s.page { ("sign in", accounts::sign_in(s, page, w, h, (cx.keyboard_inset() - bottom).max(0.0))) }
@@ -533,9 +535,9 @@ fn on_key(s: &mut Remote, event: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if event.key != Key::Escape { return false; }
     match s.route {
-        Route::Deck => false,
-        Route::Host => {
-            s.route = Route::Deck;
+        Route::Home => false,
+        Route::Wall | Route::Host => {
+            s.route = Route::Home;
             tx.instant();
             true
         }
@@ -548,8 +550,8 @@ fn on_key(s: &mut Remote, event: &KeyEvent, tx: &mut Tx) -> bool {
             else if s.status.viewing > 0 { s.tap("view", tx); }
             else if s.status.thread { s.tap("back", tx); }
             else {
-                // Top level of Doom -> return smoothly back to the apportd Deck!
-                s.route = Route::Deck;
+                // Top level of Doom -> return smoothly back to the apportd Stream Deck home!
+                s.route = Route::Home;
                 tx.instant();
             }
             true

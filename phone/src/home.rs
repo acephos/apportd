@@ -194,7 +194,7 @@ pub fn view(s: &Remote, w: f32, h: f32) -> El {
         let extra = if can_edit { 3.0 } else { 2.0 };
         let sw_w = w - extra * (52.0 + GAP);
         row().gap(GAP)
-            .child(glyph(s, "to_deck", "Back to apportd", &icons::LEFT, (52.0, 52.0), |s, tx| { s.route = Route::Deck; tx.instant(); }))
+            .child(glyph(s, "to_deck", "Back to apportd", &icons::LEFT, (52.0, 52.0), |s, tx| { s.route = Route::Home; tx.instant(); }))
             .child(switch(sw_w, 52.0, [("x", "X", &icons::X), ("ig", "Instagram", &icons::INSTAGRAM)], usize::from(st.source == "ig")))
             .children(can_edit.then(|| glyph(s, "layout", "Customize layout", &icons::LAYOUT, (52.0, 52.0), |s, tx| { s.editing = true; s.picked = None; tx.instant(); })))
             .child(glyph(s, "accounts", "Accounts", &icons::PEOPLE, (52.0, 52.0), |s, _| { s.choosing = true; s.send("names"); }))
