@@ -1,33 +1,36 @@
-//! apportd: ultra-lightweight Rune Android Stream Deck for your dual-monitor setup
-//! (instant 8-wall switching over APPORT1 :7668 + full embedded Doomscroller remote over DOOM2 :7666).
+//! apportd: a stream deck for this setup. Each mini-app is its own crate (Doom is
+//! `doom-phone` in the doomscroller repo); this app holds them, draws the home grid and moves
+//! between them. Rune hands each mini-app's handlers their own part of the state (`parts`).
 
 #![forbid(unsafe_code)]
 
-mod accounts;
-mod burst;
 mod deck;
 mod deck_net;
-mod home;
-mod icons;
-mod net;
-mod share;
-mod ui;
 
 use deck::DeckState;
 use deck_net::DeckNews;
-use home::{Layout, Layouts};
-use net::News;
+use doom_phone::{Remote as Doom, icons, ui};
 use rune::{
-    App, AppSpec, Color, Cx, Drag, El, Haptic, Image, ImageCache, ImpactStrength, Key, KeyEvent,
-    Phase, SecretInput, TextEdit, TextStyle, Tx, Waker, col, el, row, text,
+    App, AppSpec, Color, Cx, El, Haptic, ImpactStrength, Key, KeyEvent, TextEdit,
+    TextStyle, Tx, Waker, col, el, row, text,
 };
-use serde::Deserialize;
-use std::collections::HashMap;
+use std::any::{Any, TypeId};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::{Duration, Instant};
 
-const DEFAULT_HOST: &str = "THE-COMPUTER";
+/// The computer's address, set when building (`APPORTD_HOST`); without it the app asks.
+const DEFAULT_HOST: Option<&str> = option_env!("APPORTD_HOST");
+/// This build's versionCode and versionName, from AndroidManifest.xml.
+pub const VERSION: u32 = parse(env!("APPORTD_CODE"));
+pub const VERSION_NAME: &str = env!("APPORTD_NAME");
+
+const fn parse(s: &str) -> u32 {
+    let (b, mut n, mut i) = (s.as_bytes(), 0, 0);
+    while i < b.len() { n = n * 10 + (b[i] - b'0') as u32; i += 1; }
+    n
+}
+/// The folder apportd keeps its files in; Doom keeps its address and layouts there too.
+const FOLDER: &str = "apportd";
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum Route {
@@ -38,111 +41,24 @@ pub enum Route {
     Host,
 }
 
-#[derive(Deserialize, Default, Clone, PartialEq)]
-#[serde(default)]
-pub struct Status {
-    open: bool,
-    source: String,
-    auto: bool,
-    muted: bool,
-    volume: Option<u8>,
-    refreshing: bool,
-    paused: bool,
-    speed: u32,
-    signed_out: bool,
-    note: String,
-    post: Option<Post>,
-    viewing: usize,
-    video: bool,
-    top: bool,
-    time: f32,
-    length: f32,
-    thread: bool,
-    depth: u8,
-    can_dive: bool,
-    accounts: Vec<Account>,
-}
-
-#[derive(Deserialize, Default, Clone, PartialEq)]
-#[serde(default)]
-pub struct Account { source: String, dir: String, name: String, on: bool }
-
-#[derive(Deserialize, Default, Clone)]
-#[serde(default)]
-pub struct Page { source: String, field: String, failed: String }
-
-#[derive(Deserialize, Default, Clone, PartialEq)]
-#[serde(default)]
-pub struct Post {
-    id: String, author: String, handle: String, text: String, likes: u64, media: usize,
-    liked: bool, reposted: bool, following: bool, interested: bool, disliked: bool, shared: bool, replies: u64,
-}
-
-pub struct Remote {
+pub struct Apportd {
     pub route: Route,
     pub deck: DeckState,
-    status: Status,
-    online: bool,
-    tried: bool,
-    out: Option<Sender<String>>,
-    inbox: Option<Receiver<News>>,
+    pub doom: Doom,
     wake: Option<Waker>,
-    asking: bool,
-    own_address: bool,
-    choosing: bool,
-    editing: bool,
-    picked: Option<(usize, usize)>,
-    layouts: Layouts,
-    last: HashMap<String, Post>,
-    leaving: String,
-    draft: Option<share::Draft>,
-    page: Option<Page>,
-    picture: Option<Image>,
-    coming: Option<Image>,
-    images: Option<ImageCache>,
-    typed: TextEdit,
-    secret: SecretInput,
-    taps: HashMap<String, u32>,
-    pull: (f32, f32),
-    held: bool,
-    sideways: Option<bool>,
-    pulling: f32,
-    owed: f32,
-    coasting: Option<Instant>,
-    caught: bool,
-    way: f32,
-    toast: String,
-    toast_ends: f64,
-    burst: Option<(&'static str, u32)>,
-    burst_ends: f64,
-    burst_at: Option<(f32, f32)>,
-    tapped: Option<f64>,
-    dressed: bool,
-    turning: Option<f32>,
-    volume_ends: f64,
-    scrubbing: bool,
-    time_ends: f64,
 }
 
-impl Default for Remote {
+impl Default for Apportd {
     fn default() -> Self {
-        let host = saved_address().unwrap_or_else(|| DEFAULT_HOST.to_owned());
-        Self {
-            route: Route::Home,
-            deck: DeckState::new(host),
-            status: Status::default(), online: false, tried: false, out: None, inbox: None, wake: None,
-            asking: false, own_address: false, choosing: false, editing: false, picked: None, layouts: load_layouts(), last: HashMap::new(),
-            leaving: String::new(), draft: None, page: None, picture: None, coming: None, images: None,
-            typed: TextEdit::new(""), secret: SecretInput::empty(), taps: HashMap::new(),
-            pull: (0.0, 0.0), held: false, sideways: None, pulling: 0.0, owed: 0.0, coasting: None,
-            caught: false, way: 1.0, toast: String::new(), toast_ends: 0.0, burst: None, burst_ends: 0.0,
-            burst_at: None, tapped: None, dressed: false, turning: None, volume_ends: 0.0,
-            scrubbing: false, time_ends: 0.0,
-        }
+        let mut doom = Doom::default();
+        doom.leading = Some(deck::to_deck);
+        let host = saved_host().or(DEFAULT_HOST.map(str::to_owned)).unwrap_or_default();
+        let route = if host.is_empty() { Route::Host } else { Route::Home };
+        Self { route, deck: DeckState::new(host), doom, wake: None }
     }
 }
 
-impl Remote {
+impl Apportd {
     pub fn select_wall(&mut self, id: &'static str, tx: &mut Tx) {
         self.deck.look = id.to_owned();
         self.deck.taps = self.deck.taps.wrapping_add(1);
@@ -152,12 +68,20 @@ impl Remote {
         tx.instant();
     }
 
+    /// True when the computer serves a newer apportd than this one.
+    pub fn update_ready(&self) -> bool { self.deck.latest.is_some_and(|v| v > VERSION) }
+
+    /// Opens the newer apportd's download; Android then offers to install it.
+    pub fn get_update(&self, tx: &mut Tx) {
+        let host = self.deck.host.split(':').next().unwrap_or(&self.deck.host).to_owned();
+        let _ = tx.open_url(&format!("http://{host}:{}/apportd.apk", deck_net::PORT));
+    }
+
     pub fn set_host(&mut self, host: String) {
         let clean = host.trim().to_owned();
-        save_address(&clean);
         self.deck.host = clean.clone();
         self.connect_deck(clean.clone());
-        self.connect(clean);
+        self.doom.move_to(clean);
     }
 
     fn connect_deck(&mut self, host: String) {
@@ -168,403 +92,84 @@ impl Remote {
         self.deck.online = false;
         std::thread::spawn(move || deck_net::run(host, commands, news, wake));
     }
-
-    fn send(&mut self, cmd: impl Into<String>) { if let Some(out) = &self.out { let _ = out.send(cmd.into()); } }
-    fn layout(&self) -> &Layout { self.layouts.for_source(&self.status.source) }
-    fn layout_mut(&mut self) -> &mut Layout { self.layouts.for_source_mut(&self.status.source) }
-    fn edit_layout(&mut self, f: impl FnOnce(&mut Layout)) { f(self.layout_mut()); self.save_layouts(); }
-    fn save_layouts(&self) {
-        if let Some(p) = data_file("layout.json") && let Ok(b) = serde_json::to_vec(&self.layouts) {
-            let _ = p.parent().map(std::fs::create_dir_all);
-            let _ = std::fs::write(p, b);
-        }
-    }
-
-    fn connect(&mut self, address: String) {
-        let Some(wake) = self.wake.clone() else { return };
-        let ((out, commands), (news, inbox)) = (channel(), channel());
-        (self.out, self.inbox, self.online, self.tried, self.asking) = (Some(out), Some(inbox), false, false, false);
-        std::thread::spawn(move || net::run(address, commands, news, wake));
-    }
-
-    fn tap(&mut self, command: &'static str, tx: &mut Tx) {
-        if command == "like" && self.status.thread && self.status.source == "ig" { return; }
-        *self.taps.entry(command.to_owned()).or_default() += 1;
-        if command == "next" { self.way = 1.0; } else if command == "prev" { self.way = -1.0; }
-        let s = &mut self.status;
-        let mut send = command.to_owned();
-        match command {
-            "x" | "ig" => {
-                if s.source == command { return; }
-                let was = std::mem::replace(&mut s.source, command.to_owned());
-                let post = self.last.get(command).cloned();
-                if let Some(post) = std::mem::replace(&mut s.post, post) && !s.thread { self.last.insert(was, post); }
-                (s.thread, s.depth, s.can_dive, s.viewing, s.video, s.length, s.note) = (false, 0, false, 0, false, 0.0, String::new());
-                tx.instant();
-            }
-            "auto" => s.auto = !s.auto,
-            "mute" => s.muted = !s.muted,
-            "pause" => s.paused = !s.paused,
-            "open" => s.open = true,
-            "quit" | "exit" => s.open = false,
-            "thread" => {
-                let Some(post) = &s.post else { return };
-                send = format!("thread:{}", post.id);
-                s.thread = true;
-                s.depth = s.depth.max(1);
-                s.can_dive = false;
-                tx.instant();
-            }
-            "dive" => {
-                let Some(post) = &s.post else { return };
-                send = format!("dive:{}", post.id);
-                s.thread = true;
-                s.depth = s.depth.saturating_add(1);
-                s.can_dive = false;
-                tx.instant();
-            }
-            "back" => {
-                s.depth = s.depth.saturating_sub(1);
-                if s.depth == 0 { s.thread = false; }
-                s.can_dive = false;
-                tx.instant();
-            }
-            "close_thread" => {
-                (s.thread, s.depth, s.can_dive) = (false, 0, false);
-                tx.instant();
-            }
-            "view" => {
-                let Some(post) = s.post.as_ref().filter(|p| p.media > 0) else { return };
-                send = format!("view:{}", post.id);
-                s.viewing = usize::from(s.viewing == 0);
-                tx.instant();
-            }
-            "like" | "repost" | "follow" | "interested" | "notinterested" => {
-                let Some(post) = &mut s.post else { return };
-                let flag = match command {
-                    "like" => &mut post.liked, "repost" => &mut post.reposted, "follow" => &mut post.following,
-                    "interested" => &mut post.interested, _ => &mut post.disliked,
-                };
-                *flag = !*flag;
-                let on = *flag;
-                self.burst = None;
-                if on { self.show_off(command, tx); }
-                let Some(post) = &mut self.status.post else { return };
-                send = format!("{command}:{}", post.id);
-                match command {
-                    "interested" if on => post.disliked = false,
-                    "notinterested" if on => {
-                        post.interested = false;
-                        let who = post.handle.clone();
-                        self.say(format!("No more from @{who}. Swipe back to undo"));
-                    }
-                    _ => {}
-                }
-            }
-            _ => {}
-        }
-        self.send(send);
-    }
-
-    fn set_volume(&mut self, to: f32, tx: &mut Tx) {
-        let to = to.round().clamp(0.0, 100.0) as u8;
-        if self.status.volume == Some(to) && !(self.status.muted && to > 0) { return; }
-        if to == 0 || to == 100 { tx.haptic(Haptic::Impact(ImpactStrength::Medium)); }
-        (self.status.volume, self.status.muted, self.volume_ends) = (Some(to), self.status.muted && to == 0, f64::INFINITY);
-        self.send(format!("vol:{to}"));
-    }
-
-    fn drag_volume(&mut self, d: &Drag, tx: &mut Tx) {
-        match d.phase {
-            Phase::Down => self.turning = self.status.volume.map(f32::from),
-            Phase::Move => if let Some(from) = self.turning && d.dx.abs() > 3.0 { self.set_volume(from + d.dx / d.w.max(1.0) * 100.0, tx); },
-            Phase::Up => self.turning = None,
-        }
-    }
-
-    fn scrub(&mut self, d: &Drag, tx: &mut Tx) {
-        let length = self.status.length;
-        let to = ((d.x - ui::TIME_W) / (d.w - ui::TIME_W * 2.0).max(1.0)).clamp(0.0, 1.0) * length;
-        let how = match d.phase {
-            Phase::Down => { tx.haptic(Haptic::Impact(ImpactStrength::Light)); self.scrubbing = true; return; }
-            Phase::Move => "scrub",
-            Phase::Up => { self.scrubbing = false; "seek" }
-        };
-        if d.cancelled { return; }
-        let to = to.min((length - 0.5).max(0.0));
-        (self.status.time, self.time_ends) = (to, f64::INFINITY);
-        self.send(format!("{how}:{to:.2}"));
-    }
-
-    fn show_off(&mut self, act: &'static str, tx: &mut Tx) {
-        *self.taps.entry(act.to_owned()).or_default() += 1;
-        self.burst = Some((act, self.taps.values().sum()));
-        (self.burst_ends, self.burst_at) = (f64::INFINITY, None);
-        tx.haptic(Haptic::Impact(ImpactStrength::Medium));
-    }
-
-    fn say(&mut self, words: impl Into<String>) { (self.toast, self.toast_ends) = (words.into(), f64::INFINITY); }
-
-    fn double_tap(&mut self, at: (f32, f32), tx: &mut Tx) {
-        let Some(post) = &self.status.post else { return };
-        if post.liked { self.show_off("like", tx); } else { self.tap("like", tx); }
-        self.burst_at = Some(at);
-    }
-
-    fn beside(&mut self, tx: &mut Tx) {
-        let Some(post) = &self.status.post else { return };
-        if self.status.open && post.media > usize::from(self.status.source == "ig") {
-            let id = post.id.clone();
-            tx.haptic(Haptic::Impact(ImpactStrength::Light));
-            self.send(format!("beside:{id}"));
-        }
-    }
-
-    fn one_tap(&self) -> Option<&'static str> {
-        let st = &self.status;
-        if st.viewing > 0 { return st.video.then_some("pause"); }
-        if st.thread {
-            if st.can_dive { return Some("dive"); }
-            if st.video { return Some("pause"); }
-            return (st.source == "x").then_some("back");
-        }
-        if st.source == "x" { Some("thread") } else { Some("pause") }
-    }
-
-    fn taps(&self, cmd: &str) -> u32 { self.taps.get(cmd).copied().unwrap_or(0) }
-
-    fn drag(&mut self, d: &mut Drag, tx: &mut Tx) {
-        if self.editing { return; }
-        self.held = d.phase != Phase::Up;
-        if d.phase == Phase::Down { self.sideways = None; }
-        else if self.sideways.is_none() && d.dx.abs().max(d.dy.abs()) > 8.0 { self.sideways = Some(d.dx.abs() > d.dy.abs()); }
-        let sideways = self.sideways == Some(true);
-        let lean = |by: f32| 40.0 * (by / 160.0).tanh();
-        self.pull = match (self.held, sideways) { (false, _) => (0.0, 0.0), (_, true) => (lean(d.dx), 0.0), (_, false) => (0.0, lean(d.dy)) };
-        let (viewing, follows) = (self.status.viewing > 0, (self.status.source == "x" || self.status.thread) && self.status.viewing == 0);
-        self.stretch(d, sideways, tx);
-        let along = if sideways { d.dx } else { d.dy };
-        match d.phase {
-            Phase::Down => {
-                (d.data, self.owed) = (0.0, 0.0);
-                self.caught = self.coasting.take().is_some_and(|u| Instant::now() < u);
-                if follows { self.send("hold"); }
-            }
-            Phase::Move if follows && !sideways && self.pulling == 0.0 && self.status.open && d.dy.abs() > 8.0 => {
-                let exact = (d.data - d.dy) * gain(d.velocity[1]) + self.owed;
-                let by = exact.round();
-                (d.data, self.owed) = (d.dy, exact - by);
-                if by != 0.0 { self.way = by.signum(); self.send(format!("by-{by}")); }
-            }
-            Phase::Up if !d.cancelled => {
-                if self.pulling > 0.0 {
-                    if self.pulling >= ENOUGH { self.tap("refresh", tx); }
-                } else if d.dy.abs() < 10.0 && d.dx.abs() < 10.0 {
-                    if !self.caught {
-                        if self.tapped.take().is_some() { self.double_tap((d.x, d.y), tx); }
-                        else { self.tapped = Some(f64::INFINITY); }
-                    }
-                } else if sideways && !viewing {
-                    if along < -24.0 { self.beside(tx); }
-                } else if follows && self.status.open {
-                    if d.velocity[1].abs() > 250.0 {
-                        let by = (-d.velocity[1] * gain(d.velocity[1]) / COAST).clamp(-12_000.0, 12_000.0).round();
-                        self.coasting = Some(Instant::now() + Duration::from_secs_f32((by.abs() / 60.0).max(1.0).ln() / COAST));
-                        self.send(format!("fling{by}"));
-                    }
-                } else if !follows && self.status.open && along.abs() > 24.0 {
-                    self.tap(if along < 0.0 { "next" } else { "prev" }, tx);
-                }
-            }
-            _ => {}
-        }
-        if d.phase == Phase::Up && self.pulling > 0.0 { self.pulling = 0.0; self.send("pull:0"); }
-    }
-
-    fn stretch(&mut self, d: &mut Drag, sideways: bool, tx: &mut Tx) {
-        let st = &self.status;
-        if d.phase != Phase::Move || sideways || !(st.open && st.top && st.viewing == 0 && !st.thread && (d.data == 0.0 || self.pulling > 0.0)) { return; }
-        let was = std::mem::replace(&mut self.pulling, (d.dy - 8.0).max(0.0));
-        let now = self.pulling;
-        if now == 0.0 && was == 0.0 { return; }
-        if now == 0.0 { d.data = d.dy; }
-        if (was >= ENOUGH) != (now >= ENOUGH) { tx.haptic(Haptic::Impact(ImpactStrength::Medium)); }
-        let r = 150.0 * (1.0 - (-now / 150.0).exp());
-        self.pull = (0.0, r);
-        self.send(format!("pull:{:.0}", r * 3.0));
-    }
 }
 
-const ENOUGH: f32 = 115.0;
-const COAST: f32 = 3.6;
-fn gain(speed: f32) -> f32 { 3.0 + 5.0 * ((speed.abs() - 200.0) / 1200.0).clamp(0.0, 1.0) }
-fn count(n: u64) -> String { match n { 0..1_000 => n.to_string(), 1_000..1_000_000 => format!("{:.1}K", n as f64 / 1e3), _ => format!("{:.1}M", n as f64 / 1e6) } }
-fn data_file(name: &str) -> Option<PathBuf> { Some(rune::dirs::AppDirs::new("apportd")?.data().join(name)) }
-fn saved_address() -> Option<String> {
-    std::fs::read_to_string(data_file("address")?).ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
-}
-fn save_address(addr: &str) { if let Some(f) = data_file("address") { let _ = f.parent().map(std::fs::create_dir_all); let _ = std::fs::write(f, addr); } }
-fn load_layouts() -> Layouts {
-    let mut l: Layouts = data_file("layout.json").and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    l.migrate();
-    l
+fn saved_host() -> Option<String> {
+    let file: PathBuf = rune::dirs::AppDirs::new(FOLDER)?.data().join("address");
+    std::fs::read_to_string(file).ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
 }
 
-fn view(s: &Remote, cx: &mut Cx<Remote>) -> El {
+fn view(s: &Apportd, cx: &mut Cx<Apportd>) -> El {
     let ([top, right, bottom, left], (width, height)) = (cx.safe_area(), cx.window_size());
     let (w, h) = (width - left - right - ui::EDGE * 2.0, height - top - bottom - ui::EDGE * 1.5);
     let (name, page) = match s.route {
-        Route::Home => ("home", deck::home_view(s, w, h)),
+        Route::Home => ("deck", deck::home_view(s, w, h)),
         Route::Wall => ("wall", deck::wall_view(s, w, h)),
         Route::Host => ("host", deck::host_sheet(s, w, h)),
-        Route::Doom => {
-            if let Some(page) = &s.page { ("sign in", accounts::sign_in(s, page, w, h, (cx.keyboard_inset() - bottom).max(0.0))) }
-            else if s.asking { ("address", accounts::address(s, w, h)) }
-            else if let Some(draft) = &s.draft { ("share", share::sheet(s, draft, w, h, (cx.keyboard_inset() - bottom).max(0.0))) }
-            else if s.choosing { ("accounts", accounts::list(s, w, h)) }
-            else { ("doom", home::view(s, w, h)) }
-        }
+        Route::Doom => doom_phone::page(&s.doom, w, h, (cx.keyboard_inset() - bottom).max(0.0)),
     };
     el().w_full().h_full().fill(ui::black()).child(ui::screen(name, page).absolute(left + ui::EDGE, top + ui::EDGE * 0.75))
 }
 
-fn setup(s: &mut Remote, wake: Waker) {
-    (s.images, s.wake) = (Some(ImageCache::new(wake.clone())), Some(wake));
+fn setup(s: &mut Apportd, wake: Waker) {
+    s.wake = Some(wake.clone());
+    s.doom.attach(wake);
     let host = s.deck.host.clone();
+    if host.is_empty() { return; }
     s.connect_deck(host.clone());
-    s.connect(host);
+    s.doom.begin(Some(host));
 }
 
-const FONTS: [&[u8]; 3] = [
-    include_bytes!("../fonts/OpenRunde-Medium.otf"),
-    include_bytes!("../fonts/OpenRunde-Semibold.otf"),
-    include_bytes!("../fonts/OpenRunde-Bold.otf"),
-];
-
-fn poll(s: &mut Remote, clock: f64, tx: &mut Tx) -> bool {
-    let mut changed = false;
-    if !s.dressed {
-        s.dressed = true;
-        let mut fam = Vec::new();
-        for f in FONTS { fam = tx.add_static_font(f); }
-        if let Some(name) = fam.first() { tx.set_font_families(name, "monospace"); }
-        changed = true;
-    }
-
-    // Poll apportd wall daemon events
-    for ev in s.deck.inbox.iter().flat_map(Receiver::try_iter).collect::<Vec<_>>() {
-        match ev {
-            DeckNews::Online => {
-                if !s.deck.online { s.deck.online = true; changed = true; }
-            }
-            DeckNews::Offline => {
-                if s.deck.online { s.deck.online = false; changed = true; }
-            }
+fn poll(s: &mut Apportd, clock: f64, tx: &mut Tx) -> bool {
+    s.doom.shown = s.route == Route::Doom;
+    let mut changed = doom_phone::poll(&mut s.doom, clock, tx);
+    for news in s.deck.inbox.iter().flat_map(Receiver::try_iter).collect::<Vec<_>>() {
+        let dk = &mut s.deck;
+        match news {
+            DeckNews::Online => if !dk.online { dk.online = true; changed = true; },
+            DeckNews::Offline => if dk.online { dk.online = false; changed = true; },
+            DeckNews::Version(v) => if dk.latest != Some(v) { dk.latest = Some(v); changed = true; tx.animated(); },
             DeckNews::Look(look, rtt) => {
-                if s.deck.look != look || !s.deck.online || rtt.is_some() {
-                    s.deck.online = true;
-                    s.deck.look = look;
-                    if let Some(ms) = rtt { s.deck.last_rtt_ms = Some(ms); }
+                if dk.look != look || !dk.online || rtt.is_some() {
+                    dk.online = true;
+                    dk.look = look;
+                    if let Some(ms) = rtt { dk.last_rtt_ms = Some(ms); }
                     changed = true;
                 }
             }
         }
     }
-
-    if let Some(until) = s.tapped {
-        if until == f64::INFINITY { s.tapped = Some(clock + 0.28); tx.wake_at(clock + 0.28); }
-        else if clock >= until {
-            s.tapped = None;
-            if let Some(cmd) = s.one_tap() { s.tap(cmd, tx); tx.haptic(Haptic::Impact(ImpactStrength::Light)); }
-            tx.animated(); changed = true;
-        } else { tx.wake_at(until); }
-    }
-    if s.burst.is_some() {
-        if s.burst_ends == f64::INFINITY { s.burst_ends = clock + burst::LASTS; }
-        if clock >= s.burst_ends { s.burst = None; changed = true; } else { tx.wake_at(s.burst_ends); }
-    }
-    if !s.toast.is_empty() {
-        if s.toast_ends == f64::INFINITY { s.toast_ends = clock + 3.5; }
-        if clock >= s.toast_ends { s.toast.clear(); changed = true; tx.animated(); } else { tx.wake_at(s.toast_ends); }
-    }
-    if s.volume_ends == f64::INFINITY && s.turning.is_none() { s.volume_ends = clock + 0.8; tx.wake_at(s.volume_ends); }
-    if s.time_ends == f64::INFINITY && !s.scrubbing { s.time_ends = clock + 1.0; tx.wake_at(s.time_ends); }
-    for news in s.inbox.iter().flat_map(Receiver::try_iter).collect::<Vec<_>>() {
-        let online = !matches!(news, News::Offline);
-        if s.online != online { tx.animated(); }
-        changed |= s.online != online || !s.tried;
-        (s.online, s.tried) = (online, true);
-        match news {
-            News::Page(page) => { if page.is_some() != s.page.is_some() { tx.animated(); } s.turn_to(page); changed = true; }
-            News::Jpeg(bytes) => { s.recv_jpeg(bytes); changed = true; }
-            News::Status(mut status) => {
-                if clock < s.volume_ends { (status.volume, status.muted) = (s.status.volume, s.status.muted); }
-                if s.scrubbing || clock < s.time_ends { status.time = s.status.time; }
-                if status == s.status { continue; }
-                if !status.note.is_empty() && status.note != s.status.note && s.route == Route::Doom {
-                    tx.haptic(Haptic::Notify(rune::HapticOutcome::Error));
-                }
-                let structural = status.source != s.status.source
-                    || status.thread != s.status.thread
-                    || status.depth != s.status.depth
-                    || (status.viewing > 0) != (s.status.viewing > 0);
-                if structural {
-                    tx.instant();
-                } else if (Status { time: s.status.time, ..status.clone() }) != s.status {
-                    tx.animated();
-                }
-                s.status = status;
-                changed = true;
-            }
-            News::Offline => {}
-        }
-    }
-    if s.coming.as_ref().is_some_and(|img| img.size().is_some()) { s.picture = s.coming.take(); changed = true; }
     changed
 }
 
-fn on_key(s: &mut Remote, event: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.route == Route::Doom
-        && let Key::Function(by @ (23 | 24)) = event.key
-        && let Some(now) = s.status.volume
-        && s.online
-        && s.status.open
-    {
-        s.set_volume(f32::from(now) + if by == 23 { 5.0 } else { -5.0 }, tx);
-        return true;
-    }
-    if event.key != Key::Escape { return false; }
+fn on_key(s: &mut Apportd, event: &KeyEvent, tx: &mut Tx) -> bool {
     match s.route {
+        Route::Doom if doom_phone::on_key(&mut s.doom, event, tx) => true,
         Route::Home => false,
-        Route::Wall | Route::Host => {
-            s.route = Route::Home;
-            tx.instant();
-            true
-        }
-        Route::Doom => {
-            if s.page.is_some() { s.leave_page(); }
-            else if s.asking && s.out.is_some() { s.asking = false; }
-            else if s.draft.is_some() { s.draft = None; }
-            else if s.choosing { (s.choosing, s.leaving) = (false, String::new()); }
-            else if s.editing { (s.editing, s.picked) = (false, None); }
-            else if s.status.viewing > 0 { s.tap("view", tx); }
-            else if s.status.thread { s.tap("back", tx); }
-            else {
-                // Top level of Doom -> return smoothly back to the apportd Stream Deck home!
-                s.route = Route::Home;
-                tx.instant();
-            }
-            true
-        }
+        _ if event.key == Key::Escape => { s.route = Route::Home; tx.instant(); true }
+        _ => false,
     }
 }
 
+/// Rune asks this for a mini-app's own state when one of its handlers runs.
+fn part(app: &mut dyn Any, ty: TypeId) -> Option<&mut dyn Any> {
+    let a = app.downcast_mut::<Apportd>()?;
+    (ty == TypeId::of::<Doom>()).then_some(&mut a.doom as &mut dyn Any)
+}
+
+fn part_ref(app: &dyn Any, ty: TypeId) -> Option<&dyn Any> {
+    let a = app.downcast_ref::<Apportd>()?;
+    (ty == TypeId::of::<Doom>()).then_some(&a.doom as &dyn Any)
+}
+
 pub fn start() {
+    doom_phone::use_folder(FOLDER);
+    rune::set_parts(part, part_ref);
     let spec = AppSpec {
         setup: Some(setup),
         poll: Some(poll),
         on_key: Some(on_key),
-        ..AppSpec::new("apportd", (412.0, 915.0), Remote::default, view)
+        ..AppSpec::new("apportd", (412.0, 915.0), Apportd::default, view)
     };
     App::new(spec).app_id("apportd").run();
 }

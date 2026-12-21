@@ -1,9 +1,11 @@
 //! apportd-server: ultra-low-latency dual-monitor deck control daemon.
 //!
-//! Listens on Tailscale (THE-COMPUTER:7668) + loopback (127.0.0.1:7668).
+//! Listens on this computer's Tailscale address (or `APPORTD_BIND`) and loopback, port 7668.
 //! - HTTP `GET /apportd.apk` (or `/`) serves the signed Android APK.
 //! - Persistent `APPORT1` TCP_NODELAY clients send `L <look>\n` (~10 bytes) to
 //!   switch walls on both omace and acephos in <1 frame via link.py (127.0.0.1:7669).
+//! - Clients are told `V <versionCode>` of the APK it serves (from `apportd.version`, written
+//!   by phone/build.sh), so the phone can offer the update.
 
 use std::env;
 use std::fs::{self, File};
@@ -25,6 +27,17 @@ struct State {
     wall_tx: Sender<String>,
     persist_tx: Sender<String>,
     apk_path: PathBuf,
+}
+
+/// `L <look>` and, when an APK is served, `V <versionCode>`.
+fn hello(state: &State) -> String {
+    let cur = state.look.lock().unwrap().clone();
+    let version = fs::read_to_string(state.apk_path.with_extension("version")).ok()
+        .and_then(|v| v.trim().parse::<u32>().ok());
+    match version {
+        Some(v) => format!("L {cur}\nV {v}\n"),
+        None => format!("L {cur}\n"),
+    }
 }
 
 fn home_dir() -> PathBuf {
@@ -229,8 +242,7 @@ fn handle_client(stream: TcpStream, state: Arc<State>) {
             Ok(s) => s,
             Err(_) => return,
         };
-        let cur = state.look.lock().unwrap().clone();
-        let _ = w.write_all(format!("L {cur}\n").as_bytes());
+        let _ = w.write_all(hello(&state).as_bytes());
     }
     state.clients.lock().unwrap().push(writer);
 
@@ -248,8 +260,7 @@ fn handle_client(stream: TcpStream, state: Arc<State>) {
                 if let Some(look) = cmd.strip_prefix("L ").or_else(|| cmd.strip_prefix("look ")) {
                     set_look(&state, look.trim());
                 } else if cmd == "S" || cmd == "status" {
-                    let cur = state.look.lock().unwrap().clone();
-                    let _ = (&stream).write_all(format!("L {cur}\n").as_bytes());
+                    let _ = (&stream).write_all(hello(&state).as_bytes());
                 } else if cmd == "P" || cmd == "ping" {
                     let _ = (&stream).write_all(b"P\n");
                 }
@@ -257,6 +268,13 @@ fn handle_client(stream: TcpStream, state: Arc<State>) {
         }
     }
     let _ = stream.shutdown(Shutdown::Both);
+}
+
+/// This computer's Tailscale IPv4 address with the port, from `tailscale ip -4`.
+fn tailscale_address() -> Option<String> {
+    let out = std::process::Command::new("tailscale").args(["ip", "-4"]).output().ok()?;
+    let ip = String::from_utf8(out.stdout).ok()?.lines().next()?.trim().to_owned();
+    (!ip.is_empty()).then(|| format!("{ip}:7668"))
 }
 
 fn spawn_listener(addr: String, state: Arc<State>) {
@@ -302,8 +320,14 @@ fn main() -> io::Result<()> {
         apk_path,
     });
 
-    let bind_ts = env::var("APPORTD_BIND").unwrap_or_else(|_| "THE-COMPUTER:7668".into());
-    spawn_listener(bind_ts, Arc::clone(&state));
+    // At boot Tailscale may not be up yet: keep asking for its address.
+    let st = Arc::clone(&state);
+    thread::spawn(move || loop {
+        if let Some(addr) = env::var("APPORTD_BIND").ok().or_else(tailscale_address) {
+            return spawn_listener(addr, st);
+        }
+        thread::sleep(Duration::from_secs(2));
+    });
     spawn_listener("127.0.0.1:7668".into(), Arc::clone(&state));
 
     loop {

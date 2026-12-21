@@ -1,6 +1,6 @@
 #!/bin/bash
 # Builds the apportd Android APK and puts it where apportd-server serves it:
-# http://THE-COMPUTER:7668/apportd.apk
+# http://THE-COMPUTER:7668/apportd.apk. Set APPORTD_HOST to the computer's address to build it in.
 set -euo pipefail
 cd "$(dirname "$(realpath "$0")")"
 sdk=${ANDROID_HOME:-$HOME/Storage/agent/android-sdk}
@@ -39,5 +39,6 @@ key=$HOME/.local/share/apportd/phone.keystore
 [[ -f $key ]] || "$JAVA_HOME/bin/keytool" -genkeypair -noprompt -keystore "$key" -storepass android -keypass android \
   -alias apportd -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=apportd" 2>/dev/null
 "$tools/apksigner" sign --ks "$key" --ks-pass pass:android --out "$HOME/.local/share/apportd/apportd.apk" "$out/aligned.apk"
+grep -o 'versionCode="[0-9]*"' AndroidManifest.xml | tr -dc 0-9 >"$HOME/.local/share/apportd/apportd.version"
 cp "$HOME/.local/share/apportd/apportd.apk" ./apportd.apk
 ls -lh "$HOME/.local/share/apportd/apportd.apk"

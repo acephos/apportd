@@ -97,6 +97,8 @@ pub struct DeckState {
     pub online: bool,
     pub look: String,
     pub last_rtt_ms: Option<u16>,
+    /// The versionCode of the apportd the computer serves.
+    pub latest: Option<u32>,
     pub taps: u32,
     pub pull_x: f32,
     pub out: Option<Sender<String>>,
@@ -111,6 +113,7 @@ impl DeckState {
             online: false,
             look: String::from("ribbons"),
             last_rtt_ms: None,
+            latest: None,
             taps: 0,
             pull_x: 0.0,
             out: None,
@@ -134,6 +137,11 @@ fn on_fill_color(c: Color) -> Color {
     if c == red() { ink() } else { black() }
 }
 
+/// The first button in Doom's top bar: back to the home grid.
+pub fn to_deck() -> El {
+    glyph_on::<Apportd>(0, "to_deck", "Back to apportd", &icons::LEFT, (52.0, 52.0), |s, tx| { s.route = Route::Home; tx.instant(); })
+}
+
 /// Clean Stream Deck app pad — zero floating corner dots, crisp icon badge, calm label.
 fn deck_pad(
     key: &'static str,
@@ -144,11 +152,11 @@ fn deck_pad(
     badge_fg: Color,
     w: f32,
     h: f32,
-    f: impl Fn(&mut Remote, &mut Tx) + 'static,
+    f: impl Fn(&mut Apportd, &mut Tx) + 'static,
 ) -> El {
     let inner_w = w - 36.0;
     let inner_h = h - 36.0;
-    surface(press(key, name, f), raised())
+    surface(press_on::<Apportd>(key, name, f), raised())
         .size(w, h)
         .radius(28.0)
         .px(18.0)
@@ -172,7 +180,7 @@ fn deck_pad(
 }
 
 /// Stream Deck home page: quiet wordmark, clean gear button, tactile app pads.
-pub fn home_view(s: &Remote, w: f32, h: f32) -> El {
+pub fn home_view(s: &Apportd, w: f32, h: f32) -> El {
     let dk = &s.deck;
     let cur = dk.current_spec();
     let wall_acc = Color::srgb(cur.accent);
@@ -182,24 +190,25 @@ pub fn home_view(s: &Remote, w: f32, h: f32) -> El {
         .child(
             row().items_center().gap(14.0)
                 .children((!dk.online).then(|| small("Offline", dim())))
-                .child(glyph(s, "deck_settings", "Settings", &IC_SETTINGS, (52.0, 52.0), |s, tx| {
+                .children(s.update_ready().then(|| plain_on::<Apportd>("get_update", "Update", (96.0, 44.0), true, |s, tx| s.get_update(tx))))
+                .child(glyph_on::<Apportd>(0, "deck_settings", "Settings", &IC_SETTINGS, (52.0, 52.0), |s, tx| {
                     s.deck.host_edit = TextEdit::new(&s.deck.host);
                     s.route = Route::Host;
                     tx.instant();
                 })),
         );
 
-    let doom_sub = if !s.online {
+    let doom_sub = if !s.doom.online() {
         "Standby".into()
-    } else if !s.status.open {
+    } else if !s.doom.is_open() {
         "Idle".into()
-    } else if s.status.source == "ig" {
+    } else if s.doom.source() == "ig" {
         "Instagram".into()
     } else {
         "X".into()
     };
-    let doom_active = s.online && s.status.open;
-    let doom_bg = if doom_active { accent(&s.status.source) } else { card() };
+    let doom_active = s.doom.online() && s.doom.is_open();
+    let doom_bg = if doom_active { accent(s.doom.source()) } else { card() };
 
     let pad_gap = 12.0;
     let pad_w = (w - pad_gap) / 2.0;
@@ -241,7 +250,7 @@ pub fn home_view(s: &Remote, w: f32, h: f32) -> El {
 }
 
 /// One 4-across squircle wall pad — matches Doom's `Like | Repost | Following | Send` row.
-fn wall_tile(s: &Remote, spec: &'static WallSpec, w: f32, h: f32) -> El {
+fn wall_tile(s: &Apportd, spec: &'static WallSpec, w: f32, h: f32) -> El {
     let active = s.deck.look == spec.id;
     let acc = Color::srgb(spec.accent);
     let fill = if active { acc } else { raised() };
@@ -266,7 +275,7 @@ fn wall_tile(s: &Remote, spec: &'static WallSpec, w: f32, h: f32) -> El {
     mark = mark.child(icon(spec.icon, 26.0).color(fg).absolute(0.0, 0.0));
 
     surface(
-        press(format!("wall:{id}"), spec.name, move |s, tx| {
+        press_on::<Apportd>(format!("wall:{id}"), spec.name, move |s, tx| {
             s.select_wall(id, tx);
         }),
         fill,
@@ -287,9 +296,9 @@ fn pill_btn(
     tint: Color,
     w: f32,
     h: f32,
-    f: impl Fn(&mut Remote, &mut Tx) + 'static,
+    f: impl Fn(&mut Apportd, &mut Tx) + 'static,
 ) -> El {
-    surface(press(key, name, f), raised())
+    surface(press_on::<Apportd>(key, name, f), raised())
         .size(w, h)
         .radius(20.0)
         .child(
@@ -300,7 +309,7 @@ fn pill_btn(
 }
 
 /// Wall app screen: clean header, Prev/Next pills, 4×2 wall pads, swipeable stage card.
-pub fn wall_view(s: &Remote, w: f32, h: f32) -> El {
+pub fn wall_view(s: &Apportd, w: f32, h: f32) -> El {
     let dk = &s.deck;
     let cur = dk.current_spec();
     let acc = Color::srgb(cur.accent);
@@ -314,7 +323,7 @@ pub fn wall_view(s: &Remote, w: f32, h: f32) -> El {
     let top = row().w(w).h(52.0).items_center().justify_between()
         .child(
             row().items_center().gap(14.0)
-                .child(glyph(s, "wall_back", "Back", &icons::LEFT, (52.0, 52.0), |s, tx| {
+                .child(glyph_on::<Apportd>(0, "wall_back", "Back", &icons::LEFT, (52.0, 52.0), |s, tx| {
                     s.route = Route::Home;
                     tx.instant();
                 }))
@@ -357,7 +366,7 @@ pub fn wall_view(s: &Remote, w: f32, h: f32) -> El {
         .fill(card())
         .offset(dk.pull_x, 0.0)
         .offset_motion(Spring::new(0.28, 0.1))
-        .on_drag(|s: &mut Remote, d: &mut Drag, tx: &mut Tx| {
+        .on_drag(|s: &mut Apportd, d: &mut Drag, tx: &mut Tx| {
             match d.phase {
                 Phase::Down => s.deck.pull_x = 0.0,
                 Phase::Move => s.deck.pull_x = 36.0 * (d.dx / 140.0).tanh(),
@@ -418,10 +427,10 @@ fn info_row(left: &'static str, right: String, w: f32) -> El {
 }
 
 /// Clean Settings page: structured sections, vertically-centered field, zero unformatted jargon.
-pub fn host_sheet(s: &Remote, w: f32, h: f32) -> El {
+pub fn host_sheet(s: &Apportd, w: f32, h: f32) -> El {
     let dk = &s.deck;
     let top = row().w(w).h(52.0).items_center().gap(14.0)
-        .child(glyph(s, "close_host", "Back", &icons::LEFT, (52.0, 52.0), |s, tx| {
+        .child(glyph_on::<Apportd>(0, "close_host", "Back", &icons::LEFT, (52.0, 52.0), |s, tx| {
             s.route = Route::Home;
             tx.instant();
         }))
@@ -438,7 +447,7 @@ pub fn host_sheet(s: &Remote, w: f32, h: f32) -> El {
         .single_line()
         .key("host_field")
         .label("Host")
-        .placeholder("THE-COMPUTER", dim())
+        .placeholder("Computer's Tailscale address", dim())
         .color(ink())
         .w(w)
         .h(54.0)
@@ -447,8 +456,8 @@ pub fn host_sheet(s: &Remote, w: f32, h: f32) -> El {
         .radius(19.0)
         .continuous_corners()
         .fill(raised())
-        .on_edit(|s: &mut Remote| &mut s.deck.host_edit)
-        .on_submit(|s: &mut Remote, tx: &mut Tx| {
+        .on_edit(|s: &mut Apportd| &mut s.deck.host_edit)
+        .on_submit(|s: &mut Apportd, tx: &mut Tx| {
             let next = s.deck.host_edit.text.trim().to_owned();
             if !next.is_empty() {
                 s.set_host(next);
@@ -457,7 +466,7 @@ pub fn host_sheet(s: &Remote, w: f32, h: f32) -> El {
             }
         });
 
-    let save = plain("save_host", "Connect", (w, 54.0), true, |s, tx| {
+    let save = plain_on::<Apportd>("save_host", "Connect", (w, 54.0), true, |s, tx| {
         let next = s.deck.host_edit.text.trim().to_owned();
         if !next.is_empty() {
             s.set_host(next);
@@ -474,7 +483,7 @@ pub fn host_sheet(s: &Remote, w: f32, h: f32) -> El {
     } else {
         "Reconnecting".into()
     };
-    let doom_status = if s.online {
+    let doom_status = if s.doom.online() {
         "Connected".into()
     } else {
         "Offline".into()
@@ -483,7 +492,12 @@ pub fn host_sheet(s: &Remote, w: f32, h: f32) -> El {
     let status_card = col().w(w).radius(22.0).continuous_corners().fill(card()).py(4.0)
         .child(info_row("Wall", wall_status, w))
         .child(el().w(w - 36.0).h(1.0).ml(18.0).fill(Color::srgb(0x232329)))
-        .child(info_row("Doom", doom_status, w));
+        .child(info_row("Doom", doom_status, w))
+        .child(el().w(w - 36.0).h(1.0).ml(18.0).fill(Color::srgb(0x232329)))
+        .child(info_row("Version", match dk.latest {
+            Some(v) if v > VERSION => format!("{VERSION_NAME} · update ready"),
+            _ => VERSION_NAME.to_owned(),
+        }, w));
 
     col().w(w).h(h).gap(24.0)
         .child(top)

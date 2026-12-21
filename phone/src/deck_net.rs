@@ -10,6 +10,8 @@ pub const PORT: u16 = 7668;
 
 pub enum DeckNews {
     Look(String, Option<u16>),
+    /// The versionCode of the apportd the computer serves.
+    Version(u32),
     Online,
     Offline,
 }
@@ -79,6 +81,11 @@ fn talk(
                     .ok()
                     .map(|t0| t0.elapsed().as_millis().min(9999) as u16);
                 if news_r.send(DeckNews::Look(look.to_owned(), rtt)).is_err() {
+                    break;
+                }
+                wake_r();
+            } else if let Some(v) = trimmed.strip_prefix("V ").and_then(|v| v.parse().ok()) {
+                if news_r.send(DeckNews::Version(v)).is_err() {
                     break;
                 }
                 wake_r();
