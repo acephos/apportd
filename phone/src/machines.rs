@@ -328,7 +328,7 @@ fn troubles(sys: &SysState, machines: &[Machine], w: f32) -> Option<El> {
     if shown < look.troubles.len() {
         c = c.child(hairline(iw)).child(
             press_on::<Apportd>("all_troubles", "Show all", |s, tx| { s.deck.sys.look.all_troubles = true; tx.instant(); })
-                .size(iw, 48.0).child(static_label(format!("Show {} more", look.troubles.len() - shown), dim())));
+                .size(iw, 48.0).child(static_label("Show all", dim())));
     }
     Some(c)
 }

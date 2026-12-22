@@ -19,7 +19,9 @@ lib() {
   export CC_aarch64_linux_android=$ndk/aarch64-linux-android26-clang
   export AR_aarch64_linux_android=$ndk/llvm-ar
   export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$CC_aarch64_linux_android
-  export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C force-unwind-tables=no -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,--gc-sections"
+  # The APK is public: its panic messages name files without this computer's folders.
+  local remap="--remap-path-prefix=$HOME=/build --remap-path-prefix=$(cd ../.. && pwd)=/src --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+  export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C force-unwind-tables=no -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,--gc-sections $remap"
   export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$HOME/Projects/.doom-target/phone}
   nice cargo build --release --lib --target aarch64-linux-android
   mkdir -p out
