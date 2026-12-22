@@ -196,6 +196,7 @@ pub fn home_view(s: &Apportd, w: f32, h: f32) -> El {
                 .children(s.update_ready().then(|| plain_on::<Apportd>("get_update", "Update", (96.0, 44.0), true, |s, tx| s.get_update(tx))))
                 .child(glyph_on::<Apportd>(0, "deck_settings", "Settings", &IC_SETTINGS, (52.0, 52.0), |s, tx| {
                     s.deck.host_edit = TextEdit::new(&s.deck.host);
+                    s.link.bad = None;
                     s.route = Route::Host;
                     tx.instant();
                 })),
@@ -456,8 +457,8 @@ pub fn host_sheet(s: &Apportd, w: f32, h: f32) -> El {
     let input = text_input(&dk.host_edit, TextStyle::new(17.0, 500.0))
         .single_line()
         .key("host_field")
-        .label("Host")
-        .placeholder("Computer's Tailscale address", dim())
+        .label("Computer address")
+        .placeholder("100.x.y.z", dim())
         .color(ink())
         .w(w)
         .h(54.0)
@@ -467,23 +468,14 @@ pub fn host_sheet(s: &Apportd, w: f32, h: f32) -> El {
         .continuous_corners()
         .fill(raised())
         .on_edit(|s: &mut Apportd| &mut s.deck.host_edit)
-        .on_submit(|s: &mut Apportd, tx: &mut Tx| {
-            let next = s.deck.host_edit.text.trim().to_owned();
-            if !next.is_empty() {
-                s.set_host(next);
-                s.route = Route::Home;
-                tx.instant();
-            }
-        });
+        .on_submit(|s: &mut Apportd, tx: &mut Tx| s.take_typed(tx));
 
-    let save = plain_on::<Apportd>("save_host", "Connect", (w, 54.0), true, |s, tx| {
-        let next = s.deck.host_edit.text.trim().to_owned();
-        if !next.is_empty() {
-            s.set_host(next);
-            s.route = Route::Home;
-            tx.instant();
-        }
-    });
+    let save = plain_on::<Apportd>("save_host", "Connect", (w, 54.0), true, |s, tx| s.take_typed(tx));
+    let trouble = match s.link.bad {
+        Some(connect::Bad::Own) => Some("That is this device's own address. In the Tailscale app, tap the computer in the list and copy the address shown there."),
+        Some(connect::Bad::Shape) => Some("That isn't an address. The computer's looks like 100.x.y.z."),
+        None => None,
+    };
 
     let wall_status = if dk.online {
         match dk.last_rtt_ms {
@@ -513,8 +505,9 @@ pub fn host_sheet(s: &Apportd, w: f32, h: f32) -> El {
         .child(top)
         .child(
             col().w(w).gap(10.0)
-                .child(section("HOST"))
+                .child(section("COMPUTER"))
                 .child(input)
+                .children(trouble.map(|t| text(t).font(TextStyle::new(13.0, 500.0).lh(18.0)).color(orange()).w(w).wrap().pl(8.0)))
                 .child(save),
         )
         .child(

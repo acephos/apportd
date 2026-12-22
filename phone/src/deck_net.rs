@@ -7,6 +7,10 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 pub const PORT: u16 = 7668;
+/// How often the phone pings; the computer answers each one.
+const PING: Duration = Duration::from_secs(8);
+/// Silence this long means the link is gone even if nothing closed it (Wi-Fi dropped, phone slept).
+const SILENCE: Duration = Duration::from_secs(25);
 
 pub enum DeckNews {
     Look(String, Option<u16>),
@@ -73,9 +77,14 @@ fn talk(
     wake: &Waker,
 ) {
     let Ok(reading) = stream.try_clone() else { return };
+    let _ = reading.set_read_timeout(Some(SILENCE));
     let (sent_at_tx, sent_at_rx) = std::sync::mpsc::channel::<Instant>();
     let (news_r, wake_r) = (news.clone(), wake.clone());
+    // Set when the reader stops, so the writer gives up at once instead of at its next ping.
+    let gone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gone_r = gone.clone();
     let reader = std::thread::spawn(move || {
+        let _gone = Flag(gone_r);
         let mut r = BufReader::new(reading);
         let mut line = String::new();
         loop {
@@ -123,8 +132,12 @@ fn talk(
         }
     }
 
+    let mut pinged = Instant::now();
     loop {
-        match commands.recv_timeout(Duration::from_secs(20)) {
+        if gone.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        match commands.recv_timeout(Duration::from_secs(1)) {
             Ok(cmd) => {
                 if cmd.starts_with("L ") { let _ = sent_at_tx.send(Instant::now()); }
                 if stream.write_all(format!("{cmd}\n").as_bytes()).is_err() {
@@ -132,8 +145,11 @@ fn talk(
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
-                if stream.write_all(b"P\n").is_err() {
-                    break;
+                if pinged.elapsed() >= PING {
+                    pinged = Instant::now();
+                    if stream.write_all(b"P\n").is_err() {
+                        break;
+                    }
                 }
             }
             Err(RecvTimeoutError::Disconnected) => break,
@@ -141,6 +157,13 @@ fn talk(
     }
     let _ = stream.shutdown(Shutdown::Both);
     let _ = reader.join();
+}
+
+/// Raises its flag when dropped, however the reader ends.
+struct Flag(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for Flag {
+    fn drop(&mut self) { self.0.store(true, std::sync::atomic::Ordering::Relaxed); }
 }
 
 /// A line about the computers: `D json`, `E why`, `R who what ok|no`, `K id ok|no`, `O json`.

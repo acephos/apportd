@@ -1,6 +1,6 @@
 #!/bin/bash
 # Builds the apportd Android APK and puts it where apportd-server serves it:
-# http://THE-COMPUTER:7668/apportd.apk. Set APPORTD_HOST to the computer's address to build it in.
+# http://THE-COMPUTER:7668/apportd.apk. The app asks for the computer's address on first start.
 #
 # The Rust library compiles through `duo run` (on whichever computer has room) and comes back
 # as out/libapportd_phone.so; packaging and signing stay here, where the key is. Without duo
@@ -33,7 +33,7 @@ fi
 if [[ -z ${PREBUILT_SO:-} ]]; then
   rm -f out/libapportd_phone.so
   if command -v duo >/dev/null; then
-    duo run -m 5 ${APPORTD_HOST:+--env APPORTD_HOST=$APPORTD_HOST} --get out/libapportd_phone.so -- ./build.sh lib
+    duo run -m 5 --get out/libapportd_phone.so -- ./build.sh lib
   else
     lib
   fi

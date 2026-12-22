@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+mod connect;
 mod deck;
 mod deck_net;
 mod system;
@@ -19,8 +20,6 @@ use std::any::{Any, TypeId};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-/// The computer's address, set when building (`APPORTD_HOST`); without it the app asks.
-const DEFAULT_HOST: Option<&str> = option_env!("APPORTD_HOST");
 /// This build's versionCode and versionName, from AndroidManifest.xml.
 pub const VERSION: u32 = parse(env!("APPORTD_CODE"));
 pub const VERSION_NAME: &str = env!("APPORTD_NAME");
@@ -55,6 +54,8 @@ pub struct Apportd {
     pub route: Route,
     pub deck: DeckState,
     pub doom: Doom,
+    /// Whether the computer answers, and so whether the pages show.
+    pub link: connect::Link,
     wake: Option<Waker>,
 }
 
@@ -62,9 +63,8 @@ impl Default for Apportd {
     fn default() -> Self {
         let mut doom = Doom::default();
         doom.leading = Some(deck::to_deck);
-        let host = saved_host().or(DEFAULT_HOST.map(str::to_owned)).unwrap_or_default();
-        let route = if host.is_empty() { Route::Host } else { Route::Home };
-        Self { route, deck: DeckState::new(host), doom, wake: None }
+        let host = saved_host().unwrap_or_default();
+        Self { route: Route::Home, deck: DeckState::new(host), doom, link: connect::Link::starting(), wake: None }
     }
 }
 
@@ -87,11 +87,15 @@ impl Apportd {
         let _ = tx.open_url(&format!("http://{host}:{}/apportd.apk", deck_net::PORT));
     }
 
+    /// Makes `host` the computer's address for every mini-app at once, and keeps it.
     pub fn set_host(&mut self, host: String) {
-        let clean = host.trim().to_owned();
-        self.deck.host = clean.clone();
-        self.connect_deck(clean.clone());
-        self.doom.move_to(clean);
+        self.deck.host_edit = TextEdit::new(&host);
+        if host == self.deck.host && self.link.answered { return; }
+        save_host(&host);
+        self.deck.host = host.clone();
+        (self.link.answered, self.link.down_at) = (false, f64::INFINITY);
+        self.connect_deck(host.clone());
+        self.doom.follow(host);
     }
 
     fn connect_deck(&mut self, host: String) {
@@ -104,15 +108,23 @@ impl Apportd {
     }
 }
 
+fn host_file() -> Option<PathBuf> { Some(rune::dirs::AppDirs::new(FOLDER)?.data().join("address")) }
+
 fn saved_host() -> Option<String> {
-    let file: PathBuf = rune::dirs::AppDirs::new(FOLDER)?.data().join("address");
-    std::fs::read_to_string(file).ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+    std::fs::read_to_string(host_file()?).ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+fn save_host(host: &str) {
+    if let Some(f) = host_file() {
+        let _ = f.parent().map(std::fs::create_dir_all);
+        let _ = std::fs::write(f, host);
+    }
 }
 
 fn view(s: &Apportd, cx: &mut Cx<Apportd>) -> El {
     let ([top, right, bottom, left], (width, height)) = (cx.safe_area(), cx.window_size());
     let (w, h) = (width - left - right - ui::EDGE * 2.0, height - top - bottom - ui::EDGE * 1.5);
-    let (name, page) = match s.route {
+    let (name, page) = if s.link.gate != connect::Gate::Open { ("connect", connect::view(s, w, h)) } else { match s.route {
         Route::Home => ("deck", deck::home_view(s, w, h)),
         Route::Wall => ("wall", deck::wall_view(s, w, h)),
         Route::Host => ("host", deck::host_sheet(s, w, h)),
@@ -121,7 +133,7 @@ fn view(s: &Apportd, cx: &mut Cx<Apportd>) -> El {
         Route::Jobs => ("jobs", system::jobs_view(s, w, h)),
         Route::Job => ("job", system::job_view(s, w, h)),
         Route::Doom => doom_phone::page(&s.doom, w, h, (cx.keyboard_inset() - bottom).max(0.0)),
-    };
+    } };
     el().w_full().h_full().fill(ui::black()).child(ui::screen(name, page).absolute(left + ui::EDGE, top + ui::EDGE * 0.75))
 }
 
@@ -131,7 +143,7 @@ fn setup(s: &mut Apportd, wake: Waker) {
     let host = s.deck.host.clone();
     if host.is_empty() { return; }
     s.connect_deck(host.clone());
-    s.doom.begin(Some(host));
+    s.doom.follow(host);
 }
 
 fn poll(s: &mut Apportd, clock: f64, tx: &mut Tx) -> bool {
@@ -146,7 +158,10 @@ fn poll(s: &mut Apportd, clock: f64, tx: &mut Tx) -> bool {
         let dk = &mut s.deck;
         match news {
             DeckNews::Online => if !dk.online { dk.online = true; dk.sys.watching = false; changed = true; },
-            DeckNews::Offline => if dk.online { dk.online = false; dk.sys.watching = false; changed = true; },
+            DeckNews::Offline => if dk.online {
+                (dk.online, dk.sys.watching, s.link.down_at) = (false, false, f64::INFINITY);
+                changed = true;
+            },
             DeckNews::State(snap) => {
                 dk.sys.take(snap);
                 let open = dk.sys.job.clone().filter(|_| s.route == Route::Job);
@@ -162,8 +177,12 @@ fn poll(s: &mut Apportd, clock: f64, tx: &mut Tx) -> bool {
             }
             DeckNews::Stopped(id, ok) => if !ok && dk.sys.stopping.as_deref() == Some(id.as_str()) { dk.sys.stopping = None; changed = true; },
             DeckNews::Log(id, text) => { dk.sys.log = Some((id, text)); dk.sys.log_asked = false; changed = true; }
-            DeckNews::Version(v) => if dk.latest != Some(v) { dk.latest = Some(v); changed = true; tx.animated(); },
+            DeckNews::Version(v) => {
+                s.link.answered = true;
+                if dk.latest != Some(v) { dk.latest = Some(v); changed = true; tx.animated(); }
+            }
             DeckNews::Look(look, rtt) => {
+                s.link.answered = true;
                 if dk.look != look || !dk.online || rtt.is_some() {
                     dk.online = true;
                     dk.look = look;
@@ -173,10 +192,12 @@ fn poll(s: &mut Apportd, clock: f64, tx: &mut Tx) -> bool {
             }
         }
     }
+    changed |= s.link.settle(&s.deck.host, s.deck.online, clock, tx);
     changed
 }
 
 fn on_key(s: &mut Apportd, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.link.gate != connect::Gate::Open { return false; }
     match s.route {
         Route::Doom if doom_phone::on_key(&mut s.doom, event, tx) => true,
         Route::Home => false,
