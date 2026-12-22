@@ -8,7 +8,7 @@
 use super::machines::{Look, Section, plain_sections, sections};
 use super::ui::*;
 use super::*;
-use rune::{Drag, Icon, Phase, ScrollSpec, Spring, WakeKey, icon};
+use rune::{Align, Drag, Icon, Phase, ScrollSpec, Spring, WakeKey, icon};
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
@@ -213,13 +213,17 @@ impl SysState {
     /// The newest change to a control was made or not. Returns whether there is something new to show.
     pub fn done(&mut self, who: &str, what: &str, ok: bool) -> bool {
         for p in self.pending.iter_mut().filter(|p| p.who == who && p.what == what) { p.done = true; }
-        if !ok { self.fail(who, what); }
+        if !ok {
+            let off = self.pending.iter().any(|p| p.what == what && p.value == "off");
+            self.fail(who, what);
+            if what == "laptop-screen" && off { self.failed = Some(("Laptop screen stays on: no other screen is connected".into(), Instant::now())); }
+        }
         !ok
     }
 
     fn fail(&mut self, who: &str, what: &str) {
         if self.sliding.is_none_or(|(w, _)| w != what) { self.pending.retain(|p| !(p.who == who && p.what == what)); }
-        let thing = match what { "volume" => "Volume", "mute" => "Mute", "screen" => "Screen", "brightness" => "Brightness", "fans" => "Fans", _ => "Media" };
+        let thing = match what { "volume" => "Volume", "mute" => "Mute", "screen" => "Screen", "laptop-screen" => "Laptop screen", "brightness" => "Brightness", "fans" => "Fans", _ => "Media" };
         let place = if who == "both" { "both computers" } else { who };
         self.failed = Some((format!("{thing} didn't change on {place}"), Instant::now()));
     }
@@ -236,11 +240,12 @@ impl Apportd {
     pub fn sys_set(&mut self, what: &'static str, value: String, tx: &mut Tx) {
         let sys = &self.deck.sys;
         let who = match (what, sys.target) {
-            ("brightness", _) => "acephos",
+            ("brightness" | "laptop-screen", _) => "acephos",
             (_, Target::Both) if !sys.online("acephos") => "omace",
             (_, t) => t.word(),
         };
-        if sys.shown(sys.showing(), what).as_deref() == Some(value.as_str()) && what != "media" { return; }
+        // The laptop's own screen lights by itself at times: Off is sent again even when it says Off.
+        if sys.shown(who, what).as_deref() == Some(value.as_str()) && !matches!(what, "media" | "laptop-screen") { return; }
         let sys = &mut self.deck.sys;
         if what != "media" {
             sys.pending.retain(|p| !(p.who == who && p.what == what));
@@ -446,7 +451,7 @@ fn toggle(key: &'static str, words: &str, ic: &'static Icon, lit: bool, w: f32, 
 pub fn controls_view(s: &Apportd, w: f32, h: f32) -> El {
     let sys = &s.deck.sys;
     let head = top("Controls", Route::Home, w)
-        .children(sys.failed.as_ref().map(|(words, _)| row().size(w, 52.0).items_center().justify_end().child(small(words.clone(), orange())).absolute(0.0, 0.0)));
+        .children(sys.failed.as_ref().map(|(words, _)| row().size(w, 52.0).items_center().justify_end().child(small(words.clone(), orange()).w(w - 176.0).wrap().align(Align::End)).absolute(0.0, 0.0)));
     if let Some(e) = waiting(s, w) { return page(head, e, w, h); }
     let third = (w - GAP * 2.0) / 3.0;
     let choice = |t: Target, words: &'static str| {
@@ -473,9 +478,24 @@ pub fn controls_view(s: &Apportd, w: f32, h: f32) -> El {
     c = c.child(row().w(w).gap(GAP)
         .child(toggle("sys_mute", if muted { "Muted" } else { "Mute" }, if muted { &icons::MUTED } else { &icons::SOUND }, muted, half, 60.0,
             move |s, tx| { s.sys_set("mute", (if muted { "off" } else { "on" }).into(), tx); tx.instant(); }))
-        .child(toggle("sys_screen", if screen_off { "Screen off" } else { "Screen on" }, &icons::DESKTOP, screen_off, half, 60.0,
+        .child(toggle("sys_screen", match (sys.target, screen_off) {
+            (Target::Acephos, true) => "Monitor off", (Target::Acephos, false) => "Monitor on", (_, true) => "Screen off", _ => "Screen on",
+        }, &icons::DESKTOP, screen_off, half, 60.0,
             move |s, tx| { s.sys_set("screen", (if screen_off { "on" } else { "off" }).into(), tx); tx.instant(); })));
-    if sys.target != Target::Omace && !away("acephos") {
+    let laptop = sys.shown("acephos", "laptop-screen").filter(|_| sys.target != Target::Omace && !away("acephos"));
+    if let Some(now) = &laptop {
+        let to = |value: &'static str, words: &'static str| {
+            let (fill, fg) = if now == value { (ink(), black()) } else { (raised(), ink()) };
+            surface(press_on::<Apportd>(format!("laptop_{value}"), format!("Laptop screen {words}"), move |s: &mut Apportd, tx: &mut Tx| {
+                s.sys_set("laptop-screen", value.into(), tx);
+                tx.haptic(Haptic::Impact(ImpactStrength::Light));
+                tx.instant();
+            }), fill).size(third, 48.0).radius(18.0).continuous_corners().center().child(static_label(words, fg))
+        };
+        c = c.child(row().w(w).gap(GAP).items_center().child(static_label("Laptop screen", ink()).w(third).pl(8.0)).child(to("off", "Off")).child(to("on", "On")));
+    }
+    // With its screen off the laptop refuses a brightness.
+    if sys.target != Target::Omace && !away("acephos") && laptop.as_deref() != Some("off") {
         let bright = sys.shown("acephos", "brightness").and_then(|v| v.parse::<f32>().ok());
         let name = if sys.target == Target::Both { "Laptop brightness" } else { "Brightness" };
         c = c.child(slider("sys_brightness", name, bright.map_or_else(|| "—".into(), |b| format!("{b:.0}%")), bright.unwrap_or(0.0), w, 60.0, |s, d, tx| s.slide("brightness", 1.0, d, tx)));

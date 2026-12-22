@@ -30,7 +30,7 @@ The system pages add fixed verbs; anything else is ignored:
 | Phone sends | Server does | Server answers |
 | --- | --- | --- |
 | `W 1` / `W 2` / `W 0` | starts reporting while a page is open, with every reading, or stops | `D <json>` every 2 s (3 s with every reading), or `E <why>` |
-| `C <who> <what> <value>` | A change, made at once through an open `duo controls`: who is `omace`, `acephos` or `both`; what is `volume` or `fans` 0-100, `brightness` 1-100, `mute` or `screen` on/off, or `media` play-pause/next/previous | `R <who> <what> ok\|no`, for the newest value of a control |
+| `C <who> <what> <value>` | A change, made at once through an open `duo controls`: who is `omace`, `acephos` or `both`; what is `volume` or `fans` 0-100, `brightness` 1-100, `mute` or `screen` on/off, `laptop-screen` on/off (acephos only), or `media` play-pause/next/previous | `R <who> <what> ok\|no`, for the newest value of a control |
 | `X <id>` | `duo stop` on a running or waiting job | `K <id> ok\|no` |
 | `G <id>` | `duo log`, without colours, last 80 lines | `O {"id","log"}` |
 

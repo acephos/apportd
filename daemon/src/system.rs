@@ -326,6 +326,7 @@ fn control(who: &str, what: &str, value: &str) -> Option<[String; 3]> {
         "volume" | "fans" => number(0),
         "brightness" => number(1),
         "mute" | "screen" => matches!(value, "on" | "off"),
+        "laptop-screen" => who == "acephos" && matches!(value, "on" | "off"),
         "media" => matches!(value, "play-pause" | "next" | "previous"),
         _ => false,
     };
@@ -426,7 +427,9 @@ mod tests {
         assert!(control("acephos", "brightness", "1").is_some());
         assert!(control("omace", "media", "next").is_some());
         for (who, value) in [("omace", "0"), ("acephos", "50"), ("both", "100")] { assert!(control(who, "fans", value).is_some()); }
+        for value in ["on", "off"] { assert!(control("acephos", "laptop-screen", value).is_some()); }
         for (who, what, value) in [
+            ("omace", "laptop-screen", "off"), ("both", "laptop-screen", "off"), ("acephos", "laptop-screen", "toggle"),
             ("omace", "volume", "101"), ("omace", "volume", "-1"), ("omace", "volume", "4O"), ("omace", "brightness", "0"),
             ("omace", "fans", "101"), ("omace", "fans", "-1"), ("omace", "fans", "max"), ("omace", "fans", "7.5"),
             ("omace", "mute", "yes"), ("omace", "wall", "restart"), ("omace", "power", "off"), ("everyone", "volume", "4"),
