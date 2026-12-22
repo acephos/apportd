@@ -10,8 +10,9 @@ use std::process::{Command, Stdio};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-/// How often the state is asked for while a phone watches.
+/// How often the state is asked for while a phone watches, and with every reading, which costs more.
 const EVERY: Duration = Duration::from_secs(2);
+const EVERY_FULL: Duration = Duration::from_secs(3);
 /// Jobs that ended, kept per computer.
 const RECENT: usize = 6;
 /// The end of a job's log that the phone gets.
@@ -31,7 +32,8 @@ struct Work {
 
 #[derive(Default)]
 pub struct System {
-    watchers: Mutex<Vec<(u64, TcpStream)>>,
+    /// (client, its stream, whether it wants every reading)
+    watchers: Mutex<Vec<(u64, TcpStream, bool)>>,
     work: Mutex<Work>,
     wake: Condvar,
     /// Jobs in the last state: (id, still running or waiting).
@@ -43,11 +45,11 @@ impl System {
     pub fn take(&self, client: u64, stream: &TcpStream, line: &str) -> bool {
         let words: Vec<&str> = line.split_ascii_whitespace().collect();
         match words.as_slice() {
-            ["W", "1"] => {
+            ["W", how @ ("1" | "2")] => {
                 if let Ok(w) = stream.try_clone() {
                     let mut list = self.watchers.lock().unwrap();
-                    list.retain(|(id, _)| *id != client);
-                    list.push((client, w));
+                    list.retain(|(id, ..)| *id != client);
+                    list.push((client, w, *how == "2"));
                 }
                 self.ask(|w| w.fresh = true);
             }
@@ -75,7 +77,7 @@ impl System {
     }
 
     pub fn leave(&self, client: u64) {
-        self.watchers.lock().unwrap().retain(|(id, _)| *id != client);
+        self.watchers.lock().unwrap().retain(|(id, ..)| *id != client);
     }
 
     fn ask(&self, f: impl FnOnce(&mut Work)) {
@@ -90,18 +92,23 @@ impl System {
             && self.jobs.lock().unwrap().iter().any(|(j, running)| j == id && (*running || !active))
     }
 
-    fn watched(&self) -> bool { !self.watchers.lock().unwrap().is_empty() }
+    /// How often to ask, and whether for every reading; None while nobody watches.
+    fn watched(&self) -> Option<(Duration, bool)> {
+        let list = self.watchers.lock().unwrap();
+        let full = list.iter().any(|w| w.2);
+        (!list.is_empty()).then_some((if full { EVERY_FULL } else { EVERY }, full))
+    }
 
     fn send(&self, line: &str, only: Option<u64>) {
         let mut list = self.watchers.lock().unwrap();
-        list.retain_mut(|(id, s)| only.is_some_and(|o| o != *id) || s.write_all(line.as_bytes()).is_ok());
+        list.retain_mut(|(id, s, _)| only.is_some_and(|o| o != *id) || s.write_all(line.as_bytes()).is_ok());
     }
 
-    /// The worker: one `duo` call at a time, controls first, the state every two seconds while watched.
+    /// The worker: one `duo` call at a time, controls first, the state every few seconds while watched.
     pub fn run(&self) {
         let mut asked = Instant::now() - EVERY;
         loop {
-            enum Task { Set([String; 3]), Stop(String), Log(u64, String), State }
+            enum Task { Set([String; 3]), Stop(String), Log(u64, String), State(bool) }
             let task = {
                 let mut w = self.work.lock().unwrap();
                 loop {
@@ -109,8 +116,8 @@ impl System {
                     if let Some(id) = w.stops.pop() { break Task::Stop(id); }
                     if let Some((c, id)) = w.logs.pop() { break Task::Log(c, id); }
                     let watched = self.watched();
-                    if watched && (w.fresh || asked.elapsed() >= EVERY) { w.fresh = false; break Task::State; }
-                    let wait = if watched { EVERY.saturating_sub(asked.elapsed()) } else { Duration::from_secs(3600) };
+                    if let Some((every, full)) = watched && (w.fresh || asked.elapsed() >= every) { w.fresh = false; break Task::State(full); }
+                    let wait = watched.map_or(Duration::from_secs(3600), |(every, _)| every.saturating_sub(asked.elapsed()));
                     w = self.wake.wait_timeout(w, wait).unwrap().0;
                 }
             };
@@ -129,12 +136,16 @@ impl System {
                     let log = duo(&["log", &id], Duration::from_secs(8)).map(|out| tail(&out)).unwrap_or_default();
                     self.send(&format!("O {}\n", json!({ "id": id, "log": log })), Some(client));
                 }
-                Task::State => {
+                Task::State(full) => {
                     asked = Instant::now();
-                    match duo(&["status", "--json"], Duration::from_secs(20)).and_then(|o| serde_json::from_str::<Value>(&o).ok()) {
+                    let read = |args: &[&str]| duo(args, Duration::from_secs(20)).and_then(|o| serde_json::from_str::<Value>(&o).ok());
+                    // An older duo doesn't know `--full`.
+                    let state = if full { read(&["status", "--json", "--full"]) } else { None };
+                    match state.or_else(|| read(&["status", "--json"])) {
                         Some(mut state) => {
                             *self.jobs.lock().unwrap() = job_ids(&state);
                             trim(&mut state);
+                            state["full"] = full.into();
                             self.send(&format!("D {state}\n"), None);
                         }
                         None => self.send("E duo didn't answer\n", None),

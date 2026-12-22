@@ -7,6 +7,7 @@
 mod connect;
 mod deck;
 mod deck_net;
+mod machines;
 mod system;
 mod update;
 
@@ -48,8 +49,11 @@ pub enum Route {
 }
 
 impl Route {
-    /// Pages that show both computers: the server sends their state while one is open.
-    pub fn watches(self) -> bool { matches!(self, Self::Machines | Self::Controls | Self::Jobs | Self::Job) }
+    /// What the server sends while this page is open: nothing, both computers' state, or the
+    /// state with every reading.
+    pub fn watches(self) -> u8 {
+        match self { Self::Machines => 2, Self::Controls | Self::Jobs | Self::Job => 1, _ => 0 }
+    }
 }
 
 pub struct Apportd {
@@ -147,7 +151,7 @@ fn view(s: &Apportd, cx: &mut Cx<Apportd>) -> El {
         Route::Home => ("deck", deck::home_view(s, w, h)),
         Route::Wall => ("wall", deck::wall_view(s, w, h)),
         Route::Host => ("host", deck::host_sheet(s, w, h)),
-        Route::Machines => ("machines", system::machines_view(s, w, h)),
+        Route::Machines => ("machines", machines::view(s, w, h)),
         Route::Controls => ("controls", system::controls_view(s, w, h)),
         Route::Jobs => ("jobs", system::jobs_view(s, w, h)),
         Route::Job => ("job", system::job_view(s, w, h)),
@@ -170,17 +174,17 @@ fn setup(s: &mut Apportd, wake: Waker) {
 fn poll(s: &mut Apportd, clock: f64, tx: &mut Tx) -> bool {
     s.doom.shown = s.route == Route::Doom;
     let mut changed = doom_phone::poll(&mut s.doom, clock, tx);
-    let watch = s.route.watches() && s.deck.online;
+    let watch = if s.deck.online { s.route.watches() } else { 0 };
     if watch != s.deck.sys.watching {
         s.deck.sys.watching = watch;
-        s.send(format!("W {}", u8::from(watch)));
+        s.send(format!("W {watch}"));
     }
     for news in s.deck.inbox.iter().flat_map(Receiver::try_iter).collect::<Vec<_>>() {
         let dk = &mut s.deck;
         match news {
-            DeckNews::Online => if !dk.online { dk.online = true; dk.sys.watching = false; changed = true; },
+            DeckNews::Online => if !dk.online { dk.online = true; dk.sys.watching = 0; changed = true; },
             DeckNews::Offline => if dk.online {
-                (dk.online, dk.sys.watching, s.link.down_at) = (false, false, f64::INFINITY);
+                (dk.online, dk.sys.watching, s.link.down_at) = (false, 0, f64::INFINITY);
                 changed = true;
             },
             DeckNews::State(snap) => {

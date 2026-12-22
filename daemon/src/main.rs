@@ -7,8 +7,8 @@
 //!   switch walls on both omace and acephos in <1 frame via link.py (127.0.0.1:7669).
 //! - Clients are told `V <versionCode>` of the APK it serves (from `apportd.version`, written
 //!   by phone/build.sh), so the phone can offer the update.
-//! - Both computers, through `duo` (see `system`): `W 1`/`W 0` while a system page is open, then
-//!   `D <state json>` every 2 s; `C WHO WHAT VALUE` changes volume, mute, screen, brightness or
+//! - Both computers, through `duo` (see `system`): `W 1`/`W 0` while a system page is open
+//!   (`W 2` for every reading), then `D <state json>` every 2 or 3 s; `C WHO WHAT VALUE` changes volume, mute, screen, brightness or
 //!   media (answer `R WHO WHAT ok|no`); `X ID` stops a job (`K ID ok|no`); `G ID` asks for the end
 //!   of its log (`O {"id","log"}`). `E why` when duo can't answer.
 

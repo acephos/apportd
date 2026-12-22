@@ -1,6 +1,7 @@
 //! Machines, Controls and Jobs: both computers through `duo`, by way of apportd-server.
 //! The server sends the state every two seconds while one of these pages is open.
 
+use super::machines::{Look, Section, plain_sections, sections};
 use super::ui::*;
 use super::*;
 use rune::{Drag, Icon, Phase, ScrollSpec, Spring, icon};
@@ -38,15 +39,6 @@ static IC_PLAY_PAUSE: Icon = Icon {
     body: r##"<path d="M28,70 L28,186 A12,12 0 0,0 47,196 L128,138 A12,12 0 0,0 128,118 L47,60 A12,12 0 0,0 28,70 Z" fill="currentColor"/><rect x="158" y="64" width="26" height="128" rx="10" fill="currentColor"/><rect x="204" y="64" width="26" height="128" rx="10" fill="currentColor"/>"##,
 };
 #[derive(Clone, Default)]
-pub struct Gpu {
-    pub name: String,
-    pub busy: Option<f32>,
-    pub mem_used: Option<f32>,
-    pub mem: Option<f32>,
-    pub temp: Option<f32>,
-}
-
-#[derive(Clone, Default)]
 pub struct Job {
     pub id: String,
     pub name: String,
@@ -68,16 +60,10 @@ pub struct Machine {
     pub name: String,
     pub online: bool,
     pub why: String,
-    pub cpu: Option<f32>,
-    pub cores: u32,
-    pub mem: Option<f32>,
-    pub mem_free: Option<f32>,
-    pub disk: Option<f32>,
-    pub disk_free: Option<f32>,
-    pub gpus: Vec<Gpu>,
-    pub plugged_in: Option<bool>,
-    pub battery: Option<f32>,
-    pub uptime: Option<f64>,
+    /// Every reading, for the Machines page; empty while another page asks.
+    pub sections: Vec<Section>,
+    /// Whether duo said which readings are wrong; an older one doesn't.
+    pub judged: bool,
     pub chats: Vec<String>,
     /// volume, mute, screen, brightness, as the computer reports them ("60", "off", ...).
     pub settings: Vec<(String, String)>,
@@ -108,22 +94,13 @@ pub fn parse(text: &str) -> Option<Snapshot> {
         from: s(&j["from"]), on: s(&j["on"]), cores: j["cores"].as_u64().unwrap_or(0) as u32, mem: f(&j["mem"]).unwrap_or(0.0),
         gpu: j["gpu"].as_bool().unwrap_or(false), made: j["made"].as_f64().unwrap_or(0.0), began: j["began"].as_f64(), ended: j["ended"].as_f64(),
     };
+    let full = v["full"] == true;
     let machines = v["machines"].as_array()?.iter().map(|m| Machine {
         name: s(&m["name"]),
         online: m["online"].as_bool().unwrap_or(false),
         why: s(&m["why"]),
-        cpu: f(&m["cpu"]),
-        cores: m["cores"].as_u64().unwrap_or(0) as u32,
-        mem: f(&m["mem"]),
-        mem_free: f(&m["mem_free"]),
-        disk: f(&m["disk"]),
-        disk_free: f(&m["disk_free"]),
-        gpus: m["gpus"].as_array().into_iter().flatten().map(|g| Gpu {
-            name: s(&g["name"]), busy: f(&g["busy"]), mem_used: f(&g["mem_used"]), mem: f(&g["mem"]), temp: f(&g["temp"]),
-        }).collect(),
-        plugged_in: m["plugged_in"].as_bool(),
-        battery: f(&m["battery"]),
-        uptime: m["uptime"].as_f64(),
+        sections: if !full || m["online"] != true { Vec::new() } else if m["vitals"].is_array() { sections(&m["vitals"]) } else { plain_sections(m) },
+        judged: m["vitals"].is_array(),
         chats: m["chats"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(str::to_owned)).collect(),
         settings: m["settings"].as_object().into_iter().flatten()
             .map(|(k, v)| (k.clone(), v.as_str().map_or_else(|| v.to_string(), str::to_owned))).collect(),
@@ -160,8 +137,9 @@ impl Target {
 pub struct SysState {
     pub snap: Option<Snapshot>,
     pub trouble: Option<String>,
-    /// The server is sending the state to this phone.
-    pub watching: bool,
+    /// What the server is sending this phone: nothing, the state, or the state with every reading.
+    pub watching: u8,
+    pub look: Look,
     pub target: Target,
     pub pending: Vec<Pending>,
     /// A slider being dragged: (what, value when the finger went down).
@@ -189,7 +167,17 @@ impl SysState {
     fn showing(&self) -> &'static str { if self.target == Target::Acephos { "acephos" } else { "omace" } }
 
     /// The newest snapshot replaces the old; changes the computers have made are now in it.
-    pub fn take(&mut self, snap: Snapshot) {
+    pub fn take(&mut self, mut snap: Snapshot) {
+        if snap.machines.iter().any(|m| !m.sections.is_empty()) {
+            self.look.take(&snap.machines, snap.got);
+        } else {
+            // Another page asked: what Machines last showed stays until it is open again.
+            for m in snap.machines.iter_mut().filter(|m| m.online) {
+                if let Some(was) = self.snap.as_mut().and_then(|s| s.machines.iter_mut().find(|w| w.name == m.name)) {
+                    (m.sections, m.judged) = (std::mem::take(&mut was.sections), was.judged);
+                }
+            }
+        }
         self.pending.retain(|p| !p.done && p.sent.elapsed().as_secs() < 8);
         self.snap = Some(snap);
         self.trouble = None;
@@ -260,7 +248,7 @@ fn span(secs: f64) -> String {
     } else if s < 172_800.0 { format!("{}h {}m", s as u64 / 3600, s as u64 % 3600 / 60) } else { format!("{}d {}h", s as u64 / 86_400, s as u64 % 86_400 / 3600) }
 }
 
-fn up(secs: f64) -> String {
+pub fn up(secs: f64) -> String {
     let m = secs as u64 / 60;
     if m < 60 { format!("Up {m}m") } else if m < 1440 { format!("Up {}h {}m", m / 60, m % 60) } else { format!("Up {}d {}h", m / 1440, m % 1440 / 60) }
 }
@@ -281,11 +269,11 @@ pub fn job_words(j: &Job, now: f64) -> String {
     }
 }
 
-fn gb(n: f32) -> String { if n < 10.0 { format!("{n:.1}") } else { format!("{n:.0}") } }
+pub fn gb(n: f32) -> String { if n < 10.0 { format!("{n:.1}") } else { format!("{n:.0}") } }
 
 // ---------------------------------------------------------------- pages
 
-fn top(name: impl Into<String>, back: Route, w: f32) -> El {
+pub fn top(name: impl Into<String>, back: Route, w: f32) -> El {
     row().w(w).h(52.0).items_center().gap(14.0)
         .child(glyph_on::<Apportd>(0, "sys_back", "Back", &icons::LEFT, (52.0, 52.0), move |s, tx| { s.route = back; tx.instant(); }))
         .child(title(name.into()).w(w - 66.0).truncate())
@@ -296,7 +284,7 @@ fn section(name: &str) -> El {
 }
 
 /// Until the first state arrives, or when it can't.
-fn waiting(s: &Apportd, w: f32) -> Option<El> {
+pub fn waiting(s: &Apportd, w: f32) -> Option<El> {
     let sys = &s.deck.sys;
     if sys.snap.is_some() { return None; }
     let words = if !s.deck.online { "Can't reach the computer".to_owned() } else { sys.trouble.clone().unwrap_or_else(|| "Asking both computers".into()) };
@@ -307,76 +295,6 @@ fn page(head: El, content: El, w: f32, h: f32) -> El {
     col().w(w).h(h).gap(GAP)
         .child(head)
         .child(col().key("sys_scroll").w(w).h(h - 52.0 - GAP).scroll(ScrollSpec::default()).child(content))
-}
-
-fn meter(frac: f32, w: f32) -> El {
-    let full = (w * frac.clamp(0.0, 1.0)).round();
-    el().w(w).h(4.0).radius(2.0).fill(raised()).child(el().size(full, 4.0).radius(2.0).fill(ink()).motion(Spring::new(0.3, 0.0)))
-}
-
-fn metric(name: impl Into<String>, value: String, detail: String, frac: Option<f32>, w: f32) -> El {
-    col().w(w).gap(5.0)
-        .child(small(name.into(), dim()))
-        .child(row().w(w).items_center().justify_between()
-            .child(text(value).font(TextStyle::new(19.0, 700.0).lh(24.0)).color(ink()))
-            .child(text(detail).font(TextStyle::new(12.5, 500.0).lh(16.0)).color(dim()).truncate()))
-        .children(frac.map(|f| meter(f, w)))
-}
-
-fn machine_card(m: &Machine, w: f32) -> El {
-    let iw = w - 32.0;
-    let mut c = col().w(w).radius(24.0).continuous_corners().fill(card()).px(16.0).py(16.0).gap(16.0)
-        .child(col().w(iw).gap(2.0)
-            .child(heading(m.name.clone()))
-            .child(small(if m.online { m.uptime.map_or_else(|| "Online".into(), up) } else { "Away".into() }, if m.online { dim() } else { ink() })));
-    if !m.online {
-        let mut why = if m.why.is_empty() { "No answer".to_owned() } else { m.why.clone() };
-        if let Some(first) = why.get(..1) { why.replace_range(..1, &first.to_uppercase()); }
-        return c.child(body(why, dim()).w(iw).wrap())
-            .child(body("Shut or out of reach. Its jobs wait, and new ones go to the other computer.", dim()).w(iw).wrap());
-    }
-    if let Some(cpu) = m.cpu {
-        c = c.child(metric("Processor", format!("{cpu:.0}%"), format!("{} threads", m.cores), Some(cpu / 100.0), iw));
-    }
-    if let (Some(mem), Some(free)) = (m.mem, m.mem_free) {
-        c = c.child(metric("Memory", format!("{} GB", gb(mem - free)), format!("of {} GB", gb(mem)), Some((mem - free) / mem.max(0.1)), iw));
-    }
-    for g in &m.gpus {
-        let detail = match (g.mem_used, g.mem, g.temp) {
-            (Some(u), Some(t), Some(c)) => format!("{} of {} GB · {c:.0}°C", gb(u), gb(t)),
-            (Some(u), Some(t), None) => format!("{} of {} GB", gb(u), gb(t)),
-            _ => String::new(),
-        };
-        c = c.child(metric(g.name.clone(), g.busy.map_or_else(|| "—".into(), |b| format!("{b:.0}%")), detail, g.busy.map(|b| b / 100.0), iw));
-    }
-    if let (Some(disk), Some(free)) = (m.disk, m.disk_free) {
-        c = c.child(metric("Disk", format!("{} GB free", gb(free)), format!("of {}", gb(disk)), Some((disk - free) / disk.max(1.0)), iw));
-    }
-    c = c.child(match m.battery {
-        Some(b) => metric("Battery", format!("{b:.0}%"), (if m.plugged_in == Some(true) { "Plugged in" } else { "On battery" }).into(), Some(b / 100.0), iw),
-        None => metric("Power", "Mains".into(), String::new(), None, iw),
-    });
-    let (running, waiting) = (m.jobs.iter().filter(|j| j.state == "running").count(), m.jobs.iter().filter(|j| j.state != "running").count());
-    let mut doing: Vec<String> = m.chats.clone();
-    if running > 0 { doing.push(format!("{running} job{} running", if running == 1 { "" } else { "s" })); }
-    if waiting > 0 { doing.push(format!("{waiting} waiting")); }
-    if doing.is_empty() { doing.push("Nothing".into()); }
-    c.child(col().w(iw).gap(4.0)
-        .child(small("Doing", dim()))
-        .children(doing.into_iter().map(|d| static_label(d, ink()).w(iw).truncate())))
-}
-
-pub fn machines_view(s: &Apportd, w: f32, h: f32) -> El {
-    let head = top("Machines", Route::Home, w);
-    let content = match (&s.deck.sys.snap, waiting(s, w)) {
-        (_, Some(e)) => e,
-        (Some(snap), None) => {
-            let half = (w - GAP) / 2.0;
-            row().w(w).gap(GAP).items_start().children(snap.machines.iter().map(|m| machine_card(m, half)))
-        }
-        (None, None) => el(),
-    };
-    page(head, content, w, h)
 }
 
 fn slider(key: &'static str, name: &str, words: String, level: f32, w: f32, h: f32, what: &'static str, low: f32) -> El {

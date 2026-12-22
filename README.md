@@ -4,7 +4,7 @@ A stream deck for a desk setup, on an Android phone. The home screen is a grid o
 
 - **Wall** switches the animated wallpaper on both monitors, drawn by [wall](https://github.com/acephos/wall).
 - **Doom** is the remote for [Doomscroller](https://github.com/acephos/doomscroller), the fullscreen X and Instagram scroller.
-- **Machines** shows two computers side by side: processor, memory, graphics, disk, battery and what each is doing, or that one is away.
+- **Machines** leads with what needs a look on either computer, and why. Below are one computer's sections (processor, memory, graphics, disks, network and more), each a line with its main reading and a small graph; tap one for every reading in it. `duo` names and judges the readings, so new ones appear without an app update.
 - **Controls** sets volume, mute, screen, laptop brightness and media on one computer or both. A change shows at once and is corrected by the next report.
 - **Jobs** lists the builds and renders running, waiting and lately ended on each computer, with the end of each log and a Stop that asks first.
 
@@ -29,7 +29,7 @@ The system pages add fixed verbs; anything else is ignored:
 
 | Phone sends | Server does | Server answers |
 | --- | --- | --- |
-| `W 1` / `W 0` | starts or stops reporting while a page is open | `D <json>` every 2 s, or `E <why>` |
+| `W 1` / `W 2` / `W 0` | starts reporting while a page is open, with every reading, or stops | `D <json>` every 2 s (3 s with every reading), or `E <why>` |
 | `C <who> <what> <value>` | `duo set`: who is `omace`, `acephos` or `both`; what is `volume` 0-100, `brightness` 1-100, `mute` or `screen` on/off, or `media` play-pause/next/previous | `R <who> <what> ok\|no` |
 | `X <id>` | `duo stop` on a running or waiting job | `K <id> ok\|no` |
 | `G <id>` | `duo log`, without colours, last 80 lines | `O {"id","log"}` |
