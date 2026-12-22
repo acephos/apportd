@@ -220,16 +220,59 @@ fn serve_http(mut stream: TcpStream, first_line: String, state: &State) {
     let _ = stream.write_all(resp.as_bytes());
 }
 
+#[derive(PartialEq, Debug)]
+enum Kind {
+    Http,
+    Deck,
+}
+
+/// How long a new connection may stay silent before it is taken for a deck client anyway.
+const FIRST_WORDS: Duration = Duration::from_secs(10);
+
+/// Waits for a new connection's first words instead of guessing from a short silence: over
+/// Tailscale a browser's `GET` can take a quarter of a second or more to arrive. Every deck
+/// client says `S` as soon as it connects, so deck clients are told apart at once.
+fn first_words(stream: &TcpStream) -> Kind {
+    let start = std::time::Instant::now();
+    let mut buf = [0u8; 5];
+    loop {
+        let left = FIRST_WORDS.saturating_sub(start.elapsed());
+        if left.is_zero() || stream.set_read_timeout(Some(left)).is_err() {
+            return Kind::Deck;
+        }
+        let n = match stream.peek(&mut buf) {
+            Ok(0) | Err(_) => return Kind::Deck,
+            Ok(n) => n,
+        };
+        if let Some(kind) = kind_of(&buf[..n]) {
+            return kind;
+        }
+        // Part of a word that could still be GET or HEAD: wait for the rest.
+        thread::sleep(Duration::from_millis(15));
+    }
+}
+
+/// What the first bytes say, or None while they could still be either.
+fn kind_of(bytes: &[u8]) -> Option<Kind> {
+    let could = |word: &[u8]| word.starts_with(&bytes[..bytes.len().min(word.len())]);
+    if bytes.starts_with(b"GET ") || bytes.starts_with(b"HEAD ") {
+        Some(Kind::Http)
+    } else if could(b"GET ") || could(b"HEAD ") {
+        None
+    } else {
+        Some(Kind::Deck)
+    }
+}
+
 fn handle_client(stream: TcpStream, state: Arc<State>) {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let client = NEXT.fetch_add(1, Ordering::Relaxed);
     let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(4)));
 
-    let mut peek_buf = [0u8; 5];
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(80)));
-    let peeked = stream.peek(&mut peek_buf).unwrap_or(0);
-    if peeked >= 4 && (&peek_buf[..4] == b"GET " || &peek_buf[..5] == b"HEAD ") {
+    if first_words(&stream) == Kind::Http {
+        // A download may stall for a while on a bad mobile link without being over.
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
         let mut reader = BufReader::new(match stream.try_clone() {
             Ok(s) => s,
             Err(_) => return,
@@ -348,5 +391,38 @@ fn main() -> io::Result<()> {
 
     loop {
         thread::sleep(Duration::from_secs(3600));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_words_tell_downloads_from_deck_clients() {
+        assert_eq!(kind_of(b"GET /"), Some(Kind::Http));
+        assert_eq!(kind_of(b"HEAD "), Some(Kind::Http));
+        assert_eq!(kind_of(b"S\n"), Some(Kind::Deck));
+        assert_eq!(kind_of(b"L eye"), Some(Kind::Deck));
+        assert_eq!(kind_of(b"G"), None);
+        assert_eq!(kind_of(b"HE"), None);
+        assert_eq!(kind_of(b"GEX"), Some(Kind::Deck));
+    }
+
+    #[test]
+    fn a_slow_get_is_still_a_download() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        let phone = thread::spawn(move || {
+            let mut c = TcpStream::connect(at).unwrap();
+            thread::sleep(Duration::from_millis(400));
+            c.write_all(b"GE").unwrap();
+            thread::sleep(Duration::from_millis(100));
+            c.write_all(b"T /apportd.apk HTTP/1.1\r\n\r\n").unwrap();
+            c
+        });
+        let (server, _) = listener.accept().unwrap();
+        assert_eq!(first_words(&server), Kind::Http);
+        drop(phone.join());
     }
 }
