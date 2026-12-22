@@ -37,3 +37,7 @@ The doomscroller repo's `deploy/rune.sh` checks Rune out at the commit Doom is b
 2. Add it to `phone/Cargo.toml` and a field for its state to `Apportd` in `phone/src/lib.rs`.
 3. Return that field from `part` and `part_ref` for its type: Rune hands its handlers that part of apportd's state.
 4. Give it a button on the home grid in `phone/src/deck.rs` and a `Route`.
+
+## License
+
+MIT, see [LICENSE](LICENSE). The app is built with code from other projects that keep their own licenses: [Rune](https://github.com/acephos/rune), and Doom's screens and fonts from [Doomscroller](https://github.com/acephos/doomscroller) (its fonts are under the SIL Open Font License).
