@@ -8,8 +8,8 @@
 //! - Clients are told `V <versionCode>` of the APK it serves (from `apportd.version`, written
 //!   by phone/build.sh), so the phone can offer the update.
 //! - Both computers, through `duo` (see `system`): `W 1`/`W 0` while a system page is open
-//!   (`W 2` for every reading), then `D <state json>` every 2 or 3 s; `C WHO WHAT VALUE` changes volume, mute, screen, brightness or
-//!   media (answer `R WHO WHAT ok|no`); `X ID` stops a job (`K ID ok|no`); `G ID` asks for the end
+//!   (`W 2` for every reading), then `D <state json>` every 2 or 3 s; `C WHO WHAT VALUE` changes volume, mute, screen, brightness, fans or
+//!   media at once (answer `R WHO WHAT ok|no`, for the newest value of a control); `X ID` stops a job (`K ID ok|no`); `G ID` asks for the end
 //!   of its log (`O {"id","log"}`). `E why` when duo can't answer.
 
 mod apk;
@@ -36,7 +36,7 @@ struct State {
     wall_tx: Sender<String>,
     persist_tx: Sender<String>,
     apk: apk::Apk,
-    system: system::System,
+    system: Arc<system::System>,
 }
 
 /// `L <look>` and, when an APK is served, `V <versionCode>`.
@@ -359,7 +359,7 @@ fn main() -> io::Result<()> {
         wall_tx,
         persist_tx,
         apk: apk::Apk::new(apk_path),
-        system: system::System::default(),
+        system: Arc::default(),
     });
     let st = Arc::clone(&state);
     thread::spawn(move || st.system.run());

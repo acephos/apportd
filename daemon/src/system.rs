@@ -1,13 +1,16 @@
 //! Both computers through `duo`: their state while a phone has a system page open, a fixed set
-//! of controls, and jobs. Every call goes through one worker, one at a time, and the phone's
-//! words are checked against fixed lists before they become arguments (never a shell).
+//! of controls, and jobs. States, logs and stops go through one worker, one at a time. Changes
+//! don't wait for it: they go straight to one `duo controls` that stays open. The phone's words
+//! are checked against fixed lists before they reach `duo` (never a shell).
 
 use serde_json::{Value, json};
 use std::collections::HashSet;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::process::{Command, Stdio};
-use std::sync::{Condvar, Mutex};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// How often the state is asked for while a phone watches, and with every reading, which costs more.
@@ -18,11 +21,15 @@ const RECENT: usize = 6;
 /// The end of a job's log that the phone gets.
 const LOG_LINES: usize = 80;
 const LOG_BYTES: usize = 6000;
+/// Quiet after the last change before the state is asked for again.
+const SETTLED: Duration = Duration::from_millis(300);
+/// A change with no answer for this long is given up.
+const UNANSWERED: Duration = Duration::from_secs(8);
+/// How long `duo controls` stays open once no phone watches.
+const LINGER: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 struct Work {
-    /// `duo set` asks, the latest per computer and control (except media, where every press counts).
-    sets: Vec<[String; 3]>,
     stops: Vec<String>,
     /// (client, job id)
     logs: Vec<(u64, String)>,
@@ -30,10 +37,84 @@ struct Work {
     fresh: bool,
 }
 
+/// The newest value asked of one control, and what is known about it.
+struct Change {
+    set: [String; 3],
+    /// Values sent and not known to be over. `duo` answers only those it made: a value replaced
+    /// by a newer one gets no answer, but the newest always does.
+    waiting: u32,
+    failed: bool,
+    /// When it was last asked or answered.
+    at: Instant,
+}
+
+#[derive(Default)]
+struct Changes(Vec<Change>);
+
+impl Changes {
+    fn asked(&mut self, set: [String; 3]) {
+        let at = Instant::now();
+        match self.0.iter_mut().find(|c| c.set[..2] == set[..2]) {
+            Some(c) => (c.set, c.waiting, c.failed, c.at) = (set, c.waiting + 1, false, at),
+            None => self.0.push(Change { set, waiting: 1, failed: false, at }),
+        }
+    }
+
+    /// Whether this answers the newest value of that control.
+    fn answered(&mut self, who: &str, what: &str, ok: bool) -> bool {
+        let Some(c) = self.0.iter_mut().find(|c| c.set[0] == who && c.set[1] == what) else { return true };
+        // Every media press is answered. Of other values only the one being made and the newest are left.
+        c.waiting = if what == "media" { c.waiting.saturating_sub(1) } else { c.waiting.min(2).saturating_sub(1) };
+        (c.failed, c.at) = (!ok, Instant::now());
+        c.waiting == 0
+    }
+
+    /// Nothing more will be answered: the changes still waiting have failed.
+    fn give_up(&mut self) -> Vec<[String; 3]> {
+        self.0.iter_mut().filter(|c| c.waiting > 0).map(|c| { (c.waiting, c.failed, c.at) = (0, true, Instant::now()); c.set.clone() }).collect()
+    }
+
+    /// How long until the changes have settled; zero when they have.
+    fn unsettled(&self) -> Duration {
+        self.0.iter().map(|c| if c.waiting > 0 { UNANSWERED } else { SETTLED }.saturating_sub(c.at.elapsed())).max().unwrap_or_default()
+    }
+
+    /// A state read since `began` may have looked before a later change was made: it gets the values asked for.
+    fn put_in(&mut self, state: &mut Value, began: Instant) {
+        self.0.retain(|c| c.at >= began || (c.waiting > 0 && c.at.elapsed() < UNANSWERED));
+        for c in self.0.iter().filter(|c| !c.failed) {
+            let [who, what, value] = &c.set;
+            for m in state["machines"].as_array_mut().into_iter().flatten().filter(|m| who == "both" || m["name"] == who.as_str()) {
+                if let Some(now) = m.get_mut("settings").and_then(|s| s.get_mut(what)) {
+                    *now = value.parse::<u32>().map_or_else(|_| value.as_str().into(), Value::from);
+                }
+            }
+        }
+    }
+}
+
+struct Watcher {
+    client: u64,
+    /// Its lines, written by a thread of its own, so a phone with a bad link holds nobody up.
+    lines: Sender<Arc<str>>,
+    /// It wants every reading.
+    full: bool,
+}
+
+/// The open `duo controls`: `WHO WHAT VALUE` lines in, `WHO WHAT ok|no` out.
+struct Open {
+    /// Which one this is, counted from the server's start.
+    number: u64,
+    child: Child,
+    ask: ChildStdin,
+}
+
 #[derive(Default)]
 pub struct System {
-    /// (client, its stream, whether it wants every reading)
-    watchers: Mutex<Vec<(u64, TcpStream, bool)>>,
+    watchers: Mutex<Vec<Watcher>>,
+    controls: Mutex<Option<Open>>,
+    opened: AtomicU64,
+    changes: Mutex<Changes>,
     work: Mutex<Work>,
     wake: Condvar,
     /// Jobs in the last state: (id, still running or waiting).
@@ -42,25 +123,24 @@ pub struct System {
 
 impl System {
     /// One line from a phone. Returns false when it is not a system verb.
-    pub fn take(&self, client: u64, stream: &TcpStream, line: &str) -> bool {
+    pub fn take(self: &Arc<Self>, client: u64, stream: &TcpStream, line: &str) -> bool {
         let words: Vec<&str> = line.split_ascii_whitespace().collect();
         match words.as_slice() {
             ["W", how @ ("1" | "2")] => {
-                if let Ok(w) = stream.try_clone() {
-                    let mut list = self.watchers.lock().unwrap();
-                    list.retain(|(id, ..)| *id != client);
-                    list.push((client, w, *how == "2"));
+                let full = *how == "2";
+                let mut list = self.watchers.lock().unwrap();
+                if let Some(w) = list.iter_mut().find(|w| w.client == client) {
+                    w.full = full;
+                } else if let Ok(stream) = stream.try_clone() {
+                    list.push(Watcher { client, lines: writer(stream), full });
                 }
+                drop(list);
                 self.ask(|w| w.fresh = true);
+                self.open(&mut self.controls.lock().unwrap());
             }
             ["W", "0"] => self.leave(client),
             ["C", who, what, value] => {
-                if let Some(set) = control(who, what, value) {
-                    self.ask(|w| {
-                        if set[1] != "media" { w.sets.retain(|s| s[..2] != set[..2]); }
-                        w.sets.push(set);
-                    });
-                }
+                if let Some(set) = control(who, what, value) { self.change(set); }
             }
             ["X", id] if self.known(id, true) => {
                 let id = (*id).to_owned();
@@ -77,7 +157,68 @@ impl System {
     }
 
     pub fn leave(&self, client: u64) {
-        self.watchers.lock().unwrap().retain(|(id, ..)| *id != client);
+        self.watchers.lock().unwrap().retain(|w| w.client != client);
+    }
+
+    /// Hands a change to `duo controls` at once.
+    fn change(self: &Arc<Self>, set: [String; 3]) {
+        let line = format!("{}\n", set.join(" "));
+        let mut controls = self.controls.lock().unwrap();
+        let mut lost = Vec::new();
+        for again in [true, false] {
+            self.open(&mut controls);
+            // Held while writing, so the answer can't come before the change is noted.
+            let mut changes = self.changes.lock().unwrap();
+            if controls.as_mut().is_some_and(|open| open.ask.write_all(line.as_bytes()).is_ok()) { changes.asked(set); break; }
+            lost.extend(changes.give_up());
+            drop(changes);
+            close(&mut controls);
+            if !again { lost.push(set); break; }
+        }
+        drop(controls);
+        self.failed(lost);
+    }
+
+    fn failed(&self, lost: Vec<[String; 3]>) {
+        if lost.is_empty() { return; }
+        for [who, what, _] in lost { self.send(&format!("R {who} {what} no\n"), None); }
+        self.ask(|w| w.fresh = true);
+    }
+
+    /// Starts `duo controls` unless it is open. A thread passes its answers on until it ends.
+    fn open(self: &Arc<Self>, controls: &mut Option<Open>) {
+        if controls.as_mut().is_some_and(|o| matches!(o.child.try_wait(), Ok(None))) { return; }
+        close(controls);
+        let Ok(mut child) = Command::new("duo").arg("controls").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else { return };
+        let (Some(ask), Some(answers)) = (child.stdin.take(), child.stdout.take()) else { return };
+        let number = self.opened.fetch_add(1, Ordering::Relaxed);
+        *controls = Some(Open { number, child, ask });
+        let (system, began) = (Arc::clone(self), Instant::now());
+        std::thread::spawn(move || {
+            for line in BufReader::new(answers).lines().map_while(Result::ok) {
+                let mut words = line.split(' ');
+                if let (Some(who), Some(what), Some(ok)) = (words.next(), words.next(), words.next()) { system.answer(who, what, ok == "ok"); }
+            }
+            // It ended by itself. What it still had to do is asked once more of a new one, except a media
+            // press, which may have been made: a second one would undo it. One that ends at once is broken.
+            let mut controls = system.controls.lock().unwrap();
+            if controls.as_ref().is_none_or(|o| o.number != number) { return; }
+            close(&mut controls);
+            let works = began.elapsed() > Duration::from_secs(2);
+            if works && system.watched().is_some() { system.open(&mut controls); }
+            let lost = system.changes.lock().unwrap().give_up();
+            drop(controls);
+            let (again, lost): (Vec<_>, Vec<_>) = lost.into_iter().partition(|set| works && set[1] != "media");
+            system.failed(lost);
+            for set in again { system.change(set); }
+        });
+    }
+
+    fn answer(&self, who: &str, what: &str, ok: bool) {
+        if self.changes.lock().unwrap().answered(who, what, ok) {
+            self.send(&format!("R {who} {what} {}\n", if ok { "ok" } else { "no" }), None);
+            self.ask(|w| w.fresh = true);
+        }
     }
 
     fn ask(&self, f: impl FnOnce(&mut Work)) {
@@ -95,38 +236,43 @@ impl System {
     /// How often to ask, and whether for every reading; None while nobody watches.
     fn watched(&self) -> Option<(Duration, bool)> {
         let list = self.watchers.lock().unwrap();
-        let full = list.iter().any(|w| w.2);
+        let full = list.iter().any(|w| w.full);
         (!list.is_empty()).then_some((if full { EVERY_FULL } else { EVERY }, full))
     }
 
     fn send(&self, line: &str, only: Option<u64>) {
-        let mut list = self.watchers.lock().unwrap();
-        list.retain_mut(|(id, s, _)| only.is_some_and(|o| o != *id) || s.write_all(line.as_bytes()).is_ok());
+        let line: Arc<str> = line.into();
+        self.watchers.lock().unwrap().retain(|w| only.is_some_and(|o| o != w.client) || w.lines.send(line.clone()).is_ok());
     }
 
-    /// The worker: one `duo` call at a time, controls first, the state every few seconds while watched.
+    /// The worker: one `duo` call at a time, the state every few seconds while watched and once after the last change.
     pub fn run(&self) {
         let mut asked = Instant::now() - EVERY;
+        let mut seen = Instant::now();
         loop {
-            enum Task { Set([String; 3]), Stop(String), Log(u64, String), State(bool) }
+            enum Task { Stop(String), Log(u64, String), State(bool), Close }
             let task = {
                 let mut w = self.work.lock().unwrap();
                 loop {
-                    if !w.sets.is_empty() { break Task::Set(w.sets.remove(0)); }
                     if let Some(id) = w.stops.pop() { break Task::Stop(id); }
                     if let Some((c, id)) = w.logs.pop() { break Task::Log(c, id); }
                     let watched = self.watched();
-                    if let Some((every, full)) = watched && (w.fresh || asked.elapsed() >= every) { w.fresh = false; break Task::State(full); }
-                    let wait = watched.map_or(Duration::from_secs(3600), |(every, _)| every.saturating_sub(asked.elapsed()));
+                    let wait = if let Some((every, full)) = watched {
+                        seen = Instant::now();
+                        let due = every.saturating_sub(asked.elapsed());
+                        let wait = if w.fresh { due.min(self.changes.lock().unwrap().unsettled()) } else { due };
+                        if wait.is_zero() { w.fresh = false; break Task::State(full); }
+                        wait
+                    } else if self.controls.lock().unwrap().is_some() {
+                        let left = LINGER.saturating_sub(seen.elapsed());
+                        if left.is_zero() { break Task::Close; }
+                        left
+                    } else { Duration::from_secs(3600) };
                     w = self.wake.wait_timeout(w, wait).unwrap().0;
                 }
             };
             match task {
-                Task::Set([who, what, value]) => {
-                    let ok = duo(&["set", &who, &what, &value], Duration::from_secs(10)).is_some();
-                    self.send(&format!("R {who} {what} {}\n", if ok { "ok" } else { "no" }), None);
-                    self.work.lock().unwrap().fresh = true;
-                }
+                Task::Close => close(&mut self.controls.lock().unwrap()),
                 Task::Stop(id) => {
                     let ok = duo(&["stop", &id], Duration::from_secs(15)).is_some();
                     self.send(&format!("K {id} {}\n", if ok { "ok" } else { "no" }), None);
@@ -145,6 +291,7 @@ impl System {
                         Some(mut state) => {
                             *self.jobs.lock().unwrap() = job_ids(&state);
                             trim(&mut state);
+                            self.changes.lock().unwrap().put_in(&mut state, asked);
                             state["full"] = full.into();
                             self.send(&format!("D {state}\n"), None);
                         }
@@ -156,12 +303,27 @@ impl System {
     }
 }
 
-/// The phone's control, checked word by word: `duo set WHO WHAT VALUE`.
+/// Ends `duo controls`: it stops when its input closes, and is waited for elsewhere.
+fn close(controls: &mut Option<Open>) {
+    if let Some(Open { mut child, ask, .. }) = controls.take() {
+        drop(ask);
+        std::thread::spawn(move || child.wait());
+    }
+}
+
+/// A thread that writes lines to a phone until it fails or nobody has lines for it.
+fn writer(mut stream: TcpStream) -> Sender<Arc<str>> {
+    let (lines, inbox) = mpsc::channel::<Arc<str>>();
+    std::thread::spawn(move || { for line in inbox { if stream.write_all(line.as_bytes()).is_err() { break; } } });
+    lines
+}
+
+/// The phone's control, checked word by word: a `WHO WHAT VALUE` line for `duo controls`.
 fn control(who: &str, what: &str, value: &str) -> Option<[String; 3]> {
     if !["omace", "acephos", "both"].contains(&who) { return None; }
     let number = |low: u32| value.len() <= 3 && value.parse::<u32>().is_ok_and(|n| (low..=100).contains(&n));
     let fits = match what {
-        "volume" => number(0),
+        "volume" | "fans" => number(0),
         "brightness" => number(1),
         "mute" | "screen" => matches!(value, "on" | "off"),
         "media" => matches!(value, "play-pause" | "next" | "previous"),
@@ -263,13 +425,49 @@ mod tests {
         assert!(control("both", "volume", "40").is_some());
         assert!(control("acephos", "brightness", "1").is_some());
         assert!(control("omace", "media", "next").is_some());
+        for (who, value) in [("omace", "0"), ("acephos", "50"), ("both", "100")] { assert!(control(who, "fans", value).is_some()); }
         for (who, what, value) in [
             ("omace", "volume", "101"), ("omace", "volume", "-1"), ("omace", "volume", "4O"), ("omace", "brightness", "0"),
+            ("omace", "fans", "101"), ("omace", "fans", "-1"), ("omace", "fans", "max"), ("omace", "fans", "7.5"),
             ("omace", "mute", "yes"), ("omace", "wall", "restart"), ("omace", "power", "off"), ("everyone", "volume", "4"),
             ("omace", "volume", "0040"), ("omace;rm", "volume", "4"), ("omace", "media", "next;ls"),
         ] {
             assert!(control(who, what, value).is_none(), "{who} {what} {value}");
         }
+    }
+
+    #[test]
+    fn a_state_never_undoes_a_later_change() {
+        let set = |v: &str| ["both", "fans", v].map(str::to_owned);
+        let state = || json!({"machines": [{"name": "omace", "settings": {"fans": 100, "volume": 50}}, {"name": "acephos", "settings": {"fans": 100}}, {"name": "x", "settings": {}}]});
+        let mut c = Changes::default();
+        let began = Instant::now();
+        for v in ["10", "20", "30"] { c.asked(set(v)); }
+        // 10 was being made, 20 was replaced and has no answer, 30 is the newest.
+        assert!(!c.answered("both", "fans", true) && c.unsettled() > SETTLED);
+        assert!(c.answered("both", "fans", true) && c.unsettled() <= SETTLED);
+        let mut s = state();
+        c.put_in(&mut s, began);
+        assert_eq!((&s["machines"][0]["settings"], &s["machines"][1]["settings"]["fans"]), (&json!({"fans": 30, "volume": 50}), &json!(30)));
+        assert_eq!(s["machines"][2]["settings"], json!({}));
+        // One read after the change is right as it is.
+        std::thread::sleep(Duration::from_millis(2));
+        let mut s = state();
+        c.put_in(&mut s, Instant::now());
+        assert_eq!(s, state());
+        assert!(c.0.is_empty() && c.unsettled().is_zero());
+        // A change that failed shows what the computer says.
+        c.asked(set("40"));
+        assert!(c.answered("both", "fans", false));
+        c.put_in(&mut s, began);
+        assert_eq!(s, state());
+    }
+
+    #[test]
+    fn every_media_press_is_answered() {
+        let mut c = Changes::default();
+        for _ in 0..3 { c.asked(["omace", "media", "next"].map(str::to_owned)); }
+        assert_eq!([0; 3].map(|_| c.answered("omace", "media", true)), [false, false, true]);
     }
 
     #[test]

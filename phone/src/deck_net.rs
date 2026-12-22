@@ -20,8 +20,8 @@ pub enum DeckNews {
     State(crate::system::Snapshot),
     /// Why the state can't be had.
     Trouble(String),
-    /// A change the computer has made (who, what).
-    Done(String, String),
+    /// The newest change to a control is over (who, what, whether it was made).
+    Done(String, String, bool),
     /// A job stop that worked or not.
     Stopped(String, bool),
     /// The end of a job's log.
@@ -33,6 +33,7 @@ pub enum DeckNews {
 pub fn run(host: String, commands: Receiver<String>, news: Sender<DeckNews>, wake: Waker) {
     let mut wait = Duration::ZERO;
     let mut pending: Option<String> = None;
+    let mut down = Instant::now();
     loop {
         if pending.is_none() {
             match commands.recv_timeout(wait) {
@@ -43,9 +44,13 @@ pub fn run(host: String, commands: Receiver<String>, news: Sender<DeckNews>, wak
         }
         if let Ok(stream) = connect(&host) {
             wait = Duration::ZERO;
+            // A change that waited too long was already shown as failed: it must not happen now.
+            let late = down.elapsed() >= crate::system::ANSWER;
+            let first = pending.take().into_iter().chain(commands.try_iter()).filter(|c| !(late && c.starts_with("C "))).collect();
             let _ = news.send(DeckNews::Online);
             wake();
-            talk(stream, pending.take(), &commands, &news, &wake);
+            talk(stream, first, &commands, &news, &wake);
+            down = Instant::now();
         }
         wait = if wait.is_zero() {
             Duration::from_millis(250)
@@ -71,7 +76,7 @@ fn connect(host: &str) -> std::io::Result<TcpStream> {
 
 fn talk(
     mut stream: TcpStream,
-    first: Option<String>,
+    first: Vec<String>,
     commands: &Receiver<String>,
     news: &Sender<DeckNews>,
     wake: &Waker,
@@ -123,7 +128,7 @@ fn talk(
         let _ = reader.join();
         return;
     }
-    if let Some(cmd) = first {
+    for cmd in first {
         if cmd.starts_with("L ") { let _ = sent_at_tx.send(Instant::now()); }
         if stream.write_all(format!("{cmd}\n").as_bytes()).is_err() {
             let _ = stream.shutdown(Shutdown::Both);
@@ -172,7 +177,7 @@ fn system_news(line: &str) -> Option<DeckNews> {
     Some(match tag {
         "D" => DeckNews::State(crate::system::parse(rest)?),
         "E" => DeckNews::Trouble(rest.to_owned()),
-        "R" => { let mut w = rest.split(' '); DeckNews::Done(w.next()?.to_owned(), w.next()?.to_owned()) }
+        "R" => { let mut w = rest.split(' '); DeckNews::Done(w.next()?.to_owned(), w.next()?.to_owned(), w.next()? == "ok") }
         "K" => { let (id, ok) = rest.split_once(' ')?; DeckNews::Stopped(id.to_owned(), ok == "ok") }
         "O" => {
             let v: serde_json::Value = serde_json::from_str(rest).ok()?;

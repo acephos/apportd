@@ -197,9 +197,7 @@ fn poll(s: &mut Apportd, clock: f64, tx: &mut Tx) -> bool {
                 changed = true;
             }
             DeckNews::Trouble(why) => { dk.sys.trouble = Some(why); changed = true; }
-            DeckNews::Done(who, what) => {
-                for p in dk.sys.pending.iter_mut().filter(|p| p.who == who && p.what == what) { p.done = true; }
-            }
+            DeckNews::Done(who, what, ok) => if dk.sys.done(&who, &what, ok) { changed = true; },
             DeckNews::Stopped(id, ok) => if !ok && dk.sys.stopping.as_deref() == Some(id.as_str()) { dk.sys.stopping = None; changed = true; },
             DeckNews::Log(id, text) => { dk.sys.log = Some((id, text)); dk.sys.log_asked = false; changed = true; }
             DeckNews::Version(v) => {
@@ -217,12 +215,19 @@ fn poll(s: &mut Apportd, clock: f64, tx: &mut Tx) -> bool {
             }
         }
     }
+    changed |= s.pace_changes(tx);
     let fetching = s.update.fetching();
     changed |= s.update.poll(clock, tx);
     // Android is about to ask something: show why.
     if fetching && !s.update.fetching() && s.route != Route::Update { s.route = Route::Update; changed = true; }
     changed |= s.link.settle(&s.deck.host, s.deck.online, clock, tx);
     changed
+}
+
+/// Something shared to apportd from another app: Doom opens reels and X posts on the monitor.
+fn on_share(s: &mut Apportd, content: rune::SharedContent, tx: &mut Tx) {
+    s.route = Route::Doom;
+    s.doom.open_shared(content.text.as_deref().unwrap_or_default(), tx);
 }
 
 fn on_key(s: &mut Apportd, event: &KeyEvent, tx: &mut Tx) -> bool {
@@ -257,7 +262,7 @@ pub fn start() {
         on_key: Some(on_key),
         ..AppSpec::new("apportd", (412.0, 915.0), Apportd::default, view)
     };
-    App::new(spec).app_id("apportd").run();
+    App::new(spec).app_id("apportd").on_share(on_share).run();
 }
 
 rune::android_main!(start);

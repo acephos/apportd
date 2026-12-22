@@ -1,12 +1,16 @@
 //! Machines, Controls and Jobs: both computers through `duo`, by way of apportd-server.
 //! The server sends the state every two seconds while one of these pages is open.
+//!
+//! A change shows at once and goes out while the finger still moves. Its value stays on screen
+//! until a state read after it was made arrives, so an older state can't move a bar back; one that
+//! wasn't made, or got no answer, says so and the bar goes to what the computer has.
 
 use super::machines::{Look, Section, plain_sections, sections};
 use super::ui::*;
 use super::*;
-use rune::{Drag, Icon, Phase, ScrollSpec, Spring, icon};
+use rune::{Drag, Icon, Phase, ScrollSpec, Spring, WakeKey, icon};
 use serde_json::Value;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub static IC_MACHINES: Icon = Icon {
     name: "app-machines",
@@ -110,6 +114,15 @@ pub fn parse(text: &str) -> Option<Snapshot> {
     Some(Snapshot { machines, at: v["at"].as_f64().unwrap_or(0.0), got: Instant::now() })
 }
 
+/// The least time between two values of a bar being dragged: about a frame.
+const PACE: Duration = Duration::from_millis(16);
+/// A change with no answer for this long has failed.
+pub const ANSWER: Duration = Duration::from_secs(8);
+/// How long a failure stays on screen.
+const FAILURE: Duration = Duration::from_secs(5);
+/// The timer `pace_changes` runs on.
+const CHANGES: WakeKey = WakeKey::new(0x6368_616e_6765);
+
 /// A change shown at once and kept until the computer reports it.
 pub struct Pending {
     pub who: String,
@@ -144,6 +157,11 @@ pub struct SysState {
     pub pending: Vec<Pending>,
     /// A slider being dragged: (what, value when the finger went down).
     pub sliding: Option<(&'static str, f32)>,
+    /// The newest value of the bar being dragged while it waits for its turn, and when the last one went out.
+    unsent: Option<String>,
+    paced: Option<Instant>,
+    /// What couldn't be changed, and when that was known.
+    failed: Option<(String, Instant)>,
     /// The job page, its log, and whether a stop is being asked about or was sent.
     pub job: Option<String>,
     pub log: Option<(String, String)>,
@@ -163,6 +181,13 @@ impl SysState {
         self.snap.as_ref().and_then(|s| s.machine(machine)).is_some_and(|m| m.online)
     }
 
+    /// The chosen computers whose fans can be set.
+    fn fans(&self) -> Vec<&'static str> {
+        let can = |name: &&str| self.snap.as_ref().and_then(|s| s.machine(name)).is_some_and(|m| m.online && m.settings.iter().any(|(k, _)| k == "fans"));
+        let chosen: &[&'static str] = match self.target { Target::Omace => &["omace"], Target::Acephos => &["acephos"], Target::Both => &["omace", "acephos"] };
+        chosen.iter().copied().filter(can).collect()
+    }
+
     /// The machine whose settings the Controls page shows.
     fn showing(&self) -> &'static str { if self.target == Target::Acephos { "acephos" } else { "omace" } }
 
@@ -178,10 +203,25 @@ impl SysState {
                 }
             }
         }
-        self.pending.retain(|p| !p.done && p.sent.elapsed().as_secs() < 8);
+        // The answer to an earlier value may cross the newest one on its way, hence the half second.
+        self.pending.retain(|p| !p.done || p.sent.elapsed() < Duration::from_millis(500) || self.sliding.is_some_and(|(w, _)| w == p.what));
         self.snap = Some(snap);
         self.trouble = None;
         if let Some(id) = &self.stopping && !self.job_by_id(id).is_some_and(|j| active(&j.state)) { self.stopping = None; }
+    }
+
+    /// The newest change to a control was made or not. Returns whether there is something new to show.
+    pub fn done(&mut self, who: &str, what: &str, ok: bool) -> bool {
+        for p in self.pending.iter_mut().filter(|p| p.who == who && p.what == what) { p.done = true; }
+        if !ok { self.fail(who, what); }
+        !ok
+    }
+
+    fn fail(&mut self, who: &str, what: &str) {
+        if self.sliding.is_none_or(|(w, _)| w != what) { self.pending.retain(|p| !(p.who == who && p.what == what)); }
+        let thing = match what { "volume" => "Volume", "mute" => "Mute", "screen" => "Screen", "brightness" => "Brightness", "fans" => "Fans", _ => "Media" };
+        let place = if who == "both" { "both computers" } else { who };
+        self.failed = Some((format!("{thing} didn't change on {place}"), Instant::now()));
     }
 
     pub fn job_by_id(&self, id: &str) -> Option<&Job> {
@@ -193,7 +233,7 @@ pub fn active(state: &str) -> bool { matches!(state, "syncing" | "queued" | "cor
 
 impl Apportd {
     /// Changes a setting on the chosen computer(s), showing it at once.
-    pub fn sys_set(&mut self, what: &'static str, value: String) {
+    pub fn sys_set(&mut self, what: &'static str, value: String, tx: &mut Tx) {
         let sys = &self.deck.sys;
         let who = match (what, sys.target) {
             ("brightness", _) => "acephos",
@@ -206,7 +246,71 @@ impl Apportd {
             sys.pending.retain(|p| !(p.who == who && p.what == what));
             sys.pending.push(Pending { who: who.to_owned(), what, value: value.clone(), sent: Instant::now(), done: false });
         }
-        self.send(format!("C {who} {what} {value}"));
+        self.change(format!("C {who} {what} {value}"), tx);
+    }
+
+    /// Sends a change at once, or in its turn while a finger drags a bar.
+    fn change(&mut self, line: String, tx: &mut Tx) {
+        let sys = &mut self.deck.sys;
+        sys.failed = None;
+        if sys.sliding.is_some() && sys.paced.is_some_and(|t| t.elapsed() < PACE) { sys.unsent = Some(line); tx.wake_after_key(CHANGES, PACE); return; }
+        (sys.unsent, sys.paced) = (None, Some(Instant::now()));
+        tx.wake_after_key(CHANGES, ANSWER);
+        self.send(line);
+    }
+
+    /// The finger is up: what it left the bar at goes out now.
+    fn let_go(&mut self, tx: &mut Tx) {
+        self.deck.sys.sliding = None;
+        if let Some(line) = self.deck.sys.unsent.take() { self.change(line, tx); }
+    }
+
+    /// Sends the value a dragged bar waits with when its turn has come, and gives up on changes nobody answered.
+    pub fn pace_changes(&mut self, tx: &mut Tx) -> bool {
+        let sys = &mut self.deck.sys;
+        let (mut changed, mut next) = (false, Duration::MAX);
+        if let Some(line) = sys.unsent.take() {
+            let left = sys.paced.map_or(Duration::ZERO, |t| PACE.saturating_sub(t.elapsed()));
+            if left.is_zero() {
+                sys.paced = Some(Instant::now());
+                if let Some(out) = &self.deck.out { let _ = out.send(line); }
+            } else { (sys.unsent, next) = (Some(line), left); }
+        }
+        if let Some(p) = sys.pending.iter().find(|p| !p.done && p.sent.elapsed() >= ANSWER) {
+            let (who, what) = (p.who.clone(), p.what);
+            sys.fail(&who, what);
+            changed = true;
+        }
+        for p in sys.pending.iter().filter(|p| !p.done) { next = next.min(ANSWER.saturating_sub(p.sent.elapsed())); }
+        if let Some((_, at)) = sys.failed {
+            let left = FAILURE.saturating_sub(at.elapsed());
+            if left.is_zero() { (sys.failed, changed) = (None, true); } else { next = next.min(left); }
+        }
+        if next < Duration::MAX { tx.wake_after_key(CHANGES, next + Duration::from_millis(1)); }
+        changed
+    }
+
+    fn set_fans(&mut self, to: u8, tx: &mut Tx) {
+        let sys = &mut self.deck.sys;
+        let who = match sys.fans()[..] { [] => return, [one] => one, _ => "both" };
+        sys.pending.retain(|p| p.what != "fans");
+        sys.pending.push(Pending { who: who.to_owned(), what: "fans", value: to.to_string(), sent: Instant::now(), done: false });
+        self.change(format!("C {who} fans {to}"), tx);
+    }
+
+    fn slide_fans(&mut self, d: &Drag, tx: &mut Tx) {
+        let sys = &self.deck.sys;
+        let now = sys.fans().first().and_then(|m| sys.shown(m, "fans")).and_then(|v| v.parse::<f32>().ok());
+        match d.phase {
+            Phase::Down => self.deck.sys.sliding = now.map(|v| ("fans", v)),
+            Phase::Move => if let Some(("fans", from)) = self.deck.sys.sliding && d.dx.abs() > 3.0 {
+                let to = settle(from + d.dx / d.w.max(1.0) * 100.0);
+                if now == Some(f32::from(to)) { return; }
+                if to % 50 == 0 { tx.haptic(Haptic::Impact(ImpactStrength::Light)); }
+                self.set_fans(to, tx);
+            },
+            Phase::Up => self.let_go(tx),
+        }
     }
 
     pub fn send(&self, line: String) {
@@ -232,14 +336,24 @@ impl Apportd {
             Phase::Move => if let Some((w, from)) = self.deck.sys.sliding && w == what && d.dx.abs() > 3.0 {
                 let to = (from + d.dx / d.w.max(1.0) * 100.0).round().clamp(low, 100.0);
                 if to == low || to == 100.0 { tx.haptic(Haptic::Impact(ImpactStrength::Light)); }
-                self.sys_set(what, format!("{to}"));
+                self.sys_set(what, format!("{to}"), tx);
             },
-            Phase::Up => self.deck.sys.sliding = None,
+            Phase::Up => self.let_go(tx),
         }
     }
 }
 
+/// A fan level under the finger: near Quiet, Medium or Max it is that.
+fn settle(level: f32) -> u8 {
+    let level = level.round().clamp(0.0, 100.0);
+    [0.0, 50.0, 100.0].into_iter().find(|m| (level - m).abs() <= 4.0).unwrap_or(level) as u8
+}
+
 // ---------------------------------------------------------------- words
+
+fn fan_words(level: f32) -> String {
+    match level as u8 { 0 => "Quiet".into(), 50 => "Medium".into(), 100 => "Max".into(), n => format!("{n}%") }
+}
 
 fn span(secs: f64) -> String {
     let s = secs.max(0.0);
@@ -297,7 +411,7 @@ fn page(head: El, content: El, w: f32, h: f32) -> El {
         .child(col().key("sys_scroll").w(w).h(h - 52.0 - GAP).scroll(ScrollSpec::default()).child(content))
 }
 
-fn slider(key: &'static str, name: &str, words: String, level: f32, w: f32, h: f32, what: &'static str, low: f32) -> El {
+fn slider(key: &'static str, name: &str, words: String, level: f32, w: f32, h: f32, slide: impl Fn(&mut Apportd, &Drag, &mut Tx) + 'static) -> El {
     let line = |c: Color| row().size(w, h).px(20.0).items_center().justify_between()
         .child(static_label(name.to_owned(), c)).child(static_label(words.clone(), c)).absolute(0.0, 0.0);
     let full = (w * level.clamp(0.0, 100.0) / 100.0).round();
@@ -305,7 +419,22 @@ fn slider(key: &'static str, name: &str, words: String, level: f32, w: f32, h: f
         .fill(raised()).press_scale(0.985).child(line(ink()))
         .child(el().key(format!("{key}_level")).size(full, h).absolute(0.0, 0.0).clip_rounded(0.0).fill(ink())
             .motion(Spring::new(0.08, 0.0)).child(line(black())))
-        .on_drag(move |s: &mut Apportd, d: &mut Drag, tx: &mut Tx| s.slide(what, low, d, tx)).touch_drags_at_once()
+        .on_drag(move |s: &mut Apportd, d: &mut Drag, tx: &mut Tx| slide(s, d, tx)).touch_drags_at_once()
+}
+
+/// The fans of the chosen computers, with the three usual levels under the bar.
+fn fans(sys: &SysState, w: f32) -> Option<El> {
+    let level = sys.fans().first().and_then(|m| sys.shown(m, "fans"))?.parse::<f32>().ok()?;
+    let bar = slider("sys_fans", "Fans", fan_words(level), level, w, 60.0, |s, d, tx| s.slide_fans(d, tx));
+    let mark = |to: u8, words: &'static str| {
+        let on = level as u8 == to;
+        let e = press_on::<Apportd>(format!("fans_{to}"), format!("Fans {words}"), move |s: &mut Apportd, tx: &mut Tx| {
+            s.set_fans(to, tx);
+            tx.animated();
+        }).size(w / 3.0, 44.0).px(20.0).items_center().child(small(words, if on { ink() } else { dim() }));
+        match to { 0 => e.justify_start(), 50 => e.justify_center(), _ => e.justify_end() }
+    };
+    Some(col().w(w).child(bar).child(row().w(w).child(mark(0, "Quiet")).child(mark(50, "Medium")).child(mark(100, "Max"))))
 }
 
 fn toggle(key: &'static str, words: &str, ic: &'static Icon, lit: bool, w: f32, h: f32, f: impl Fn(&mut Apportd, &mut Tx) + 'static) -> El {
@@ -316,7 +445,8 @@ fn toggle(key: &'static str, words: &str, ic: &'static Icon, lit: bool, w: f32, 
 
 pub fn controls_view(s: &Apportd, w: f32, h: f32) -> El {
     let sys = &s.deck.sys;
-    let head = top("Controls", Route::Home, w);
+    let head = top("Controls", Route::Home, w)
+        .children(sys.failed.as_ref().map(|(words, _)| row().size(w, 52.0).items_center().justify_end().child(small(words.clone(), orange())).absolute(0.0, 0.0)));
     if let Some(e) = waiting(s, w) { return page(head, e, w, h); }
     let third = (w - GAP * 2.0) / 3.0;
     let choice = |t: Target, words: &'static str| {
@@ -339,19 +469,20 @@ pub fn controls_view(s: &Apportd, w: f32, h: f32) -> El {
     let note = match sys.target { Target::Both if away("acephos") => Some("acephos is away: changes go to omace only"), Target::Both => Some("Shows omace; changes go to both"), _ => None };
     c = c.children(note.map(|n| small(n, dim()).pl(8.0)));
     c = c.child(slider("sys_volume", "Volume", match volume { None => "No speaker".into(), Some(_) if muted => "Muted".into(), Some(v) => format!("{v:.0}%") },
-        if muted { 0.0 } else { volume.unwrap_or(0.0) }, w, 60.0, "volume", 0.0));
+        if muted { 0.0 } else { volume.unwrap_or(0.0) }, w, 60.0, |s, d, tx| s.slide("volume", 0.0, d, tx)));
     c = c.child(row().w(w).gap(GAP)
         .child(toggle("sys_mute", if muted { "Muted" } else { "Mute" }, if muted { &icons::MUTED } else { &icons::SOUND }, muted, half, 60.0,
-            move |s, tx| { s.sys_set("mute", (if muted { "off" } else { "on" }).into()); tx.instant(); }))
+            move |s, tx| { s.sys_set("mute", (if muted { "off" } else { "on" }).into(), tx); tx.instant(); }))
         .child(toggle("sys_screen", if screen_off { "Screen off" } else { "Screen on" }, &icons::DESKTOP, screen_off, half, 60.0,
-            move |s, tx| { s.sys_set("screen", (if screen_off { "on" } else { "off" }).into()); tx.instant(); })));
+            move |s, tx| { s.sys_set("screen", (if screen_off { "on" } else { "off" }).into(), tx); tx.instant(); })));
     if sys.target != Target::Omace && !away("acephos") {
         let bright = sys.shown("acephos", "brightness").and_then(|v| v.parse::<f32>().ok());
         let name = if sys.target == Target::Both { "Laptop brightness" } else { "Brightness" };
-        c = c.child(slider("sys_brightness", name, bright.map_or_else(|| "—".into(), |b| format!("{b:.0}%")), bright.unwrap_or(0.0), w, 60.0, "brightness", 1.0));
+        c = c.child(slider("sys_brightness", name, bright.map_or_else(|| "—".into(), |b| format!("{b:.0}%")), bright.unwrap_or(0.0), w, 60.0, |s, d, tx| s.slide("brightness", 1.0, d, tx)));
     }
+    c = c.children(fans(sys, w));
     let media = |key: &'static str, words: &'static str, ic: &'static Icon, value: &'static str| {
-        surface(press_on::<Apportd>(key, words, move |s: &mut Apportd, tx: &mut Tx| { s.sys_set("media", value.into()); tx.haptic(Haptic::Impact(ImpactStrength::Light)); }), raised())
+        surface(press_on::<Apportd>(key, words, move |s: &mut Apportd, tx: &mut Tx| { s.sys_set("media", value.into(), tx); tx.haptic(Haptic::Impact(ImpactStrength::Light)); }), raised())
             .size(third, 64.0).radius(20.0).continuous_corners().center().child(icon(ic, 24.0).color(ink()))
     };
     c = c.child(section("Media"))
@@ -493,5 +624,49 @@ pub fn pad_words(s: &Apportd, which: Route) -> String {
                 (r, w) => format!("{r} running, {w} waiting"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fans_settle_on_the_marks_and_follow_the_choice() {
+        assert_eq!([-9.0, 4.0, 5.0, 46.0, 54.4, 70.2, 96.0, 130.0].map(settle), [0, 0, 5, 50, 50, 70, 100, 100]);
+        assert_eq!([0.0, 50.0, 70.0, 100.0].map(fan_words), ["Quiet", "Medium", "70%", "Max"]);
+        let snap = |a: &str| parse(&format!(r#"{{"at":1,"machines":[{{"name":"omace","online":true,"settings":{{"fans":100}}}},{{"name":"acephos",{a}}}]}}"#));
+        let mut sys = SysState { snap: snap(r#""online":true,"settings":{"fans":50}"#), target: Target::Both, ..SysState::default() };
+        assert_eq!((sys.fans(), sys.shown("omace", "fans").as_deref()), (vec!["omace", "acephos"], Some("100")));
+        sys.snap = snap(r#""online":true,"settings":{"volume":5}"#);
+        assert_eq!(sys.fans(), ["omace"]);
+        sys.target = Target::Acephos;
+        assert!(sys.fans().is_empty());
+        sys.snap = snap(r#""online":false"#);
+        sys.target = Target::Both;
+        assert_eq!(sys.fans(), ["omace"]);
+    }
+
+    #[test]
+    fn a_change_stays_until_it_is_in_the_state_and_a_failure_shows() {
+        let snap = |fans: u8| parse(&format!(r#"{{"at":1,"machines":[{{"name":"omace","online":true,"settings":{{"fans":{fans}}}}}]}}"#)).unwrap();
+        let ago = |ms: u64| Instant::now().checked_sub(Duration::from_millis(ms)).unwrap();
+        let ask = |sent| Pending { who: "omace".into(), what: "fans", value: "30".into(), sent, done: false };
+        let shows = |sys: &SysState| sys.shown("omace", "fans").unwrap();
+        let mut sys = SysState::default();
+        sys.take(snap(100));
+        sys.pending.push(ask(ago(2000)));
+        sys.take(snap(100));
+        assert_eq!(shows(&sys), "30", "an older state moved the bar back");
+        assert!(!sys.done("omace", "fans", true));
+        sys.take(snap(30));
+        assert!(sys.pending.is_empty() && shows(&sys) == "30");
+        // The answer to the value before crossed this one on its way.
+        sys.pending.push(ask(ago(0)));
+        sys.done("omace", "fans", true);
+        sys.take(snap(70));
+        assert_eq!(shows(&sys), "30");
+        assert!(sys.done("omace", "fans", false));
+        assert_eq!((shows(&sys).as_str(), sys.failed.unwrap().0.as_str()), ("70", "Fans didn't change on omace"));
     }
 }

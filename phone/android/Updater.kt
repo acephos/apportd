@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.FileObserver
@@ -22,7 +23,27 @@ import kotlin.concurrent.thread
 class App : Application() {
     override fun onCreate() {
         super.onCreate()
+        Radio.start(this)
         Updater.start(this)
+    }
+}
+
+/**
+ * Keeps the Wi-Fi radio from napping between packets while apportd is on screen, so a tap leaves
+ * and its answer arrives at once. Let go as soon as another app or the lock screen is in front.
+ */
+object Radio {
+    private var lock: WifiManager.WifiLock? = null
+
+    fun start(app: Application) {
+        @Suppress("DEPRECATION")
+        val mode = if (Build.VERSION.SDK_INT >= 29) WifiManager.WIFI_MODE_FULL_LOW_LATENCY else WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        lock = (app.getSystemService(Context.WIFI_SERVICE) as? WifiManager)?.createWifiLock(mode, "apportd")
+            ?.apply { setReferenceCounted(false) }
+    }
+
+    fun awake(on: Boolean) {
+        runCatching { lock?.run { if (on) acquire() else release() } }
     }
 }
 
@@ -130,9 +151,10 @@ object Updater : Application.ActivityLifecycleCallbacks {
 
     override fun onActivityResumed(activity: Activity) {
         top = activity
+        Radio.awake(true)
         back()
     }
-    override fun onActivityPaused(activity: Activity) {}
+    override fun onActivityPaused(activity: Activity) = Radio.awake(false)
     override fun onActivityDestroyed(activity: Activity) { if (top === activity) top = null }
     override fun onActivityCreated(activity: Activity, saved: Bundle?) {}
     override fun onActivityStarted(activity: Activity) {}
