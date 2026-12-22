@@ -2,7 +2,7 @@
 
 A stream deck for a desk setup, on an Android phone. The home screen is a grid of buttons; each opens a small app that controls something on the computers:
 
-- **Wall** switches the animated wallpaper on both monitors.
+- **Wall** switches the animated wallpaper on both monitors, drawn by [wall](https://github.com/acephos/wall).
 - **Doom** is the remote for [Doomscroller](https://github.com/acephos/doomscroller), the fullscreen X and Instagram scroller.
 
 It is one native app built with [Rune](https://github.com/acephos/rune). Each mini-app is its own Rust crate compiled into it: Doom is the `phone` crate of the doomscroller repo, used as it is.
