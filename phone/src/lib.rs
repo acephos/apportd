@@ -6,6 +6,7 @@
 
 mod deck;
 mod deck_net;
+mod system;
 
 use deck::DeckState;
 use deck_net::DeckNews;
@@ -39,6 +40,15 @@ pub enum Route {
     Wall,
     Doom,
     Host,
+    Machines,
+    Controls,
+    Jobs,
+    Job,
+}
+
+impl Route {
+    /// Pages that show both computers: the server sends their state while one is open.
+    pub fn watches(self) -> bool { matches!(self, Self::Machines | Self::Controls | Self::Jobs | Self::Job) }
 }
 
 pub struct Apportd {
@@ -106,6 +116,10 @@ fn view(s: &Apportd, cx: &mut Cx<Apportd>) -> El {
         Route::Home => ("deck", deck::home_view(s, w, h)),
         Route::Wall => ("wall", deck::wall_view(s, w, h)),
         Route::Host => ("host", deck::host_sheet(s, w, h)),
+        Route::Machines => ("machines", system::machines_view(s, w, h)),
+        Route::Controls => ("controls", system::controls_view(s, w, h)),
+        Route::Jobs => ("jobs", system::jobs_view(s, w, h)),
+        Route::Job => ("job", system::job_view(s, w, h)),
         Route::Doom => doom_phone::page(&s.doom, w, h, (cx.keyboard_inset() - bottom).max(0.0)),
     };
     el().w_full().h_full().fill(ui::black()).child(ui::screen(name, page).absolute(left + ui::EDGE, top + ui::EDGE * 0.75))
@@ -123,11 +137,31 @@ fn setup(s: &mut Apportd, wake: Waker) {
 fn poll(s: &mut Apportd, clock: f64, tx: &mut Tx) -> bool {
     s.doom.shown = s.route == Route::Doom;
     let mut changed = doom_phone::poll(&mut s.doom, clock, tx);
+    let watch = s.route.watches() && s.deck.online;
+    if watch != s.deck.sys.watching {
+        s.deck.sys.watching = watch;
+        s.send(format!("W {}", u8::from(watch)));
+    }
     for news in s.deck.inbox.iter().flat_map(Receiver::try_iter).collect::<Vec<_>>() {
         let dk = &mut s.deck;
         match news {
-            DeckNews::Online => if !dk.online { dk.online = true; changed = true; },
-            DeckNews::Offline => if dk.online { dk.online = false; changed = true; },
+            DeckNews::Online => if !dk.online { dk.online = true; dk.sys.watching = false; changed = true; },
+            DeckNews::Offline => if dk.online { dk.online = false; dk.sys.watching = false; changed = true; },
+            DeckNews::State(snap) => {
+                dk.sys.take(snap);
+                let open = dk.sys.job.clone().filter(|_| s.route == Route::Job);
+                if let Some(id) = open && !dk.sys.log_asked && dk.sys.job_by_id(&id).is_some_and(|j| system::active(&j.state)) {
+                    dk.sys.log_asked = true;
+                    if let Some(out) = &dk.out { let _ = out.send(format!("G {id}")); }
+                }
+                changed = true;
+            }
+            DeckNews::Trouble(why) => { dk.sys.trouble = Some(why); changed = true; }
+            DeckNews::Done(who, what) => {
+                for p in dk.sys.pending.iter_mut().filter(|p| p.who == who && p.what == what) { p.done = true; }
+            }
+            DeckNews::Stopped(id, ok) => if !ok && dk.sys.stopping.as_deref() == Some(id.as_str()) { dk.sys.stopping = None; changed = true; },
+            DeckNews::Log(id, text) => { dk.sys.log = Some((id, text)); dk.sys.log_asked = false; changed = true; }
             DeckNews::Version(v) => if dk.latest != Some(v) { dk.latest = Some(v); changed = true; tx.animated(); },
             DeckNews::Look(look, rtt) => {
                 if dk.look != look || !dk.online || rtt.is_some() {
@@ -146,6 +180,7 @@ fn on_key(s: &mut Apportd, event: &KeyEvent, tx: &mut Tx) -> bool {
     match s.route {
         Route::Doom if doom_phone::on_key(&mut s.doom, event, tx) => true,
         Route::Home => false,
+        Route::Job if event.key == Key::Escape => { s.route = Route::Jobs; tx.instant(); true }
         _ if event.key == Key::Escape => { s.route = Route::Home; tx.instant(); true }
         _ => false,
     }

@@ -12,6 +12,16 @@ pub enum DeckNews {
     Look(String, Option<u16>),
     /// The versionCode of the apportd the computer serves.
     Version(u32),
+    /// Both computers' state, while a system page is open.
+    State(crate::system::Snapshot),
+    /// Why the state can't be had.
+    Trouble(String),
+    /// A change the computer has made (who, what).
+    Done(String, String),
+    /// A job stop that worked or not.
+    Stopped(String, bool),
+    /// The end of a job's log.
+    Log(String, String),
     Online,
     Offline,
 }
@@ -89,6 +99,11 @@ fn talk(
                     break;
                 }
                 wake_r();
+            } else if let Some(item) = system_news(trimmed) {
+                if news_r.send(item).is_err() {
+                    break;
+                }
+                wake_r();
             }
         }
     });
@@ -100,7 +115,7 @@ fn talk(
         return;
     }
     if let Some(cmd) = first {
-        let _ = sent_at_tx.send(Instant::now());
+        if cmd.starts_with("L ") { let _ = sent_at_tx.send(Instant::now()); }
         if stream.write_all(format!("{cmd}\n").as_bytes()).is_err() {
             let _ = stream.shutdown(Shutdown::Both);
             let _ = reader.join();
@@ -111,7 +126,7 @@ fn talk(
     loop {
         match commands.recv_timeout(Duration::from_secs(20)) {
             Ok(cmd) => {
-                let _ = sent_at_tx.send(Instant::now());
+                if cmd.starts_with("L ") { let _ = sent_at_tx.send(Instant::now()); }
                 if stream.write_all(format!("{cmd}\n").as_bytes()).is_err() {
                     break;
                 }
@@ -126,4 +141,20 @@ fn talk(
     }
     let _ = stream.shutdown(Shutdown::Both);
     let _ = reader.join();
+}
+
+/// A line about the computers: `D json`, `E why`, `R who what ok|no`, `K id ok|no`, `O json`.
+fn system_news(line: &str) -> Option<DeckNews> {
+    let (tag, rest) = line.split_once(' ')?;
+    Some(match tag {
+        "D" => DeckNews::State(crate::system::parse(rest)?),
+        "E" => DeckNews::Trouble(rest.to_owned()),
+        "R" => { let mut w = rest.split(' '); DeckNews::Done(w.next()?.to_owned(), w.next()?.to_owned()) }
+        "K" => { let (id, ok) = rest.split_once(' ')?; DeckNews::Stopped(id.to_owned(), ok == "ok") }
+        "O" => {
+            let v: serde_json::Value = serde_json::from_str(rest).ok()?;
+            DeckNews::Log(v["id"].as_str()?.to_owned(), v["log"].as_str().unwrap_or_default().to_owned())
+        }
+        _ => return None,
+    })
 }

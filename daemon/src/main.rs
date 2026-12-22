@@ -6,6 +6,12 @@
 //!   switch walls on both omace and acephos in <1 frame via link.py (127.0.0.1:7669).
 //! - Clients are told `V <versionCode>` of the APK it serves (from `apportd.version`, written
 //!   by phone/build.sh), so the phone can offer the update.
+//! - Both computers, through `duo` (see `system`): `W 1`/`W 0` while a system page is open, then
+//!   `D <state json>` every 2 s; `C WHO WHAT VALUE` changes volume, mute, screen, brightness or
+//!   media (answer `R WHO WHAT ok|no`); `X ID` stops a job (`K ID ok|no`); `G ID` asks for the end
+//!   of its log (`O {"id","log"}`). `E why` when duo can't answer.
+
+mod system;
 
 use std::env;
 use std::fs::{self, File};
@@ -13,6 +19,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -27,6 +34,7 @@ struct State {
     wall_tx: Sender<String>,
     persist_tx: Sender<String>,
     apk_path: PathBuf,
+    system: system::System,
 }
 
 /// `L <look>` and, when an APK is served, `V <versionCode>`.
@@ -213,6 +221,8 @@ fn serve_http(mut stream: TcpStream, first_line: String, state: &State) {
 }
 
 fn handle_client(stream: TcpStream, state: Arc<State>) {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let client = NEXT.fetch_add(1, Ordering::Relaxed);
     let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(4)));
 
@@ -263,10 +273,13 @@ fn handle_client(stream: TcpStream, state: Arc<State>) {
                     let _ = (&stream).write_all(hello(&state).as_bytes());
                 } else if cmd == "P" || cmd == "ping" {
                     let _ = (&stream).write_all(b"P\n");
+                } else {
+                    state.system.take(client, &stream, cmd);
                 }
             }
         }
     }
+    state.system.leave(client);
     let _ = stream.shutdown(Shutdown::Both);
 }
 
@@ -318,7 +331,10 @@ fn main() -> io::Result<()> {
         wall_tx,
         persist_tx,
         apk_path,
+        system: system::System::default(),
     });
+    let st = Arc::clone(&state);
+    thread::spawn(move || st.system.run());
 
     // At boot Tailscale may not be up yet: keep asking for its address.
     let st = Arc::clone(&state);

@@ -1,27 +1,48 @@
 #!/bin/bash
 # Builds the apportd Android APK and puts it where apportd-server serves it:
 # http://THE-COMPUTER:7668/apportd.apk. Set APPORTD_HOST to the computer's address to build it in.
+#
+# The Rust library compiles through `duo run` (on whichever computer has room) and comes back
+# as out/libapportd_phone.so; packaging and signing stay here, where the key is. Without duo
+# it compiles here. `./build.sh lib` only compiles the library into out/ (what duo runs);
+# PREBUILT_SO=path skips the compile.
 set -euo pipefail
 cd "$(dirname "$(realpath "$0")")"
-sdk=${ANDROID_HOME:-$HOME/Storage/agent/android-sdk}
+for sdk in "${ANDROID_HOME:-}" "$HOME/Storage/agent/android-sdk" "$HOME/Android/Sdk"; do [[ -d $sdk/ndk ]] && break; done
 rune=${RUNE:-$HOME/Projects/rune-doom}
 export JAVA_HOME=${JAVA_HOME:-/usr/lib/jvm/java-17-openjdk}
 newest() { ls -d "$1"/*/ | sort -V | tail -1; }
+
+lib() {
+  local ndk
+  ndk=$(newest "$sdk/ndk")toolchains/llvm/prebuilt/linux-x86_64/bin
+  export CC_aarch64_linux_android=$ndk/aarch64-linux-android26-clang
+  export AR_aarch64_linux_android=$ndk/llvm-ar
+  export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$CC_aarch64_linux_android
+  export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C force-unwind-tables=no -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,--gc-sections"
+  export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$HOME/Projects/.doom-target/phone}
+  nice cargo build --release --lib --target aarch64-linux-android
+  mkdir -p out
+  cp "$CARGO_TARGET_DIR/aarch64-linux-android/release/libapportd_phone.so" out/
+}
+
+if [[ ${1:-} == lib ]]; then
+  lib
+  exit
+fi
+if [[ -z ${PREBUILT_SO:-} ]]; then
+  rm -f out/libapportd_phone.so
+  if command -v duo >/dev/null; then
+    duo run -m 5 ${APPORTD_HOST:+--env APPORTD_HOST=$APPORTD_HOST} --get out/libapportd_phone.so -- ./build.sh lib
+  else
+    lib
+  fi
+  PREBUILT_SO=out/libapportd_phone.so
+fi
 tools=$(newest "$sdk/build-tools")
 jar=$(newest "$sdk/platforms")android.jar
-ndk=$(newest "$sdk/ndk")toolchains/llvm/prebuilt/linux-x86_64/bin
-export CC_aarch64_linux_android=$ndk/aarch64-linux-android26-clang
-export AR_aarch64_linux_android=$ndk/llvm-ar
-export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$CC_aarch64_linux_android
-export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C force-unwind-tables=no -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,--gc-sections"
-export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$HOME/Projects/.doom-target/phone}
+out=${CARGO_TARGET_DIR:-$HOME/Projects/.doom-target/phone}/apportd-apk
 
-if [[ -z ${PREBUILT_SO:-} ]]; then
-  nice cargo build --release --lib --target aarch64-linux-android
-  PREBUILT_SO=$CARGO_TARGET_DIR/aarch64-linux-android/release/libapportd_phone.so
-fi
-
-out=$CARGO_TARGET_DIR/apportd-apk
 rm -rf "$out"
 mkdir -p "$out/apk/lib/arm64-v8a" "$out/dex"
 cp "$PREBUILT_SO" "$out/apk/lib/arm64-v8a/libapportd_phone.so"

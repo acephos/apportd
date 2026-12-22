@@ -4,6 +4,11 @@ A stream deck for a desk setup, on an Android phone. The home screen is a grid o
 
 - **Wall** switches the animated wallpaper on both monitors, drawn by [wall](https://github.com/acephos/wall).
 - **Doom** is the remote for [Doomscroller](https://github.com/acephos/doomscroller), the fullscreen X and Instagram scroller.
+- **Machines** shows two computers side by side: processor, memory, graphics, disk, battery and what each is doing, or that one is away.
+- **Controls** sets volume, mute, screen, laptop brightness and media on one computer or both. A change shows at once and is corrected by the next report.
+- **Jobs** lists the builds and renders running, waiting and lately ended on each computer, with the end of each log and a Stop that asks first.
+
+Machines, Controls and Jobs read and drive `duo`, the tool that shares work between the two computers; the server needs it on its `PATH`.
 
 It is one native app built with [Rune](https://github.com/acephos/rune). Each mini-app is its own Rust crate compiled into it: Doom is the `phone` crate of the doomscroller repo, used as it is.
 
@@ -15,6 +20,17 @@ daemon/   apportd-server, which runs on the computer
 ```
 
 `apportd-server` listens on the computer's Tailscale address and on loopback, port 7668. The phone keeps one connection to it: `L <look>` switches the wall, and the server answers with the current look and `V <versionCode>` of the APK it serves. `GET /apportd.apk` downloads that APK, which is what the app's Update button opens.
+
+The system pages add fixed verbs; anything else is ignored:
+
+| Phone sends | Server does | Server answers |
+| --- | --- | --- |
+| `W 1` / `W 0` | starts or stops reporting while a page is open | `D <json>` every 2 s, or `E <why>` |
+| `C <who> <what> <value>` | `duo set`: who is `omace`, `acephos` or `both`; what is `volume` 0-100, `brightness` 1-100, `mute` or `screen` on/off, or `media` play-pause/next/previous | `R <who> <what> ok\|no` |
+| `X <id>` | `duo stop` on a running or waiting job | `K <id> ok\|no` |
+| `G <id>` | `duo log`, without colours, last 80 lines | `O {"id","log"}` |
+
+One worker runs these one at a time, and asks `duo` for state only while some phone watches. There is no verb for power off, reboot or sleep.
 
 ## Building
 
@@ -29,7 +45,7 @@ git clone -b doom https://github.com/acephos/rune rune-doom
 The doomscroller repo's `deploy/rune.sh` checks Rune out at the commit Doom is built with.
 
 - **Server:** `cd daemon && cargo build --release`, then run `target/release/apportd-server` (as a systemd user service, for instance). `APPORTD_BIND` overrides the address it listens on.
-- **Phone:** `phone/build.sh` builds the APK, signs it, and puts it where the server serves it. Set `APPORTD_HOST` to the computer's Tailscale address to build it in; without it the app asks on first start.
+- **Phone:** `phone/build.sh` builds the APK, signs it, and puts it where the server serves it. Set `APPORTD_HOST` to the computer's Tailscale address to build it in; without it the app asks on first start. With `duo` installed the Rust library compiles through `duo run` and comes back to `phone/out/`; packaging and signing stay on the computer that has the key. Without `duo` it compiles locally, and `PREBUILT_SO=path` skips the compile.
 
 ## Adding a mini-app
 

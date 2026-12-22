@@ -103,6 +103,8 @@ pub struct DeckState {
     pub pull_x: f32,
     pub out: Option<Sender<String>>,
     pub inbox: Option<Receiver<deck_net::DeckNews>>,
+    /// Machines, Controls and Jobs.
+    pub sys: system::SysState,
 }
 
 impl DeckState {
@@ -118,6 +120,7 @@ impl DeckState {
             pull_x: 0.0,
             out: None,
             inbox: None,
+            sys: system::SysState::default(),
         }
     }
 
@@ -244,9 +247,16 @@ pub fn home_view(s: &Apportd, w: f32, h: f32) -> El {
             },
         ));
 
+    let go = |route: Route| move |s: &mut Apportd, tx: &mut Tx| { s.route = route; tx.instant(); };
+    let more = row().w(w).h(pad_h).gap(pad_gap)
+        .child(deck_pad("pad_machines", "Machines", system::pad_words(s, Route::Machines), &system::IC_MACHINES, card(), ink(), pad_w, pad_h, go(Route::Machines)))
+        .child(deck_pad("pad_controls", "Controls", system::pad_words(s, Route::Controls), &system::IC_CONTROLS, card(), ink(), pad_w, pad_h, go(Route::Controls)));
+    let last = row().w(w).h(pad_h).gap(pad_gap)
+        .child(deck_pad("pad_jobs", "Jobs", system::pad_words(s, Route::Jobs), &system::IC_JOBS, card(), ink(), pad_w, pad_h, go(Route::Jobs)));
+
     col().w(w).h(h).gap(22.0)
         .child(header)
-        .child(pads)
+        .child(col().w(w).gap(pad_gap).child(pads).child(more).child(last))
 }
 
 /// One 4-across squircle wall pad — matches Doom's `Like | Repost | Following | Send` row.
