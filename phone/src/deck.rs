@@ -64,6 +64,11 @@ static IC_DOOM: Icon = Icon {
     view: 256.0,
     body: r##"<rect x="52" y="28" width="152" height="200" rx="24" fill="none" stroke="currentColor" stroke-width="20"/><path d="M92,92 L164,92 M92,132 L164,132 M92,172 L136,172" stroke="currentColor" stroke-width="20" stroke-linecap="round"/>"##,
 };
+pub static IC_UPDATE: Icon = Icon {
+    name: "update",
+    view: 256.0,
+    body: r##"<path d="M128,36 L128,150 M80,104 L128,152 L176,104 M44,160 L44,204 L212,204 L212,160" fill="none" stroke="currentColor" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/>"##,
+};
 static IC_SETTINGS: Icon = Icon {
     name: "gear-six-bold",
     view: 256.0,
@@ -193,7 +198,8 @@ pub fn home_view(s: &Apportd, w: f32, h: f32) -> El {
         .child(
             row().items_center().gap(14.0)
                 .children((!dk.online).then(|| small("Offline", dim())))
-                .children(s.update_ready().then(|| plain_on::<Apportd>("get_update", "Update", (96.0, 44.0), true, |s, tx| s.get_update(tx))))
+                .children(s.update.done.as_ref().map(|t| small(t.clone(), dim())))
+                .children(s.update_ready().then(|| plain_on::<Apportd>("get_update", &if s.update.fetching() { format!("{:.0}%", s.update.part() * 100.0) } else { "Update".to_owned() }, (96.0, 44.0), true, |s, tx| s.get_update(tx))))
                 .child(glyph_on::<Apportd>(0, "deck_settings", "Settings", &IC_SETTINGS, (52.0, 52.0), |s, tx| {
                     s.deck.host_edit = TextEdit::new(&s.deck.host);
                     s.link.bad = None;

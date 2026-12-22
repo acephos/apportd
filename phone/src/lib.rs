@@ -8,6 +8,7 @@ mod connect;
 mod deck;
 mod deck_net;
 mod system;
+mod update;
 
 use deck::DeckState;
 use deck_net::DeckNews;
@@ -43,6 +44,7 @@ pub enum Route {
     Controls,
     Jobs,
     Job,
+    Update,
 }
 
 impl Route {
@@ -56,6 +58,7 @@ pub struct Apportd {
     pub doom: Doom,
     /// Whether the computer answers, and so whether the pages show.
     pub link: connect::Link,
+    pub update: update::Updater,
     wake: Option<Waker>,
 }
 
@@ -64,7 +67,7 @@ impl Default for Apportd {
         let mut doom = Doom::default();
         doom.leading = Some(deck::to_deck);
         let host = saved_host().unwrap_or_default();
-        Self { route: Route::Home, deck: DeckState::new(host), doom, link: connect::Link::starting(), wake: None }
+        Self { route: Route::Home, deck: DeckState::new(host), doom, link: connect::Link::starting(), update: update::Updater::default(), wake: None }
     }
 }
 
@@ -81,10 +84,26 @@ impl Apportd {
     /// True when the computer serves a newer apportd than this one.
     pub fn update_ready(&self) -> bool { self.deck.latest.is_some_and(|v| v > VERSION) }
 
-    /// Opens the newer apportd's download; Android then offers to install it.
-    pub fn get_update(&self, tx: &mut Tx) {
-        let host = self.deck.host.split(':').next().unwrap_or(&self.deck.host).to_owned();
-        let _ = tx.open_url(&format!("http://{host}:{}/apportd.apk", deck_net::PORT));
+    /// Shows the update's page, and starts the update unless it is already under way.
+    pub fn get_update(&mut self, tx: &mut Tx) {
+        if !self.update.busy() { self.update.start(&self.deck.host, self.wake.clone()); }
+        self.route = Route::Update;
+        tx.instant();
+    }
+
+    pub fn update_again(&mut self, tx: &mut Tx) {
+        match self.update.step {
+            update::Step::Allow | update::Step::Confirm => self.update.hand_over(),
+            _ => self.update.start(&self.deck.host, self.wake.clone()),
+        }
+        tx.animated();
+    }
+
+    /// Back home; a download carries on, anything else is over.
+    pub fn leave_update(&mut self, tx: &mut Tx) {
+        self.update.leave();
+        self.route = Route::Home;
+        tx.instant();
     }
 
     /// Makes `host` the computer's address for every mini-app at once, and keeps it.
@@ -124,7 +143,7 @@ fn save_host(host: &str) {
 fn view(s: &Apportd, cx: &mut Cx<Apportd>) -> El {
     let ([top, right, bottom, left], (width, height)) = (cx.safe_area(), cx.window_size());
     let (w, h) = (width - left - right - ui::EDGE * 2.0, height - top - bottom - ui::EDGE * 1.5);
-    let (name, page) = if s.link.gate != connect::Gate::Open { ("connect", connect::view(s, w, h)) } else { match s.route {
+    let (name, page) = if s.link.gate != connect::Gate::Open && !(s.route == Route::Update && s.update.busy()) { ("connect", connect::view(s, w, h)) } else { match s.route {
         Route::Home => ("deck", deck::home_view(s, w, h)),
         Route::Wall => ("wall", deck::wall_view(s, w, h)),
         Route::Host => ("host", deck::host_sheet(s, w, h)),
@@ -132,6 +151,7 @@ fn view(s: &Apportd, cx: &mut Cx<Apportd>) -> El {
         Route::Controls => ("controls", system::controls_view(s, w, h)),
         Route::Jobs => ("jobs", system::jobs_view(s, w, h)),
         Route::Job => ("job", system::job_view(s, w, h)),
+        Route::Update => ("update", update::view(s, w, h)),
         Route::Doom => doom_phone::page(&s.doom, w, h, (cx.keyboard_inset() - bottom).max(0.0)),
     } };
     el().w_full().h_full().fill(ui::black()).child(ui::screen(name, page).absolute(left + ui::EDGE, top + ui::EDGE * 0.75))
@@ -140,6 +160,7 @@ fn view(s: &Apportd, cx: &mut Cx<Apportd>) -> El {
 fn setup(s: &mut Apportd, wake: Waker) {
     s.wake = Some(wake.clone());
     s.doom.attach(wake);
+    if s.update.resume() { s.route = Route::Update; }
     let host = s.deck.host.clone();
     if host.is_empty() { return; }
     s.connect_deck(host.clone());
@@ -192,11 +213,16 @@ fn poll(s: &mut Apportd, clock: f64, tx: &mut Tx) -> bool {
             }
         }
     }
+    let fetching = s.update.fetching();
+    changed |= s.update.poll(clock, tx);
+    // Android is about to ask something: show why.
+    if fetching && !s.update.fetching() && s.route != Route::Update { s.route = Route::Update; changed = true; }
     changed |= s.link.settle(&s.deck.host, s.deck.online, clock, tx);
     changed
 }
 
 fn on_key(s: &mut Apportd, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.route == Route::Update && event.key == Key::Escape { s.leave_update(tx); return true; }
     if s.link.gate != connect::Gate::Open { return false; }
     match s.route {
         Route::Doom if doom_phone::on_key(&mut s.doom, event, tx) => true,

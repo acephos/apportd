@@ -5,7 +5,7 @@
 # The Rust library compiles through `duo run` (on whichever computer has room) and comes back
 # as out/libapportd_phone.so; packaging and signing stay here, where the key is. Without duo
 # it compiles here. `./build.sh lib` only compiles the library into out/ (what duo runs);
-# PREBUILT_SO=path skips the compile.
+# PREBUILT_SO=path skips the compile; APPORTD_SERVE=folder puts the APK there instead (tests).
 set -euo pipefail
 cd "$(dirname "$(realpath "$0")")"
 for sdk in "${ANDROID_HOME:-}" "$HOME/Storage/agent/android-sdk" "$HOME/Android/Sdk"; do [[ -d $sdk/ndk ]] && break; done
@@ -48,18 +48,21 @@ mkdir -p "$out/apk/lib/arm64-v8a" "$out/dex"
 cp "$PREBUILT_SO" "$out/apk/lib/arm64-v8a/libapportd_phone.so"
 "$tools/aapt2" compile --dir res -o "$out/res.zip"
 "$tools/aapt2" link -I "$jar" --manifest AndroidManifest.xml --proguard "$out/aapt.pro" -o "$out/raw.apk" "$out/res.zip"
-kotlinc -cp "$jar" -jvm-target 11 -d "$out/classes.jar" "$rune"/crates/rune/android/src/main/java/dev/rune/*.kt 2>&1 | grep -v '^warning' || true
+kotlinc -cp "$jar" -jvm-target 11 -d "$out/classes.jar" "$rune"/crates/rune/android/src/main/java/dev/rune/*.kt android/*.kt 2>&1 | grep -v '^warning' || true
 stdlib=/usr/share/kotlin/lib/kotlin-stdlib.jar
 "$JAVA_HOME/bin/java" -cp "$tools/lib/d8.jar" com.android.tools.r8.R8 --release --lib "$jar" --min-api 26 \
   --output "$out/dex" --pg-conf "$out/aapt.pro" --pg-conf "$rune/crates/rune/android/proguard-rules.pro" "$out/classes.jar" "$stdlib"
 cp "$out"/dex/*.dex "$out/apk/"
 (cd "$out/apk" && zip -q ../raw.apk ./*.dex && zip -q -0 ../raw.apk lib/arm64-v8a/*.so)
 "$tools/zipalign" -f -P 16 4 "$out/raw.apk" "$out/aligned.apk"
-mkdir -p "$HOME/.local/share/apportd"
+serve=${APPORTD_SERVE:-$HOME/.local/share/apportd}
+mkdir -p "$serve" "$HOME/.local/share/apportd"
 key=$HOME/.local/share/apportd/phone.keystore
 [[ -f $key ]] || "$JAVA_HOME/bin/keytool" -genkeypair -noprompt -keystore "$key" -storepass android -keypass android \
   -alias apportd -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=apportd" 2>/dev/null
-"$tools/apksigner" sign --ks "$key" --ks-pass pass:android --out "$HOME/.local/share/apportd/apportd.apk" "$out/aligned.apk"
-grep -o 'versionCode="[0-9]*"' AndroidManifest.xml | tr -dc 0-9 >"$HOME/.local/share/apportd/apportd.version"
-cp "$HOME/.local/share/apportd/apportd.apk" ./apportd.apk
-ls -lh "$HOME/.local/share/apportd/apportd.apk"
+"$tools/apksigner" sign --v4-signing-enabled false --ks "$key" --ks-pass pass:android --out "$serve/apportd.apk.new" "$out/aligned.apk"
+# In one step, so a phone never downloads half of an old and half of a new one.
+mv -f "$serve/apportd.apk.new" "$serve/apportd.apk"
+grep -o 'versionCode="[0-9]*"' AndroidManifest.xml | tr -dc 0-9 >"$serve/apportd.version"
+[[ -n ${APPORTD_SERVE:-} ]] || cp "$serve/apportd.apk" ./apportd.apk
+ls -lh "$serve/apportd.apk"

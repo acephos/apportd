@@ -1,7 +1,8 @@
 //! apportd-server: ultra-low-latency dual-monitor deck control daemon.
 //!
 //! Listens on this computer's Tailscale address (or `APPORTD_BIND`) and loopback, port 7668.
-//! - HTTP `GET /apportd.apk` (or `/`) serves the signed Android APK.
+//! - HTTP `GET /apportd.apk` (or `/`) serves the signed Android APK, from an offset with
+//!   `Range: bytes=N-`; `GET /apportd.json` gives its versionCode, size and SHA-256 (see `apk`).
 //! - Persistent `APPORT1` TCP_NODELAY clients send `L <look>\n` (~10 bytes) to
 //!   switch walls on both omace and acephos in <1 frame via link.py (127.0.0.1:7669).
 //! - Clients are told `V <versionCode>` of the APK it serves (from `apportd.version`, written
@@ -11,11 +12,12 @@
 //!   media (answer `R WHO WHAT ok|no`); `X ID` stops a job (`K ID ok|no`); `G ID` asks for the end
 //!   of its log (`O {"id","log"}`). `E why` when duo can't answer.
 
+mod apk;
 mod system;
 
 use std::env;
-use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::fs;
+use std::io::{self, BufRead, BufReader, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
@@ -33,15 +35,14 @@ struct State {
     clients: Mutex<Vec<TcpStream>>,
     wall_tx: Sender<String>,
     persist_tx: Sender<String>,
-    apk_path: PathBuf,
+    apk: apk::Apk,
     system: system::System,
 }
 
 /// `L <look>` and, when an APK is served, `V <versionCode>`.
 fn hello(state: &State) -> String {
     let cur = state.look.lock().unwrap().clone();
-    let version = fs::read_to_string(state.apk_path.with_extension("version")).ok()
-        .and_then(|v| v.trim().parse::<u32>().ok());
+    let version = state.apk.code();
     match version {
         Some(v) => format!("L {cur}\nV {v}\n"),
         None => format!("L {cur}\n"),
@@ -159,24 +160,24 @@ fn set_look(state: &State, look: &str) {
     broadcast(state, msg.as_bytes());
 }
 
-fn serve_http(mut stream: TcpStream, first_line: String, state: &State) {
-    // Drain request headers quickly
-    let mut reader = BufReader::new(stream.try_clone().unwrap());
+/// Answers one request. `reader` is the one that read `first_line`: it may hold the headers already.
+fn serve_http(mut stream: TcpStream, mut reader: BufReader<TcpStream>, first_line: String, apk: &apk::Apk, look: &Mutex<String>) {
     let mut h = String::new();
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let mut from = None;
     for _ in 0..48 {
         h.clear();
         match reader.read_line(&mut h) {
             Ok(0) | Err(_) => break,
             Ok(_) if h == "\r\n" || h == "\n" => break,
-            _ => {}
+            _ => from = from.or_else(|| apk::range_from(&h)),
         }
     }
 
     let path = first_line.split_whitespace().nth(1).unwrap_or("/");
     let head_only = first_line.starts_with("HEAD ");
     if path == "/health" {
-        let look = state.look.lock().unwrap().clone();
+        let look = look.lock().unwrap().clone();
         let body = format!("{{\"ok\":true,\"look\":\"{look}\"}}\n");
         let resp = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -187,35 +188,19 @@ fn serve_http(mut stream: TcpStream, first_line: String, state: &State) {
         return;
     }
 
-    if path == "/" || path.starts_with("/apportd.apk") {
-        match File::open(&state.apk_path) {
-            Ok(mut file) => {
-                let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-                let header = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.android.package-archive\r\nContent-Disposition: attachment; filename=\"apportd.apk\"\r\nContent-Length: {len}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
-                );
-                if stream.write_all(header.as_bytes()).is_ok() && !head_only {
-                    let mut buf = [0u8; 65536];
-                    while let Ok(n) = file.read(&mut buf) {
-                        if n == 0 || stream.write_all(&buf[..n]).is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-            Err(_) => {
-                let body = "apportd.apk not built yet\n";
-                let resp = format!(
-                    "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    if head_only { "" } else { body }
-                );
-                let _ = stream.write_all(resp.as_bytes());
-            }
-        }
+    if path == "/apportd.json" {
+        let (status, body) = match apk.info() {
+            Some(info) => ("200 OK", info + "\n"),
+            None => ("404 Not Found", "{}\n".to_owned()),
+        };
+        let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}", body.len(), if head_only { "" } else { &body });
         return;
     }
 
+    if path == "/" || path.starts_with("/apportd.apk") {
+        apk.send(&mut stream, head_only, from);
+        return;
+    }
     let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     let _ = stream.write_all(resp.as_bytes());
 }
@@ -279,7 +264,7 @@ fn handle_client(stream: TcpStream, state: Arc<State>) {
         });
         let mut first_line = String::new();
         if reader.read_line(&mut first_line).is_ok() {
-            serve_http(stream, first_line, &state);
+            serve_http(stream, reader, first_line, &state.apk, &state.look);
         }
         return;
     }
@@ -373,7 +358,7 @@ fn main() -> io::Result<()> {
         clients: Mutex::new(Vec::new()),
         wall_tx,
         persist_tx,
-        apk_path,
+        apk: apk::Apk::new(apk_path),
         system: system::System::default(),
     });
     let st = Arc::clone(&state);
@@ -407,6 +392,33 @@ mod tests {
         assert_eq!(kind_of(b"G"), None);
         assert_eq!(kind_of(b"HE"), None);
         assert_eq!(kind_of(b"GEX"), Some(Kind::Deck));
+    }
+
+    /// What a client gets for a request sent in one piece, and how long it took.
+    fn answer(request: &'static [u8], apk: apk::Apk) -> (Vec<u8>, Duration) {
+        use std::io::Read;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        c.write_all(request).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let start = std::time::Instant::now();
+        let mut reader = BufReader::new(server.try_clone().unwrap());
+        let mut first = String::new();
+        reader.read_line(&mut first).unwrap();
+        serve_http(server, reader, first, &apk, &Mutex::new("eyes".into()));
+        let mut got = Vec::new();
+        c.read_to_end(&mut got).unwrap();
+        (got, start.elapsed())
+    }
+
+    #[test]
+    fn a_request_in_one_piece_is_answered_at_once_from_its_offset() {
+        let path = env::temp_dir().join(format!("apportd-http-{}.apk", std::process::id()));
+        fs::write(&path, b"0123456789").unwrap();
+        let (got, took) = answer(b"GET /apportd.apk HTTP/1.1\r\nHost: x\r\nRange: bytes=6-\r\n\r\n", apk::Apk::new(path.clone()));
+        let _ = fs::remove_file(path);
+        assert!(got.starts_with(b"HTTP/1.1 206") && got.ends_with(b"\r\n\r\n6789"), "{}", String::from_utf8_lossy(&got));
+        assert!(took < Duration::from_secs(1), "{took:?}");
     }
 
     #[test]

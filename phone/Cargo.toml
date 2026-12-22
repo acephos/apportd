@@ -15,6 +15,7 @@ path = "src/main.rs"
 rune = { path = "../../rune-doom/crates/rune", default-features = false, features = ["accessibility", "text-edit", "jpeg", "icons", "layer-effects", "uber-shaders", "partial-damage", "retained-paint"] }
 doom-phone = { path = "../../doomscroller/phone", default-features = false }
 serde_json = "1"
+sha2 = "0.10"
 
 [workspace]
 
