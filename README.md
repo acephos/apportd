@@ -8,8 +8,9 @@ A stream deck for a desk setup, on an Android phone. The home screen is a grid o
 - **Controls** sets volume, mute, screen, laptop brightness, fans and media on one computer or both. A change shows at once and is corrected by the next report.
 - **Jobs** lists the builds and renders running, waiting and lately ended on each computer, with the end of each log and a Stop that asks first.
 - **Rules** shows every rule and skill the agents on both computers follow: read them, search them, edit them and commit, and review the changes agents propose as a diff, with notes on lines. A notice says when a change waits, also with the app closed.
+- **Gaming** restarts the laptop into Windows to play. With work running there it asks first: after that, or now. It can be cancelled until the restart itself. While the owner plays, Machines says so instead of calling the laptop away, the Wall page offers the walls for gaming, and both turn back when it is up again.
 
-Machines, Controls and Jobs read and drive `duo`, the tool that shares work between the two computers; the server needs it on its `PATH`. Rules is the face of `rules app`, a program that keeps the rules in git and speaks JSON lines; `APPORTD_RULES` names another one, such as a pretend copy for tests.
+Machines, Controls and Jobs read and drive `duo`, the tool that shares work between the two computers; the server needs it on its `PATH`. Rules is the face of `rules app`, a program that keeps the rules in git and speaks JSON lines; `APPORTD_RULES` names another one, such as a pretend copy for tests. Gaming is the face of `game app` in the same way (`APPORTD_GAME`).
 
 The first screen asks for the computer's Tailscale address. apportd keeps it, and every mini-app uses it, Doom included; the home grid shows once the computer has answered there, and changing the address in Settings moves them all.
 
@@ -36,7 +37,14 @@ The system pages add fixed verbs; anything else is ignored:
 | `X <id>` | `duo stop` on a running or waiting job | `K <id> ok\|no` |
 | `G <id>` | `duo log`, without colours, last 80 lines | `O {"id","log"}` |
 
-These run one at a time as programs of their own, while one loop answers the phones, and asks `duo` for state only while some phone watches. There is no verb for power off, reboot or sleep.
+These run one at a time as programs of their own, while one loop answers the phones, and asks `duo` for state only while some phone watches. There is no verb for power off or sleep, and the only restart is the one for gaming:
+
+| Phone sends | Server answers |
+| --- | --- |
+| `S`, when it connects | `M <now> {state}`: how gaming stands, with the server's clock in unix seconds, again at every change; `M <now> null` while the program is there but doesn't run; nothing without it |
+| `M <id> go\|now\|after\|cancel\|home` | `Y <id> {answer}`. Counts only from the owner's phone or tablet, like a decision about rules, happens once per id, and in the order sent |
+
+The app shows a wish at once and settles on what `game app` says. It never repeats one after a dropped line, and a double tap is one tap: the button that takes the place of another rests first. The names in the state's `walls` are looks as well while gaming lasts; the server passes them to the wall and keeps the normal look for afterwards.
 
 Rules has a line of its own. The server keeps one `rules app` running and passes its words on:
 
@@ -45,6 +53,7 @@ Rules has a line of its own. The server keeps one `rules app` running and passes
 | `R <hash>`, or `R -` with nothing kept | `D <hash> [docs]` if the list is another one, else `D <hash>`; `C [changes]`; both again whenever they change; `E <why>` while the program is away |
 | `Q <id> {request}` | `A <id> {answer}`. A decision asked again with the same id, after a dropped line, is not made twice |
 | `N` | `N [{"id","version","title"}]`: the changes that wait, again at every change |
+| `N 2` | the same, and `F [{"id","kind","title","text","at"}]`: what else happened in the last three days, again at every change. `game` is gaming that went wrong, `guard` a notice left as a file in `/var/lib/guard/notices` (`APPORTD_GUARD`) with `"tell":true` in it |
 
 Everybody on the private network may read. A decision (commit, approve, notes, decline, undo) counts only when `tailscale status` says that its connection comes from an Android or iOS device of the same user, so no program on a computer, and no page in its browser, can answer for the owner. A server that `APPORTD_RULES` gives another program than the real one takes them from anywhere, for tests.
 
@@ -52,7 +61,7 @@ In the app a button that decides rests for 1.5 seconds whenever it begins to mea
 
 Texts are kept on the phone under the name git gives them, so only what changed is fetched. Drafts and notes are written there with every pause in typing.
 
-The notices need no push service. `phone/android/Watch.kt` is a foreground service in a small process of its own that holds one connection, says `N`, and sleeps until a word comes in. A check about every 15 minutes, a network change and the screen turning on find a dead line. The owner allows notices and running in the background once, from the Rules page. On a locked screen a notice only says that a change waits.
+The notices need no push service. `phone/android/Watch.kt` is a foreground service in a small process of its own that holds one connection, says `N 2`, and sleeps until a word comes in. A check about every 15 minutes, a network change and the screen turning on find a dead line. The owner allows notices and running in the background once, from the Rules page. On a locked screen a notice only says that a change waits, or that there is something to look at.
 
 The phone starts with what it showed last and corrects it when the computer answers. A tap shows at once; an older report never undoes it.
 
@@ -68,7 +77,7 @@ git clone -b doom https://github.com/acephos/rune rune-doom
 
 The doomscroller repo's `deploy/rune.sh` checks Rune out at the commit Doom is built with.
 
-- **Server:** `cd server && ./build.sh` tests and builds it with [Blood](https://github.com/anomalyco/blood) (with `duo`: `duo run -m 2 --get apportd-server -- ./build.sh`), then run `./apportd-server`; `daemon/apportd.service` is a systemd user unit for it. `APPORTD_BIND` overrides the address it listens on. `server/try.py` tries it, or the Rust one, in a private network with a made-up `duo`, Tailscale, rules program and wall; `server/try.py ./apportd-server bench` times it.
+- **Server:** `cd server && ./build.sh` tests and builds it with [Blood](https://github.com/anomalyco/blood) (with `duo`: `duo run -m 2 --get apportd-server -- ./build.sh`), then run `./apportd-server`; `daemon/apportd.service` is a systemd user unit for it. `APPORTD_BIND` overrides the address it listens on. `server/try.py` tries it, or the Rust one, in a private network with a made-up `duo`, Tailscale, rules and gaming programs and wall; `server/try.py ./apportd-server bench` times it.
 - **Phone:** `phone/build.sh` builds the APK, signs it, and puts it where the server serves it. With `duo` installed the Rust library compiles through `duo run` and comes back to `phone/out/`; packaging and signing stay on the computer that has the key. `APPORTD_SERVE=folder` puts the APK somewhere else, for tests. Without `duo` it compiles locally, and `PREBUILT_SO=path` skips the compile.
 
 ## Adding a mini-app

@@ -12,6 +12,8 @@ pub struct WallSpec {
     pub detail: &'static str,
     pub accent: u32,
     pub icon: &'static Icon,
+    /// What it looks like on the portrait monitor, as a JPEG.
+    pub picture: Option<&'static [u8]>,
 }
 
 static IC_RIBBONS: Icon = Icon {
@@ -54,7 +56,7 @@ static IC_CALM: Icon = Icon {
     view: 256.0,
     body: r##"<rect x="44" y="44" width="168" height="168" rx="22" fill="none" stroke="currentColor" stroke-width="18"/><circle cx="100" cy="100" r="16" fill="currentColor"/><path d="M52,180 L108,132 L144,164 L176,136 L206,174" fill="none" stroke="currentColor" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/>"##,
 };
-static IC_WALLS: Icon = Icon {
+pub static IC_WALLS: Icon = Icon {
     name: "app-walls",
     view: 256.0,
     body: r##"<rect x="30" y="38" width="68" height="180" rx="16" fill="none" stroke="currentColor" stroke-width="20"/><rect x="118" y="72" width="108" height="112" rx="16" fill="none" stroke="currentColor" stroke-width="20"/>"##,
@@ -81,14 +83,19 @@ static IC_RIGHT: Icon = Icon {
 };
 
 pub const WALLS: [WallSpec; 8] = [
-    WallSpec { id: "clockwork", name: "Clockwork", short: "Clockwork", detail: "Coupled escapement pendulum and brass gear train driving a celestial orrery across both screens.", accent: 0xe6b355, icon: &IC_CLOCKWORK },
-    WallSpec { id: "prism", name: "Optical Prism", short: "Prism", detail: "Collimated white laser through floating lenses into a bezel crystal dispersing eight live spectral rays.", accent: 0x5eb0ff, icon: &IC_PRISM },
-    WallSpec { id: "mercury", name: "Mercury", short: "Mercury", detail: "Album-tinted liquid mercury pouring across the bezel into a rippled mirror lake with ballistic splashes.", accent: 0x3dd6d0, icon: &IC_MERCURY },
-    WallSpec { id: "tectonic", name: "Tectonic", short: "Tectonic", detail: "Live vertical seismograph fault-line tearing into eighteen rolling 3D volcanic ridges.", accent: 0xffa23a, icon: &IC_TECTONIC },
-    WallSpec { id: "synapse", name: "Synapse", short: "Synapse", detail: "Translucent glass spinal column firing action potentials across a six-branch neural canopy.", accent: 0xb48cff, icon: &IC_SYNAPSE },
-    WallSpec { id: "ribbons", name: "Silk Ribbons", short: "Ribbons", detail: "Eight 3D acoustic silk ribbons pouring down the tall screen and streaming across the wide display.", accent: 0xefa443, icon: &IC_RIBBONS },
-    WallSpec { id: "eyes", name: "Eyes", short: "Eyes", detail: "Living skin of eyes and mouths tracking glowing agent bugs across both monitors.", accent: 0xff3b5f, icon: &IC_EYES },
-    WallSpec { id: "calm", name: "Calm", short: "Calm", detail: "Painted dual-monitor canvas with ambient dust, album halo, and soft acoustic strings.", accent: 0x32d583, icon: &IC_CALM },
+    WallSpec { id: "clockwork", name: "Clockwork", short: "Clockwork", detail: "Coupled escapement pendulum and brass gear train driving a celestial orrery across both screens.", accent: 0xe6b355, icon: &IC_CLOCKWORK, picture: None },
+    WallSpec { id: "prism", name: "Optical Prism", short: "Prism", detail: "Collimated white laser through floating lenses into a bezel crystal dispersing eight live spectral rays.", accent: 0x5eb0ff, icon: &IC_PRISM, picture: None },
+    WallSpec { id: "mercury", name: "Mercury", short: "Mercury", detail: "Album-tinted liquid mercury pouring across the bezel into a rippled mirror lake with ballistic splashes.", accent: 0x3dd6d0, icon: &IC_MERCURY, picture: None },
+    WallSpec { id: "tectonic", name: "Tectonic", short: "Tectonic", detail: "Live vertical seismograph fault-line tearing into eighteen rolling 3D volcanic ridges.", accent: 0xffa23a, icon: &IC_TECTONIC, picture: None },
+    WallSpec { id: "synapse", name: "Synapse", short: "Synapse", detail: "Translucent glass spinal column firing action potentials across a six-branch neural canopy.", accent: 0xb48cff, icon: &IC_SYNAPSE, picture: None },
+    WallSpec { id: "ribbons", name: "Silk Ribbons", short: "Ribbons", detail: "Eight 3D acoustic silk ribbons pouring down the tall screen and streaming across the wide display.", accent: 0xefa443, icon: &IC_RIBBONS, picture: None },
+    WallSpec { id: "eyes", name: "Eyes", short: "Eyes", detail: "Living skin of eyes and mouths tracking glowing agent bugs across both monitors.", accent: 0xff3b5f, icon: &IC_EYES, picture: None },
+    WallSpec { id: "calm", name: "Calm", short: "Calm", detail: "Painted dual-monitor canvas with ambient dust, album halo, and soft acoustic strings.", accent: 0x32d583, icon: &IC_CALM, picture: None },
+];
+
+/// The walls while gaming that this version knows more of than the name; `game app` says which there are.
+pub const GAMING: [WallSpec; 1] = [
+    WallSpec { id: "arcade", name: "Arcade", short: "Arcade", detail: "An 8-bit world across both screens, with a portal and a hero.", accent: 0x32d583, icon: &game::IC_GAME, picture: Some(include_bytes!("arcade.jpg")) },
 ];
 
 static RING_BURST: [Beat; 2] = [
@@ -139,12 +146,21 @@ impl DeckState {
     pub fn current_spec(&self) -> &'static WallSpec {
         WALLS.iter().find(|w| w.id == self.look).unwrap_or(&WALLS[5])
     }
+}
+
+impl Apportd {
+    /// The walls there are now: while gaming those for it, else the usual ones; and which is on.
+    pub fn walls_now(&self) -> (Vec<&'static WallSpec>, &'static WallSpec) {
+        match self.game.wall_spec().filter(|_| self.game.plays()) {
+            Some(on) => (self.game.walls.clone(), on),
+            None => (WALLS.iter().collect(), self.deck.current_spec()),
+        }
+    }
 
     pub fn step_id(&self, by: isize) -> &'static str {
-        let idx = WALLS.iter().position(|w| w.id == self.look).unwrap_or(5);
-        let len = WALLS.len() as isize;
-        let next = ((idx as isize + by).rem_euclid(len)) as usize;
-        WALLS[next].id
+        let (walls, on) = self.walls_now();
+        let at = walls.iter().position(|w| w.id == on.id).unwrap_or(0) as isize;
+        walls[(at + by).rem_euclid(walls.len() as isize) as usize].id
     }
 }
 
@@ -197,7 +213,7 @@ fn deck_pad(
 /// Stream Deck home page: quiet wordmark, clean gear button, tactile app pads.
 pub fn home_view(s: &Apportd, w: f32, h: f32) -> El {
     let dk = &s.deck;
-    let cur = dk.current_spec();
+    let (_, cur) = s.walls_now();
     let wall_acc = Color::srgb(cur.accent);
 
     let header = row().w(w).h(52.0).items_center().justify_between()
@@ -271,12 +287,11 @@ pub fn home_view(s: &Apportd, w: f32, h: f32) -> El {
 
     col().w(w).h(h).gap(22.0)
         .child(header)
-        .child(col().w(w).gap(pad_gap).child(pads).child(more).child(last))
+        .child(col().w(w).gap(pad_gap).child(pads).child(more).child(last).children(game::pad(&s.game, w)))
 }
 
 /// One 4-across squircle wall pad — matches Doom's `Like | Repost | Following | Send` row.
-fn wall_tile(s: &Apportd, spec: &'static WallSpec, w: f32, h: f32) -> El {
-    let active = s.deck.look == spec.id;
+fn wall_tile(s: &Apportd, spec: &'static WallSpec, active: bool, w: f32, h: f32) -> El {
     let acc = Color::srgb(spec.accent);
     let fill = if active { acc } else { raised() };
     let fg = if active { on_fill_color(acc) } else { ink() };
@@ -336,7 +351,8 @@ fn pill_btn(
 /// Wall app screen: clean header, Prev/Next pills, 4×2 wall pads, swipeable stage card.
 pub fn wall_view(s: &Apportd, w: f32, h: f32) -> El {
     let dk = &s.deck;
-    let cur = dk.current_spec();
+    let (walls, cur) = s.walls_now();
+    let more = walls.len() > 1;
     let acc = Color::srgb(cur.accent);
 
     let rtt_text = if !dk.online {
@@ -352,36 +368,34 @@ pub fn wall_view(s: &Apportd, w: f32, h: f32) -> El {
                     s.route = Route::Home;
                     tx.instant();
                 }))
-                .child(title("Wall")),
+                .child(title(if s.game.plays() { "Gaming wall" } else { "Wall" })),
         )
         .children(rtt_text.map(|t| text(t).font(TextStyle::new(14.0, 500.0).lh(18.0)).color(dim()).pr(6.0)));
 
     let half = (w - GAP) / 2.0;
     let nav_row = row().w(w).h(54.0).gap(GAP)
         .child(pill_btn("prev_wall", "Previous", &icons::LEFT, ink(), half, 54.0, |s, tx| {
-            let id = s.deck.step_id(-1);
+            let id = s.step_id(-1);
             s.select_wall(id, tx);
         }))
         .child(pill_btn("next_wall", "Next", &IC_RIGHT, ink(), half, 54.0, |s, tx| {
-            let id = s.deck.step_id(1);
+            let id = s.step_id(1);
             s.select_wall(id, tx);
         }));
 
     let tile_w = (w - GAP * 3.0) / 4.0;
     let tile_h = 84.0;
-    let mut row1 = row().w(w).h(tile_h).gap(GAP);
-    for spec in &WALLS[0..4] {
-        row1 = row1.child(wall_tile(s, spec, tile_w, tile_h));
-    }
-    let mut row2 = row().w(w).h(tile_h).gap(GAP);
-    for spec in &WALLS[4..8] {
-        row2 = row2.child(wall_tile(s, spec, tile_w, tile_h));
-    }
+    let rows: Vec<El> = walls.chunks(4).filter(|_| more).map(|four| row().w(w).h(tile_h).gap(GAP).children(four.iter().map(|spec| wall_tile(s, spec, spec.id == cur.id, tile_w, tile_h)))).collect();
 
-    let used = 52.0 + 54.0 + tile_h + tile_h + GAP * 4.0;
-    let card_h = (h - used).max(200.0);
+    let used = 52.0 + if more { 54.0 + GAP } else { 0.0 } + rows.len() as f32 * (tile_h + GAP) + GAP;
+    let room = (h - used).max(200.0);
+    let picture = s.game.picture.as_ref().filter(|(id, image)| *id == cur.id && image.size().is_some()).map(|(_, image)| {
+        let tall = ((w - 44.0) * 16.0 / 9.0).min(room - 44.0 - if more { 164.0 } else { 140.0 }).max(0.0);
+        el().pixels_fit(image.pixels(), rune::SurfaceFit::Fill).size(tall * 9.0 / 16.0, tall).radius(16.0).continuous_corners()
+    });
+    let card_h = if more || picture.is_some() { room } else { 200.0 };
     let inner_w = w - 44.0;
-    let idx = WALLS.iter().position(|x| x.id == cur.id).unwrap_or(0) + 1;
+    let idx = walls.iter().position(|x| x.id == cur.id).unwrap_or(0) + 1;
 
     let stage_card = el()
         .key("deck_stage")
@@ -399,7 +413,7 @@ pub fn wall_view(s: &Apportd, w: f32, h: f32) -> El {
                     s.deck.pull_x = 0.0;
                     if !d.cancelled && d.dx.abs() > 36.0 {
                         let by = if d.dx < 0.0 { 1 } else { -1 };
-                        let id = s.deck.step_id(by);
+                        let id = s.step_id(by);
                         tx.haptic(Haptic::Impact(ImpactStrength::Light));
                         s.select_wall(id, tx);
                     }
@@ -417,7 +431,7 @@ pub fn wall_view(s: &Apportd, w: f32, h: f32) -> El {
                                 .child(
                                     col().gap(3.0)
                                         .child(title(cur.name))
-                                        .child(text(format!("{idx} / 8")).font(TextStyle::new(14.0, 500.0).lh(18.0)).color(dim())),
+                                        .child(text(if s.game.plays() && !more { "While you play".to_owned() } else { format!("{idx} / {}", walls.len()) }).font(TextStyle::new(14.0, 500.0).lh(18.0)).color(dim())),
                                 )
                                 .child(
                                     el().size(46.0, 46.0)
@@ -428,20 +442,20 @@ pub fn wall_view(s: &Apportd, w: f32, h: f32) -> El {
                                         .child(icon(cur.icon, 23.0).color(on_fill_color(acc))),
                                 ),
                         )
-                        .child(body(cur.detail, ink().alpha(0.84)).w(inner_w).wrap()),
+                        .child(body(cur.detail, ink().alpha(0.84)).w(inner_w).wrap())
+                        .children(picture.map(|p| row().w(inner_w).justify_center().child(p))),
                 )
-                .child(
+                .children(more.then(||
                     row().w(inner_w).items_center().justify_center().gap(8.0)
                         .child(icon(&IC_WALLS, 15.0).color(dim()))
                         .child(text("Swipe to switch").font(TextStyle::new(13.5, 500.0).lh(18.0)).color(dim())),
-                ),
+                )),
         );
 
     col().w(w).h(h).gap(GAP)
         .child(top)
-        .child(nav_row)
-        .child(row1)
-        .child(row2)
+        .children(more.then_some(nav_row))
+        .children(rows)
         .child(stage_card)
 }
 

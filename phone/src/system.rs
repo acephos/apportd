@@ -462,16 +462,16 @@ pub fn controls_view(s: &Apportd, w: f32, h: f32) -> El {
     };
     let targets = row().w(w).gap(GAP).child(choice(Target::Omace, "omace")).child(choice(Target::Acephos, "acephos")).child(choice(Target::Both, "Both"));
     let mut c = col().w(w).gap(GAP).child(targets);
-    let away = |name: &str| !sys.online(name);
+    let away = |name: &str| !sys.online(name) || (name == "acephos" && s.game.away());
     if sys.target == Target::Acephos && away("acephos") {
-        return page(head, c.child(row().w(w).h(120.0).center().child(body("acephos is away", dim()))), w, h);
+        return page(head, c.child(row().w(w).h(120.0).center().child(body(if s.game.away() { "acephos is gaming" } else { "acephos is away" }, dim()))), w, h);
     }
     let shown = sys.showing();
     let volume = sys.shown(shown, "volume").and_then(|v| v.parse::<f32>().ok());
     let muted = sys.shown(shown, "mute").as_deref() == Some("on");
     let screen_off = sys.shown(shown, "screen").as_deref() == Some("off");
     let half = (w - GAP) / 2.0;
-    let note = match sys.target { Target::Both if away("acephos") => Some("acephos is away: changes go to omace only"), Target::Both => Some("Shows omace; changes go to both"), _ => None };
+    let note = match sys.target { Target::Both if away("acephos") => Some(if s.game.away() { "acephos is gaming: changes go to omace only" } else { "acephos is away: changes go to omace only" }), Target::Both => Some("Shows omace; changes go to both"), _ => None };
     c = c.children(note.map(|n| small(n, dim()).pl(8.0)));
     c = c.child(slider("sys_volume", "Volume", match volume { None => "No speaker".into(), Some(_) if muted => "Muted".into(), Some(v) => format!("{v:.0}%") },
         if muted { 0.0 } else { volume.unwrap_or(0.0) }, w, 60.0, |s, d, tx| s.slide("volume", 0.0, d, tx)));
@@ -625,6 +625,7 @@ pub fn pad_words(s: &Apportd, which: Route) -> String {
         return match which { Route::Machines => "Both computers", Route::Controls => "Sound and screens", _ => "Builds and renders" }.into();
     };
     match which {
+        Route::Machines if s.game.away() => "acephos is gaming".into(),
         Route::Machines => match snap.machines.iter().filter(|m| !m.online).map(|m| m.name.as_str()).collect::<Vec<_>>().as_slice() {
             [] => "Both online".into(),
             [one] => format!("{one} away"),

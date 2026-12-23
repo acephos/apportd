@@ -1,0 +1,128 @@
+/// What the owner should hear of with apportd closed, besides changes to review: gaming that went wrong, and what the
+/// guard of both computers noticed and marks with `"tell":true` (one file each in GUARD, for 30 days). A phone that says `N 2` gets
+/// `F [{"id","kind","title","text","at"}]`, all that is recent, at once and on every change. It remembers which it
+/// has shown.
+namespace apportd
+
+const GUARD: str = "/var/lib/guard/notices"
+const RECENTLY: u64 = 259200 // three days, in seconds
+const NOTES: u64 = 20
+
+struct Note { name: str, at: u64, words: str }
+
+struct Notes {
+    folder: str
+    ear: i32 = -1 // tells when something in the folder changes
+    try_at: i64 = 0
+    guard: Vec<Note> = []
+    told: str = "[]"
+}
+
+/// The unix second a notice's name begins with: `<seconds>-<id>.json`.
+fn noted_at(name: str) -> Option<u64> {
+    if !name.ends_with(".json") || name.len() > 80 { return .None }
+    let .Some((at, id)) = split(name[0..name.len() - 5], "-") else { return .None }
+    if !is_name(id) { return .None }
+    number(at)
+}
+
+/// The names in what getdents64 wrote.
+fn names(b: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at + 19 < b.len() {
+        let size = b[at + 16].to_u64() + b[at + 17].to_u64() * 256
+        if size < 20 || at + size > b.len() { break }
+        let end = std.bytes.find_byte(b, at + 19, at + size, 0)
+        out.push(std.text.from_utf8_slice(b[at + 19..end]) ?? "")
+        at += size
+    }
+    out
+}
+
+/// One notice of the guard. Its words come from outside: they are cut, and only ever shown as plain text.
+fn guard_note(name: str, at: u64, words: str) -> str {
+    let c = std.json.Cursor.new(words)
+    // The guard notes every change, an agent's installs too. Only what it marks is worth a phone that rings.
+    let tell = c.bool_or("tell", false) catch { _ => false }
+    let title = short(word(c, "title"), 80)
+    if !tell || title.is_empty() { return "" }
+    let place = short(word(c, "computer"), 40)
+    let full = if place.is_empty() { title } else { "$place: $title" }
+    "{\"id\":${quoted("guard-${name[0..name.len() - 5]}")},\"kind\":\"guard\",\"title\":${quoted(full)},\"text\":${quoted(short(word(c, "text"), 400))},\"at\":$at}"
+}
+
+fn game_note(g: Game) -> str {
+    if g.why.is_empty() { return "" }
+    "{\"id\":\"game-${g.since}-${name_of(g.why)}\",\"kind\":\"game\",\"title\":\"Gaming on acephos\",\"text\":${quoted(short(g.why, 400))},\"at\":${g.since}}"
+}
+
+// What the server does with it
+
+/// Keeps an ear on the guard's folder. Gives when to look again.
+fn Server.tend_notes(mut s: Server) -> i64 needs { C } {
+    if s.notes.ear >= 0 { return NEVER }
+    if s.notes.try_at > s.now { return s.notes.try_at }
+    let ear = C.ear(APART)
+    if C.listen_at(ear, z(s.notes.folder), 0x288) < 0 { // CLOSE_WRITE | MOVED_TO | DELETE
+        C.close(ear)
+        s.notes.try_at = s.now + 600 * SECOND // not there yet
+        return s.notes.try_at
+    }
+    C.watch(s.ep, 1, ear, Event { what: IN, fd: ear })
+    s.notes.ear = ear
+    s.read_guard()
+    NEVER
+}
+
+fn Server.on_ear(mut s: Server) needs { C } {
+    let buf: [u8; 4096] = [0; 4096]
+    let n = C.read(s.notes.ear, mut buf)
+    while n > 0 { n = C.read(s.notes.ear, mut buf) }
+    s.read_guard()
+    // The folder itself may have been made anew; then the ear hears nothing more.
+    if real(s.notes.folder).is_empty() { C.close(s.notes.ear); s.notes.ear = -1; s.notes.try_at = s.now + SECOND }
+}
+
+fn Server.read_guard(mut s: Server) needs { C } {
+    let now = unix()
+    let fd = C.open(z(s.notes.folder), READ, 0)
+    if fd < 0 { return }
+    let found: Vec<Note> = []
+    let buf: [u8; 32768] = [0; 32768]
+    let n = C.list(fd, mut buf)
+    while n > 0 {
+        for name in names(buf[0..n.to_u64()]) {
+            let .Some(at) = noted_at(name) else { continue }
+            if at + RECENTLY < now { continue }
+            let known = false
+            for o in s.notes.guard { if o.name == name { found.push(Note { name: o.name.clone(), at: o.at, words: o.words.clone() }); known = true } }
+            if known { continue }
+            let words = guard_note(name, at, slurp("${s.notes.folder}/$name") ?? "")
+            if !words.is_empty() { found.push(Note { name: name.clone(), at, words }) }
+        }
+        n = C.list(fd, mut buf)
+    }
+    C.close(fd)
+    found.sort_by { a, b => b.at.cmp(a.at) }
+    found.truncate(NOTES)
+    s.notes.guard = found
+    s.tell_notes()
+}
+
+/// Everything recent goes to whoever waits for it, when it is not what they have.
+fn Server.tell_notes(mut s: Server) needs { C } {
+    let now = unix()
+    let all = "["
+    let add = game_note(s.game)
+    if !add.is_empty() { all.push(add) }
+    for g in s.notes.guard {
+        if g.at + RECENTLY < now { continue }
+        if all.len() > 1 { all.push(",") }
+        all.push(g.words)
+    }
+    all.push("]")
+    if all == s.notes.told { return }
+    s.notes.told = all
+    for c in mut s.conns { if c.notes { c.say("F ${s.notes.told}", s.now) } }
+}

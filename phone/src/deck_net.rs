@@ -23,6 +23,9 @@ pub enum DeckNews {
     Stopped(String, bool),
     /// The end of a job's log.
     Log(String, String),
+    /// How gaming on acephos stands, and the answer to a wish about it.
+    Game(crate::game::Said),
+    Wished(String, crate::game::Answer),
     /// How many changes to the rules wait for the owner.
     Waiting(usize),
     Online,
@@ -49,7 +52,7 @@ pub fn run(host: String, commands: Receiver<String>, news: Sender<DeckNews>, wak
 
 /// What still counts after a drop. A change that waited as long as an answer may take was shown as
 /// failed, so it must not happen; which page is open is said anew on every connection.
-fn keep(line: &str, age: Duration) -> bool { !line.starts_with("W ") && age < ANSWER }
+fn keep(line: &str, age: Duration) -> bool { !line.starts_with("W ") && age < if line.starts_with("M ") { crate::game::FRESH } else { ANSWER } }
 
 /// Of the values a control was given while sending, only the newest goes out.
 fn merge(lines: Vec<String>) -> Vec<String> {
@@ -67,6 +70,8 @@ fn read(line: &str) -> Option<DeckNews> {
     let (tag, rest) = line.split_once(' ')?;
     Some(match tag {
         "L" => DeckNews::Look(rest.to_owned(), Instant::now()),
+        "M" => DeckNews::Game(crate::game::read(rest)?),
+        "Y" => { let (id, answer) = crate::game::read_answer(rest)?; DeckNews::Wished(id, answer) }
         "V" => DeckNews::Version(rest.parse().ok()?),
         "D" => DeckNews::State(crate::system::parse(rest)?),
         "N" => DeckNews::Waiting(serde_json::from_str::<serde_json::Value>(rest).ok()?.as_array()?.len()),

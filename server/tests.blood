@@ -215,3 +215,32 @@ test "again after 40 ms, then slower, and never for what is old" {
     assert !l.due(4000000)
     assert l.at == 0
 }
+
+test "the state of gaming is taken in" {
+    let g = Game { program: "", pretend: true }
+    assert !g.read("nonsense")
+    assert !g.read("{\"id\":3,\"ok\":true}")
+    assert g.home
+    assert g.read("{\"state\":\"gaming\",\"since\":1798040000,\"why\":\"old\",\"walls\":[\"arcade\",\"../x\",3,\"two words\"]}")
+    assert !g.home
+    assert g.walls.len() == 1
+    assert g.why == ""
+    assert g.read("{\"state\":\"home\",\"since\":1798040100.0,\"why\":\"Windows did not \\\"start\\\"\"}")
+    assert g.home
+    assert g.why == "Windows did not \"start\""
+    assert !g.read("{\"state\":\"gaming\"")
+    assert g.home
+}
+
+test "a notice's name says when it was" {
+    assert noted_at("1798032872-1.json") == .Some(1798032872)
+    for no in [".1798032872-1.json", "1798032872-1.json.new", "1798032872.json", "x-1.json", "17980-../a.json", "-1.json", ""] { assert noted_at(no) == .None }
+}
+
+test "a notice's words are cut and quoted" {
+    let long = "x".repeat(90)
+    assert guard_note("5-1.json", 5, "{\"tell\":true,\"computer\":\"omace\",\"title\":\"$long\",\"text\":\"a\\nb\"}").contains("\"omace: ${long[0..80]}…\"")
+    assert guard_note("5-1.json", 5, "{\"tell\":true,\"text\":\"a\"}") == ""
+    assert guard_note("5-1.json", 5, "{\"title\":\"a\"}") == ""
+    assert guard_note("5-1.json", 5, "[") == ""
+}

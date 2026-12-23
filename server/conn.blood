@@ -35,6 +35,8 @@ struct Conn {
     looks: bool = false // hears which look is on
     waits: bool = false // hears what waits for the owner
     reads: bool = false // has the Rules pages open
+    notes: bool = false // hears what else happened
+    owners: bool = false // Tailscale said that it comes from the owner's phone
     system: u8 = 0 // has a system page open: 1, or 2 for every reading
     file: i32 = -1 // what is left to send of it
     left: u64 = 0

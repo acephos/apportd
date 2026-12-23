@@ -100,15 +100,15 @@ fn among(status: str, ip: str) -> bool {
     } catch { _ => false }
 }
 
-/// Whether this is the program that holds the owner's rules, by whatever name. Their home comes from the system's
+/// Whether this is the owner's own program `name`, whatever way leads to it. Their home comes from the system's
 /// list of users: a test may say it is elsewhere.
-fn is_real(program: str, home: str) -> bool needs { C } {
+fn is_real(program: str, home: str, name: str) -> bool needs { C } {
     let it = real(program)
-    if it.is_empty() || it == real("$home/.local/bin/rules") { return true }
+    if it.is_empty() || it == real("$home/.local/bin/$name") { return true }
     let me = "${C.uid()}"
     for line in (slurp("/etc/passwd") ?? "").split("\n") {
         let u = line.split(":")
-        if u.len() > 5 && u[2] == me && it == real("${u[5]}/.local/bin/rules") { return true }
+        if u.len() > 5 && u[2] == me && it == real("${u[5]}/.local/bin/$name") { return true }
     }
     false
 }
@@ -167,15 +167,25 @@ fn Server.ask_rules(mut s: Server, i: u64, words: str) needs { C } {
     for k in mut s.kids { if k.number == kid { k.words = request.clone() } }
 }
 
+fn is_object(s: str) -> bool { try { std.json.Value.parse(s)?.is_object() } catch { _ => false } }
+
+@derive(Copy, Eq) enum Who { Owner, Other, Unsure, Gone }
+
 /// Tailscale has said who is there.
 fn Server.known(mut s: Server, k: Kid, ok: bool) needs { C } {
     let from: u32 = 0
     for c in s.conns { if c.id == k.conn { from = c.from } }
-    if from == 0 { return } // it is gone, and asks again when it is back
     let status = if ok { k.got.to_str() ?? "" } else { "" }
-    let sure = std.json.Value.parse(status) catch { _ => { s.say_to(k.conn, "A ${k.id} ${refusal(UNSURE)}"); return } }
-    if sure.is_object() && among(status, dotted(from)) { s.pass(k.conn, k.id, k.words, true) }
-    else { s.say_to(k.conn, "A ${k.id} ${refusal(NOT_YOU)}") }
+    let who = if from == 0 { Who.Gone } // it asks again when it is back
+        else if !is_object(status) { Who.Unsure }
+        else if among(status, dotted(from)) { Who.Owner } else { Who.Other }
+    if k.full { s.known_wish(k, who); return }
+    match who {
+        .Gone => (),
+        .Unsure => s.say_to(k.conn, "A ${k.id} ${refusal(UNSURE)}"),
+        .Other => s.say_to(k.conn, "A ${k.id} ${refusal(NOT_YOU)}"),
+        .Owner => s.pass(k.conn, k.id, k.words, true),
+    }
 }
 
 /// Hands a request on. One asked again after a drop is not done again.

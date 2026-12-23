@@ -273,9 +273,9 @@ fn most(r: &Reading, runs: &[Option<&VecDeque<(Instant, f32)>>]) -> f32 {
 }
 
 /// One computer's half of the switch, with how it is doing.
-fn choice(m: &Machine, on: bool, w: f32) -> El {
+fn choice(m: &Machine, plays: Option<&str>, on: bool, w: f32) -> El {
     let rows = || m.sections.iter().flat_map(|s| &s.rows).filter(|r| r.level > Level::Ok);
-    let (words, c) = if !m.online { ("Away".to_owned(), dim()) } else {
+    let (words, c) = if let Some(plays) = plays { (plays.to_owned(), dim()) } else if !m.online { ("Away".to_owned(), dim()) } else {
         match rows().count() {
             0 => (if m.judged { "All fine" } else { "Online" }.to_owned(), dim()),
             n => (format!("{n} to look at"), rows().map(|r| r.level).max().unwrap_or_default().color(dim())),
@@ -437,7 +437,9 @@ fn doing(m: &Machine, now: f64, w: f32) -> El {
 pub fn view(s: &Apportd, w: f32, h: f32) -> El {
     let sys = &s.deck.sys;
     let ready = sys.snap.as_ref().filter(|snap| snap.machines.iter().any(|m| !m.sections.is_empty()));
-    let Some(snap) = ready else {
+    // acephos that is away on purpose says nothing about itself: what it said last is over.
+    let hidden = ready.filter(|_| s.game.away()).map(|snap| system::Snapshot { at: snap.at, got: snap.got, machines: snap.machines.iter().cloned().map(|m| if m.name == "acephos" { Machine { online: false, ..m } } else { m }).collect() });
+    let Some(snap) = hidden.as_ref().or(ready) else {
         return col().w(w).h(h).gap(GAP).child(top("Machines", Route::Home, w))
             .child(waiting(s, w).unwrap_or_else(|| row().w(w).h(120.0).center().child(body("Asking both computers", dim()))));
     };
@@ -449,11 +451,12 @@ pub fn view(s: &Apportd, w: f32, h: f32) -> El {
     let head = row().w(w).h(52.0).gap(GAP)
         .child(glyph_on::<Apportd>(0, "sys_back", "Back", &icons::LEFT, (52.0, 52.0), |s, tx| { s.route = Route::Home; tx.instant(); }))
         .child(row().size(whole, 52.0).radius(18.0).continuous_corners().fill(card()).px(2.0).items_center()
-            .children(snap.machines.iter().map(|each| choice(each, each.name == m.name, half))));
-    let mut c = col().w(w).gap(8.0).pb(24.0).children(troubles(sys, &snap.machines, w));
+            .children(snap.machines.iter().map(|each| choice(each, game::machine_words(&s.game).filter(|_| each.name == "acephos"), each.name == m.name, half))));
+    let plays = m.name == "acephos" && s.game.away();
+    let mut c = col().w(w).gap(8.0).pb(24.0).children(troubles(sys, &snap.machines, w).filter(|_| !plays)).children(if m.name == "acephos" { game::on_machine(&s.game, w) } else { None });
     if m.online {
         c = c.children(m.sections.iter().map(|section| section_card(sys, m, section, w)));
-    } else {
+    } else if !plays {
         let mut why = if m.why.is_empty() { "No answer".to_owned() } else { m.why.clone() };
         if let Some(first) = why.get(..1) { why.replace_range(..1, &first.to_uppercase()); }
         c = c.child(col().w(w).radius(20.0).continuous_corners().fill(card()).px(PAD).py(16.0).gap(6.0)

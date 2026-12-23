@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tries a server in a world of its own: a private network, a made-up home, duo, Tailscale, rules program and wall.
+"""Tries a server in a world of its own: a private network, a made-up home, duo, Tailscale, rules and gaming programs and wall.
 
   ./try.py [SERVER] [NAME...]     all tests, or those whose name holds NAME
   ./try.py SERVER bench           how fast it is
@@ -70,6 +70,29 @@ for l in sys.stdin:
     if r.get("read") == "long": r["text"] = "x" * 3_000_000
     print(json.dumps({{"n": r["n"], "ok": True, "count": k, "got": r.get("text", "")}}))
 """)
+program(home + "/.local/bin/game", f"""#!/usr/bin/python3 -u
+import json, os, sys, time
+top = {top!r}
+if os.path.exists(top + "/game.dead"): sys.exit(1)
+assert sys.argv[1] == "app"
+s = {{"state": "home", "since": 5, "busy": [], "why": "", "undo": False, "walls": ["arcade"], "wall": "arcade"}}
+try: s = json.load(open(top + "/game.state"))
+except OSError: pass
+def say(**new): s.update(new); json.dump(s, open(top + "/game.state", "w")); print(json.dumps(s))
+say()
+for l in sys.stdin:
+    r = json.loads(l); d = r["do"]; open(top + "/game.log", "a").write(d + "\\n"); a = dict(id=r["id"], ok=True)
+    if os.path.exists(top + "/game.quiet"): continue
+    if d == "go" and os.path.exists(top + "/game.busy"): a = dict(id=r["id"], ok=False, ask=True, busy=[dict(what="build", who="x", left=None)])
+    elif d in ("go", "now"): say(state="leaving", since=6, undo=True, why="")
+    elif d == "after": say(state="waiting", since=7)
+    elif d == "cancel": say(state="home", since=8, undo=False)
+    elif d == "home": say(state="home", since=9, why="Windows did not \\"start\\"")
+    print(json.dumps(a))
+""")
+guard = top + "/notices"; os.mkdir(guard)
+def notice(when, id, **what):
+    open(f"{guard}/.{when}-{id}.json", "w").write(json.dumps(what)); os.rename(f"{guard}/.{when}-{id}.json", f"{guard}/{when}-{id}.json")
 
 looks = []
 def wall():
@@ -82,7 +105,7 @@ threading.Thread(target=wall, daemon=True).start()
 run = None
 def up(**env):
     global run
-    run = subprocess.Popen([server], env={"HOME": home, "PATH": f"{bin}:/usr/bin", **env}, stderr=open(top + "/err", "a"))
+    run = subprocess.Popen([server], env={"HOME": home, "PATH": f"{bin}:/usr/bin", "APPORTD_GUARD": guard, **env}, stderr=open(top + "/err", "a"))
     for a in (OMACE, "127.0.0.1"):
         for _ in range(400):
             try: socket.create_connection((a, 7668)).close(); break
@@ -167,7 +190,7 @@ def a_download_that_stalls_holds_up_nobody():
 @test
 def looks_reach_the_wall_every_phone_and_the_file():
     a, b, r = Phone(), Phone("127.0.0.1", "127.0.0.1"), Phone(hello="N"); assert a.hears("L ") and a.hears("V ") == "V 14"; b.hears("V ")
-    a.say("L prism"); assert b.hears("L ") == "L prism" and a.hears("L ") == "L prism"; until(lambda: looks[-1][1] == "L prism")
+    a.say("L prism"); assert b.hears("L ") == "L prism" and a.hears("L ") == "L prism"; until(lambda: looks and looks[-1][1] == "L prism")
     until(lambda: json.load(open(conf)) == {"speed": 1, "look": "prism"}); r.silent("L ")
     n = len(looks); a.say("L nonsense", "L ", "L calm;x"); a.silent("L "); assert len(looks) == n
     a.say("look calm"); assert b.hears("L ") == "L calm"
@@ -270,9 +293,42 @@ def a_rules_program_that_stops_is_started_again():
     p = Phone(hello="R -"); p.hears("C "); p.say('Q r-1 {"read":"quiet"}', 'Q r-2 {"read":"stop"}')
     got = sorted([p.hears("A "), p.hears("A ")]); assert "stopped before" in got[0] and "stopped before" in got[1], got
     assert "not running" in p.hears("E "); assert p.hears("D ", 5).count(" ") == 1; p.say('Q p-3 {"read":"a"}'); assert json.loads(p.hears("A p-3 ")[6:])["ok"]
+def game(p): return json.loads(p.hears("M ").split(" ", 2)[2])
+@test
+def gaming_is_told_to_all_and_wished_by_the_phone():
+    p, q = Phone(), Phone(); m = p.hears("M ").split(" ", 2); assert abs(int(m[1]) - time.time()) < 2 and json.loads(m[2])["state"] == "home"; game(q)
+    for ip, to in ((LAPTOP, OMACE), (OMACE, OMACE), ("127.0.0.1", "127.0.0.1")):
+        c = Phone(ip, to); c.say("M x-1 go"); a = json.loads(c.hears("Y x-1 ")[6:]); assert not a["ok"] and a["why"].startswith("Only your phone"), a
+    flag("ts.dead", 1); p.say("M a-0 go"); a = p.hears("Y a-0 "); flag("ts.dead", 0); assert "could not check" in a
+    p.say("M a-1 off", "M a-1", "M", "M a-1 go now", "M ../x go"); p.silent("Y "); assert not lines_of("game.log")
+    flag("game.busy", 1); p.say("M a-1 go"); a = json.loads(p.hears("Y a-1 ")[6:]); assert a["ask"] and a["busy"][0]["what"] == "build"; flag("game.busy", 0)
+    n = len(looks); p.say("L arcade"); p.silent("L "); assert len(looks) == n, "a gaming wall outside gaming"
+    p.say("M a-2 go"); assert game(q)["state"] == "leaving"; assert json.loads(p.hears("Y a-2 ")[6:])["ok"]
+    p.say("M a-2 go"); assert json.loads(p.hears("Y a-2 ")[6:])["ok"]; assert lines_of("game.log")[:-1] == ["go", "go"], "done twice"
+    r = Phone(); r.say(*[f"M o-{i} {('now', 'cancel')[i % 2]}" for i in range(8)]); r.hears("Y o-7 "); assert lines_of("game.log")[-9:-1] == ["now", "cancel"] * 4, "out of order"
+    t = time.monotonic(); p.say("M a-3 cancel"); p.hears("Y a-3 "); assert time.monotonic() - t < .03, "it asked again who this is"
+@test
+def gaming_walls_leave_the_normal_one_alone():
+    p, q = Phone(), Phone(); p.say("L eyes"); p.hears("L eyes"); q.hears("L eyes"); p.say("M b-1 go"); p.hears("Y b-1 "); p.say("L arcade"); q.hears("L arcade"); p.hears("L arcade"); until(lambda: looks and looks[-1][1] == "L arcade")
+    time.sleep(.05); assert json.load(open(conf))["look"] == "eyes"; assert Phone().hears("L ") == "L eyes"; p.say("L ../x", "L two words"); p.silent("L ")
+    p.say("M b-2 cancel"); p.hears("Y b-2 ")
+@test
+def what_happened_goes_to_whoever_asks_for_it():
+    now = int(time.time()); old = Phone(hello="N"); n = Phone(hello="N 2"); n.hears("N "); assert n.hears("F ") == "F []"
+    notice(now - 30, "3", title="an install"); notice(now - 60, "1", tell=True, at=1, computer="omace", title="A new key \x1b was added", text="line\n" * 200); notice(now - 9 * 86400, "2", tell=True, title="old"); f = json.loads(n.hears("F ")[2:])
+    assert len(f) == 1 and f[0]["title"].startswith("omace: A new key") and f[0]["id"] == f"guard-{now - 60}-1" and len(f[0]["text"]) == 401, f
+    p = Phone(); p.say("M c-1 go", "M c-2 home"); f = json.loads(n.hears("F ")[2:]); assert f[0]["text"] == 'Windows did not "start"' and f[1]["id"].startswith("guard-"), f
+    old.silent("F "); assert json.loads(Phone(hello="N 2").hears("F ")[2:]) == f, "a late one hears something else"; p.say("M c-3 go"); f = json.loads(n.hears("F ")[2:]); assert len(f) == 1, f; p.say("M c-4 cancel")
+    os.remove(f"{guard}/{now - 60}-1.json"); assert n.hears("F ") == "F []"
+@test
+def a_gaming_program_that_stops_is_started_again():
+    p = Phone(); game(p); flag("game.quiet", 1); p.say("M d-1 go"); time.sleep(.2); kid = subprocess.run(["pgrep", "-P", str(run.pid), "-f", "bin/game"], capture_output=True, text=True).stdout.split(); os.kill(int(kid[0]), 9)
+    assert "stopped before" in p.hears("Y d-1 "); flag("game.quiet", 0); p.silent("M ", 1); time.sleep(1.5); p.say("M d-2 go"); assert json.loads(p.hears("Y d-2 ")[6:])["ok"]; p.say("M d-3 cancel"); p.hears("Y d-3 ")
+    flag("game.dead", 1); os.kill(int(subprocess.run(["pgrep", "-P", str(run.pid), "-f", "bin/game"], capture_output=True, text=True).stdout.split()[0]), 9)
+    assert p.hears("M ", 9).endswith(" null"); assert Phone().hears("M ").endswith(" null"); p.say("M d-4 go"); assert "not running" in p.hears("Y d-4 "); flag("game.dead", 0); assert json.loads(p.hears("M ", 20).split(" ", 2)[2])["state"] == "home"
 @test
 def nonsense_harms_nobody():
-    good = Phone(); good.hears("L "); r = random.Random(5); u = socket.socket(2, 2); verbs = ["S", "N", "R x", "W 1", "W 2", "W 0", "W", "C", "C omace volume", "Q a", "Q a {}", "X", "G", "lane", "lane a", "lane a.b", "#", "#1", "#1 ", "#1 P", "#99999999999999999999999 P", "L", "L ", "P", "ping", "", " ", "HTTP", "\r", "é", "G \u00a0", "look"]
+    good = Phone(); good.hears("L "); r = random.Random(5); u = socket.socket(2, 2); verbs = ["S", "N", "R x", "W 1", "W 2", "W 0", "W", "C", "C omace volume", "Q a", "Q a {}", "X", "G", "lane", "lane a", "lane a.b", "#", "#1", "#1 ", "#1 P", "#99999999999999999999999 P", "L", "L ", "P", "ping", "", " ", "HTTP", "\r", "é", "G \u00a0", "look", "M", "M a go", "M a.b go go", "N 2"]
     for i in range(300):
         c = socket.create_connection((OMACE, 7668)); c.settimeout(.02); k = i % 4
         d = r.randbytes(r.randrange(1, 3000)) if k == 0 else ("\n".join(r.choice(verbs) for _ in range(30)) + "\n").encode() if k < 3 else b"GET " + r.randbytes(200) + b"\r\n\r\n"
@@ -330,6 +386,6 @@ for f in tests:
     except (Exception, AssertionError) as e:
         import traceback; bad += 1; tb = traceback.extract_tb(e.__traceback__)[-1]; first = traceback.extract_tb(e.__traceback__)[1] if len(traceback.extract_tb(e.__traceback__)) > 1 else tb
         print(f"BAD  {f.__name__.replace('_', ' ')}: {type(e).__name__} {str(e)[:300]} (line {first.lineno})", flush=True)
-    for x in ("duo.dead", "duo.slow", "ts.dead", "rules.dead"): flag(x, 0)
+    for x in ("duo.dead", "duo.slow", "ts.dead", "rules.dead", "game.dead", "game.quiet", "game.busy"): flag(x, 0)
     if run.poll() is not None: print(f"     the server ended with {run.returncode}: {open(top + '/err').read()[-600:]}"); up()
 down(); shutil.rmtree(top, ignore_errors=True); sys.exit(bad > 0)

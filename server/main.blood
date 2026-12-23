@@ -14,7 +14,11 @@
 ///
 /// One loop does it all, and nothing in it waits: whatever takes time runs as a program of its own.
 ///
-/// For tests: `APPORTD_WALL` is another port for the wall, `APPORTD_RULES` a pretend rules program.
+/// - Gaming on acephos through `game app` (game.blood): `M`, `Y`; and what a closed app should tell of (notes.blood):
+///   `N 2`, `F`.
+///
+/// For tests: `APPORTD_WALL` is another port for the wall, `APPORTD_RULES` and `APPORTD_GAME` pretend programs,
+/// `APPORTD_GUARD` another folder of notices.
 namespace apportd
 
 struct Door { at: Address, name: str, fd: i32 = -1, udp: i32 = -1, try_at: i64 = 0 }
@@ -40,6 +44,8 @@ struct Server {
     app: App
     system: System
     rules: Rules
+    game: Game
+    notes: Notes
 }
 
 fn is_look(s: str) -> bool {
@@ -69,14 +75,15 @@ fn with_look(conf: str, look: str) -> str {
 }
 
 fn Server.set_look(mut s: Server, look: str) needs { C } {
-    if !is_look(look) { return }
-    s.look = look.clone()
+    let plays = !s.game.home && is_name(look) && s.game.walls.contains(look)
+    if !is_look(look) && !plays { return }
+    // The wall for gaming is the wall's own to remember: afterwards this one is back.
+    if !plays { s.look = look.clone(); s.keep = true }
     s.wall.out.clear() // only the last one counts
     s.wall.out.push_str("L $look\n")
     s.wall.tries = 2
     s.reach_wall()
     for c in mut s.conns { if c.looks { c.say("L $look", s.now) } }
-    s.keep = true
 }
 
 /// Sends the look to the wall's program, over a line that stays open. That may have been started anew, so a line that
@@ -124,11 +131,11 @@ fn Server.run_for(mut s: Server, words: Vec<str>, job: Job, limit: i64, id: str,
     let ends = Pair {}
     if C.pair(1, 0x80001, 0, mut ends) != 0 { return 0 }
     let pid = Int {}
-    let ok = start(words, s.env, ends.b, job == .Controls || job == .Rules, mut pid)
+    let ok = start(words, s.env, ends.b, stays(job), mut pid)
     C.close(ends.b)
     if !ok {
         C.close(ends.a)
-        if job != .Controls && job != .Rules && job != .Knowing && job != .Reading {
+        if !stays(job) && job != .Knowing && job != .Reading {
             s.finished(Kid { number: 0, job, pid: 0, end: -1, fd: -1, got: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), id: id.clone(), conn, full }, false)
         }
         return 0
@@ -169,12 +176,12 @@ fn Server.on_kid(mut s: Server, at: u64, fd: i32, what: u32) needs { C } {
     let open = s.kids[at].hear()
     // A program that stays open speaks in lines. It may be told to leave, or a new one started, because of one.
     let job = s.kids[at].job
-    if job == .Controls || job == .Rules {
+    if stays(job) {
         let got = std.mem.replace(mut s.kids[at].got, move std.bytes.Bytes.new())
         let from: u64 = 0
         while next_line(got, mut from) is .Some(l) {
             let line = std.text.from_utf8_lossy(l)
-            if job == .Rules { s.rules_said(line) } else { s.controls_said(line) }
+            if job == .Rules { s.rules_said(line) } else if job == .Game { s.game_said(line) } else { s.controls_said(line) }
         }
         got.consume(from)
         s.kids[at].got = got
@@ -189,7 +196,7 @@ fn Server.on_kid(mut s: Server, at: u64, fd: i32, what: u32) needs { C } {
     } else if !open {
         // It has nothing more to say. A program of ours that stays open is over then, whether it has ended or not.
         C.watch(s.ep, 2, fd, Event {})
-        if job == .Controls || job == .Rules { C.kill(s.kids[at].pid, 15); () }
+        if stays(job) { C.kill(s.kids[at].pid, 15); () }
     }
 }
 
@@ -198,6 +205,7 @@ fn Server.finished(mut s: Server, k: Kid, ok: bool) needs { C } {
         .Leaving => (),
         .Controls => if k.number == s.system.controls { s.controls_ended() },
         .Rules => if k.number == s.rules.kid { s.rules_ended() },
+        .Game => if k.number == s.game.kid { s.game_ended() },
         .State => s.state_read(k, ok),
         .Knowing => s.known(k, ok),
         .Reading => s.app_read(if ok { k.got.to_str() ?? "" } else { "" }),
@@ -384,6 +392,7 @@ fn Server.act(mut s: Server, i: u64, line: str) needs { C } {
     else if line == "S" || line == "status" {
         s.conns[i].say("L ${s.look}", s.now)
         if s.app.code() is .Some(v) { s.conns[i].say("V $v", s.now) }
+        s.greet_game(i)
         s.await_news(i)
     }
     else if line.starts_with("Q ") { s.ask_rules(i, line[2..line.len()]) }
@@ -391,12 +400,14 @@ fn Server.act(mut s: Server, i: u64, line: str) needs { C } {
         s.conns[i].looks = false
         s.join_rules(i, line[2..line.len()])
     }
-    else if line == "N" {
+    else if line.starts_with("M ") { s.wish(i, line[2..line.len()]) }
+    else if line == "N" || line == "N 2" {
         s.conns[i].looks = false
         // It only waits for news, and a sleeping phone is not woken to say it is there.
         s.conns[i].patience = WATCHER
         s.conns[i].quiet = s.now + WATCHER
         s.await_news(i)
+        if line == "N 2" { s.conns[i].notes = true; s.conns[i].say("F ${s.notes.told}", s.now) }
     }
     else if line == "P" || line == "ping" { s.conns[i].say("P", s.now) }
     else { s.system_line(i, line) }
@@ -411,7 +422,8 @@ fn Server.on(mut s: Server, fd: i32, what: u32) needs { C } {
         if s.doors[i].fd == fd { s.welcome(i); return }
     }
     for i in 0..s.kids.len() { if s.kids[i].fd == fd || s.kids[i].end == fd { s.on_kid(i, fd, what); return } }
-    if s.wall.fd == fd { s.on_wall(what) }
+    if s.wall.fd == fd { s.on_wall(what); return }
+    if s.notes.ear == fd { s.on_ear() }
 }
 
 /// Does what is due. Gives when something will be next.
@@ -424,6 +436,8 @@ fn Server.tend(mut s: Server) -> i64 needs { C } {
     next = std.num.min(next, s.find_at)
     for i in 0..s.doors.len() { next = std.num.min(next, s.tend_door(i)) }
     next = std.num.min(next, s.tend_rules())
+    next = std.num.min(next, s.tend_game())
+    next = std.num.min(next, s.tend_notes())
     next = std.num.min(next, s.tend_system())
     for k in s.kids {
         if k.until <= s.now { C.kill(k.pid, 9); () } else { next = std.num.min(next, k.until) }
@@ -468,7 +482,9 @@ pub fn main() -> u8 {
             if look_at(words) is .Some((from, to)) { if is_look(words[from + 1..to]) { look = words[from + 1..to].clone() } }
         }
         let program = std.sys.Env.var("APPORTD_RULES") ?? ""
-        let pretend = !program.is_empty() && !is_real(program, home)
+        let pretend = !program.is_empty() && !is_real(program, home, "rules")
+        let games = std.sys.Env.var("APPORTD_GAME") ?? ""
+        let makes_up = !games.is_empty() && !is_real(games, home, "game")
         let wall = "127.0.0.1:${std.sys.Env.var("APPORTD_WALL") ?? "7669"}"
         let .Some(wall_at) = address(wall) else { log("APPORTD_WALL is no port"); return 1 }
         let s = Server {
@@ -477,6 +493,8 @@ pub fn main() -> u8 {
             app: App { path: "$home/.local/share/apportd/apportd" }
             system: System {}
             rules: Rules { program: if pretend { program } else { "$home/.local/bin/rules" }, pretend }
+            game: Game { program: if makes_up { games } else { "$home/.local/bin/game" }, pretend: makes_up }
+            notes: Notes { folder: std.sys.Env.var("APPORTD_GUARD") ?? GUARD }
         }
         if std.sys.Env.var("APPORTD_BIND") is .Some(bind) {
             let .Some(at) = address(bind) else { log("APPORTD_BIND is no address"); return 1 }

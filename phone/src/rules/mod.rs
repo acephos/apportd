@@ -3,7 +3,7 @@
 //! What the messages mean is in `~/Projects/rules/APP.md`.
 
 mod bell;
-mod care;
+pub mod care;
 mod diff;
 mod edit;
 mod kept;

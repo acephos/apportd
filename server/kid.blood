@@ -10,8 +10,12 @@ namespace apportd
     Knowing // tailscale status, before a decision counts
     Controls // duo controls, which stays open
     Rules // rules app, which stays open
+    Game // game app, which stays open
     Leaving // told to end: only its end is waited for
 }
+
+/// Whether it stays open, and speaks in lines.
+fn stays(job: Job) -> bool { job == .Controls || job == .Rules || job == .Game }
 
 struct Kid {
     number: u64

@@ -7,6 +7,7 @@
 mod connect;
 mod deck;
 mod deck_net;
+mod game;
 mod machines;
 mod rules;
 mod system;
@@ -43,6 +44,7 @@ pub enum Route {
     Wall,
     Doom,
     Host,
+    Game,
     Machines,
     Controls,
     Jobs,
@@ -64,6 +66,10 @@ pub struct Apportd {
     pub deck: DeckState,
     pub doom: Doom,
     pub rules: rules::Rules,
+    pub game: game::Game,
+    /// The page the one for gaming was opened from.
+    pub game_from: Route,
+    images: Option<rune::ImageCache>,
     /// Whether the computer answers, and so whether the pages show.
     pub link: connect::Link,
     pub update: update::Updater,
@@ -75,13 +81,13 @@ impl Default for Apportd {
         let mut doom = Doom::default();
         doom.leading = Some(deck::to_deck);
         let host = saved_host().unwrap_or_default();
-        Self { route: Route::Home, deck: DeckState::new(host), doom, rules: rules::Rules::default(), link: connect::Link::starting(), update: update::Updater::default(), wake: None }
+        Self { route: Route::Home, deck: DeckState::new(host), doom, rules: rules::Rules::default(), game: game::Game::default(), game_from: Route::Home, images: None, link: connect::Link::starting(), update: update::Updater::default(), wake: None }
     }
 }
 
 impl Apportd {
     pub fn select_wall(&mut self, id: &'static str, tx: &mut Tx) {
-        self.deck.look = id.to_owned();
+        if self.game.plays() { self.game.wall = id.to_owned(); } else { self.deck.look = id.to_owned(); }
         self.deck.taps = self.deck.taps.wrapping_add(1);
         (self.deck.asked, self.deck.asked_at) = (self.deck.asked + 1, Some(Instant::now()));
         tx.wake_after_key(WALLS_SAID, UNSAID);
@@ -138,7 +144,16 @@ impl Apportd {
         self.link.answered = last.is_some();
         self.deck.online = last.is_some();
         self.deck.asked = 0;
-        if let Some((_, look, latest)) = last { (self.deck.look, self.deck.latest) = (look, latest); }
+        self.game.lost();
+        if let Some((_, look, latest, game)) = last {
+            (self.deck.look, self.deck.latest) = (look, latest);
+            // Time went on since; omace says how it stands in a moment.
+            if !self.game.known() && let Some(mut said) = game::read(&game) {
+                said.at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(said.at, |d| d.as_secs_f64());
+                self.game.hear(said, false);
+                self.game.wall.clone_from(&self.game.said_wall);
+            }
+        }
         std::thread::spawn(move || deck_net::run(host, commands, news, wake));
     }
 }
@@ -149,17 +164,17 @@ const WALLS_SAID: WakeKey = WakeKey::new(0x7761_6c6c);
 
 fn last_file() -> Option<PathBuf> { Some(rune::dirs::AppDirs::new(FOLDER)?.data().join("last")) }
 
-/// The address that last answered, the wall it had on, and the version it served.
-fn kept() -> Option<(String, String, Option<u32>)> {
+/// The address that last answered, the wall it had on, the version it served, and how gaming stood.
+fn kept() -> Option<(String, String, Option<u32>, String)> {
     let text = std::fs::read_to_string(last_file()?).ok()?;
     let mut lines = text.lines();
-    Some((lines.next()?.to_owned(), lines.next()?.to_owned(), lines.next().and_then(|v| v.parse().ok())))
+    Some((lines.next()?.to_owned(), lines.next()?.to_owned(), lines.next().and_then(|v| v.parse().ok()), lines.next().unwrap_or_default().to_owned()))
 }
 
-fn keep(dk: &DeckState) {
+fn keep(dk: &DeckState, game: &game::Game) {
     if let Some(f) = last_file() {
         let _ = f.parent().map(std::fs::create_dir_all);
-        let _ = std::fs::write(f, format!("{}\n{}\n{}\n", dk.host, dk.look, dk.latest.map_or_else(String::new, |v| v.to_string())));
+        let _ = std::fs::write(f, format!("{}\n{}\n{}\n{}\n", dk.host, dk.look, dk.latest.map_or_else(String::new, |v| v.to_string()), game.raw()));
     }
 }
 
@@ -167,7 +182,7 @@ fn on_focus(s: &mut Apportd, front: bool, _: &mut Tx) {
     s.send(if front { lane::FRONT } else { lane::BACK }.to_owned());
     s.doom.front(front);
     s.rules.front(front);
-    if !front && s.link.answered { keep(&s.deck); }
+    if !front && s.link.answered { keep(&s.deck, &s.game); }
 }
 
 fn host_file() -> Option<PathBuf> { Some(rune::dirs::AppDirs::new(FOLDER)?.data().join("address")) }
@@ -190,6 +205,7 @@ fn view(s: &Apportd, cx: &mut Cx<Apportd>) -> El {
         Route::Home => ("deck", deck::home_view(s, w, h)),
         Route::Wall => ("wall", deck::wall_view(s, w, h)),
         Route::Host => ("host", deck::host_sheet(s, w, h)),
+        Route::Game => ("game", game::view(s, w, h)),
         Route::Machines => ("machines", machines::view(s, w, h)),
         Route::Controls => ("controls", system::controls_view(s, w, h)),
         Route::Jobs => ("jobs", system::jobs_view(s, w, h)),
@@ -234,6 +250,7 @@ fn poll(s: &mut Apportd, clock: f64, tx: &mut Tx) -> bool {
             DeckNews::Offline => if dk.online {
                 (dk.online, dk.sys.watching, dk.asked, s.link.down_at) = (false, 0, 0, f64::INFINITY);
                 s.rules.reached(false);
+                s.game.lost();
                 changed = true;
             },
             DeckNews::State(snap) => {
@@ -245,19 +262,21 @@ fn poll(s: &mut Apportd, clock: f64, tx: &mut Tx) -> bool {
                 }
                 changed = true;
             }
+            DeckNews::Game(said) => { s.game.hear(said, true); changed = true; }
+            DeckNews::Wished(id, answer) => changed |= s.game.answered(&id, answer),
             DeckNews::Waiting(n) => { changed |= s.rules.told != Some(n); s.rules.told = Some(n); }
             DeckNews::Trouble(why) => { dk.sys.trouble = Some(why); changed = true; }
             DeckNews::Done(who, what, ok) => if dk.sys.done(&who, &what, ok) { changed = true; },
             DeckNews::Stopped(id, ok) => if !ok && dk.sys.stopping.as_deref() == Some(id.as_str()) { dk.sys.stopping = None; changed = true; },
             DeckNews::Log(id, text) => { dk.sys.log = Some((id, text)); dk.sys.log_asked = false; changed = true; }
             DeckNews::Version(v) => {
-                if !std::mem::replace(&mut s.link.answered, true) { keep(dk); }
+                if !std::mem::replace(&mut s.link.answered, true) { keep(dk, &s.game); }
                 if dk.latest != Some(v) { dk.latest = Some(v); changed = true; tx.animated(); }
             }
             // Of a few quick taps only the last one's answer counts: the others are already past.
             DeckNews::Look(look, at) => {
                 s.link.answered = true;
-                dk.said = look;
+                if s.game.walls.iter().any(|w| w.id == look) { s.game.said_wall = look; } else { dk.said = look; }
                 dk.asked = dk.asked.saturating_sub(1);
                 if dk.asked == 0 && let Some(asked) = dk.asked_at.take() {
                     dk.last_rtt_ms = Some(at.saturating_duration_since(asked).as_millis().min(9999) as u16);
@@ -269,6 +288,8 @@ fn poll(s: &mut Apportd, clock: f64, tx: &mut Tx) -> bool {
     let dk = &mut s.deck;
     if dk.asked_at.is_some_and(|at| at.elapsed() >= UNSAID) { (dk.asked, dk.asked_at) = (0, None); }
     if dk.asked == 0 && !dk.said.is_empty() && dk.said != dk.look { dk.look.clone_from(&dk.said); changed = true; }
+    if s.deck.asked == 0 && s.game.said_wall != s.game.wall { s.game.wall.clone_from(&s.game.said_wall); changed = true; }
+    changed |= s.poll_game(tx);
     changed |= s.pace_changes(tx);
     // What waits is fetched before its page opens.
     if (s.route == Route::Rules || s.rules.told.is_some_and(|n| n > 0)) && s.link.answered && let Some(wake) = &s.wake { s.rules.connect(&s.deck.host, wake.clone()); }
@@ -289,6 +310,8 @@ fn on_share(s: &mut Apportd, content: rune::SharedContent, tx: &mut Tx) {
 
 /// `apportd:review/ID`, from a notification.
 fn on_open_url(s: &mut Apportd, url: &str, tx: &mut Tx) {
+    if url == "apportd:machines" { s.route = Route::Machines; return tx.instant(); }
+    if url == "apportd:game" { return s.open_game(Route::Home, tx); }
     if !url.starts_with("apportd:r") { return; }
     s.route = Route::Rules;
     if let Some(id) = url.strip_prefix("apportd:review/") { s.rules.show_change(id, tx); }
@@ -301,6 +324,7 @@ fn on_key(s: &mut Apportd, event: &KeyEvent, tx: &mut Tx) -> bool {
         Route::Doom if doom_phone::on_key(&mut s.doom, event, tx) => true,
         Route::Home => false,
         Route::Rules if event.key == Key::Escape && s.rules.back(tx) => true,
+        Route::Game if event.key == Key::Escape => { s.route = s.game_from; tx.instant(); true }
         Route::Job if event.key == Key::Escape => { s.route = Route::Jobs; tx.instant(); true }
         _ if event.key == Key::Escape => { s.route = Route::Home; tx.instant(); true }
         _ => false,

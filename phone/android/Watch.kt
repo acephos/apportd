@@ -2,6 +2,7 @@ package dev.acephos.apportd
 
 import android.Manifest
 import android.app.Activity
+import android.app.ActivityManager
 import android.app.AlarmManager
 import android.app.Application
 import android.app.Notification
@@ -36,6 +37,8 @@ import kotlin.concurrent.thread
 
 private const val REVIEWS = "reviews"
 private const val LINE = "line"
+private const val GUARD = "guard"
+private const val GAMING = "gaming"
 private const val MINUTE = 60_000L
 
 private fun folder(context: Context) = File(context.filesDir, "data/apportd")
@@ -101,8 +104,8 @@ object Bell {
 }
 
 /**
- * Tells the owner that a change to a rule or skill waits for them, with apportd closed and the
- * phone asleep. It holds one quiet line to apportd-server and does nothing until a word comes in;
+ * Tells the owner that a change to a rule or skill waits for them, that gaming went wrong or that the
+ * guard of their computers noticed something, with apportd closed and the phone asleep. It holds one quiet line to apportd-server and does nothing until a word comes in;
  * four times an hour it makes sure that the line is still there. No push service is involved.
  */
 class Watch : Service() {
@@ -115,7 +118,11 @@ class Watch : Service() {
     private lateinit var notices: NotificationManager
     private var quiet = false
     private var waiting = mapOf<String, JSONObject>()
-    private val icon by lazy { resources.getIdentifier("notice", "drawable", packageName) }
+    private var happened = mapOf<String, JSONObject>()
+    private val icon by lazy { drawable("notice") }
+    private val iconGame by lazy { drawable("notice_game") }
+    private val iconGuard by lazy { drawable("notice_guard") }
+    private fun drawable(name: String) = resources.getIdentifier(name, "drawable", packageName)
 
     private val network = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) { main.removeCallbacks(moved); main.postDelayed(moved, 800) }
@@ -138,11 +145,17 @@ class Watch : Service() {
         notices.createNotificationChannel(NotificationChannel(REVIEWS, "Changes to review", NotificationManager.IMPORTANCE_HIGH).apply {
             description = "A change to your rules or skills waits for your answer"
         })
-        notices.createNotificationChannel(NotificationChannel(LINE, "Waiting for changes", NotificationManager.IMPORTANCE_MIN).apply {
+        notices.createNotificationChannel(NotificationChannel(GUARD, "Safety of your computers", NotificationManager.IMPORTANCE_HIGH).apply {
+            description = "Somebody or something new got into one of your computers, or tried to"
+        })
+        notices.createNotificationChannel(NotificationChannel(GAMING, "Gaming", NotificationManager.IMPORTANCE_DEFAULT).apply {
+            description = "Restarting into Windows or coming back didn't work"
+        })
+        notices.createNotificationChannel(NotificationChannel(LINE, "Waiting for news", NotificationManager.IMPORTANCE_MIN).apply {
             description = "Lets apportd wait while it is closed. Android asks for this notice; you can hide it."
             setShowBadge(false)
         })
-        val still = Notification.Builder(this, LINE).setSmallIcon(icon).setContentTitle("Waiting for changes to review")
+        val still = Notification.Builder(this, LINE).setSmallIcon(icon).setContentTitle("Waiting for news from your computer")
             .setContentText(if (Build.VERSION.SDK_INT >= 34) "You can swipe this away. It keeps waiting." else null)
             .setVisibility(Notification.VISIBILITY_SECRET).setOngoing(true).setShowWhen(false).setGroup("line").setContentIntent(page(null)).build()
         if (Build.VERSION.SDK_INT >= 34) startForeground(1, still, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE) else startForeground(1, still)
@@ -194,12 +207,13 @@ class Watch : Service() {
                     mine.socket = s
                     s.tcpNoDelay = true
                     s.connect(InetSocketAddress(host, 7668), 12_000)
-                    s.getOutputStream().write("N\n".toByteArray())
+                    s.getOutputStream().write("N 2\n".toByteArray())
                     for (words in s.getInputStream().bufferedReader().lineSequence()) {
                         // Without this the phone may fall asleep again before the notice is up.
-                        wake.acquire(if (words.startsWith("N ")) 3_000 else 300)
+                        val news = words.startsWith("N ") || words.startsWith("F ")
+                        wake.acquire(if (news) 3_000 else 300)
                         mine.heard = SystemClock.elapsedRealtime()
-                        if (words.startsWith("N ")) main.post { if (line === mine) { tries = 0; show(words.drop(2)) } }
+                        if (news) main.post { if (line === mine) { tries = 0; if (words[0] == 'N') show(words.drop(2)) else happened(words.drop(2)) } }
                     }
                 }
             }
@@ -222,6 +236,10 @@ class Watch : Service() {
     private fun page(id: String?): PendingIntent {
         val open = Intent(Intent.ACTION_VIEW).setClassName(this, "dev.rune.RuneActivity").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             .setData(Uri.parse(if (id == null) "apportd:rules" else "apportd:review/$id"))
+        return opens(open)
+    }
+
+    private fun opens(open: Intent): PendingIntent {
         return PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
     }
 
@@ -258,9 +276,53 @@ class Watch : Service() {
         notices.notify(id, 2, b.build())
     }
 
+    /** Whether the owner looks at apportd right now: what went wrong with gaming is said there. */
+    private fun looking() = getSystemService(PowerManager::class.java).isInteractive && getSystemService(ActivityManager::class.java).runningAppProcesses.orEmpty()
+        .any { it.processName == packageName && it.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND }
+
+    /** One notice for each thing that happened; what is no longer so goes again. */
+    private fun happened(words: String) {
+        val list = runCatching { JSONArray(words) }.getOrNull() ?: return
+        happened = (0 until list.length()).map { list.getJSONObject(it) }.associateBy { it.getString("id") }
+        val prefs = getSharedPreferences("happened", Context.MODE_PRIVATE)
+        val edit = prefs.edit()
+        // The first time, what is over already is no news.
+        val first = !prefs.getBoolean("begun", false)
+        edit.putBoolean("begun", true)
+        for ((id, what) in happened) {
+            if (prefs.contains(id)) continue
+            edit.putString(id, what.optString("kind"))
+            val old = System.currentTimeMillis() / 1000 - what.optLong("at") > 3600
+            if (first && old || what.optString("kind") == "game" && looking()) continue
+            say(what, false)
+        }
+        for (id in prefs.all.keys - happened.keys - "begun") {
+            if (prefs.all[id] == "game") notices.cancel(id, 3)
+            edit.remove(id)
+        }
+        edit.apply()
+    }
+
+    /** Its words are from outside, so they are only ever text; what it is about stays off a locked screen. */
+    private fun say(what: JSONObject, silent: Boolean) {
+        val game = what.optString("kind") == "game"
+        val open = !getSystemService(KeyguardManager::class.java).isKeyguardLocked && getSystemService(PowerManager::class.java).isInteractive
+        val page = Intent(Intent.ACTION_VIEW).setClassName(this, "dev.rune.RuneActivity").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            .setData(Uri.parse(if (game) "apportd:game" else "apportd:machines"))
+        val b = Notification.Builder(this, if (game) GAMING else GUARD).setSmallIcon(if (game) iconGame else iconGuard).setContentIntent(opens(page)).setAutoCancel(true)
+            .setShowWhen(true).setWhen(what.optLong("at") * 1000).setVisibility(Notification.VISIBILITY_PUBLIC).setGroup(if (game) "gaming" else "guard")
+        if (open) b.setContentTitle(what.optString("title")).setContentText(what.optString("text")).setStyle(Notification.BigTextStyle().bigText(what.optString("text")))
+        else b.setContentTitle(if (game) "Gaming didn't work out" else "Your computers' guard noticed something")
+        if (silent) b.setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY)
+        notices.notify(what.getString("id"), 3, b.build())
+    }
+
     /** The screen was locked or opened: the notices still there change their words. */
     private fun reword() {
-        for (n in notices.activeNotifications) waiting[n.tag ?: continue]?.let { tell(it, true, false, n.notification.`when`) }
+        for (n in notices.activeNotifications) {
+            val tag = n.tag ?: continue
+            waiting[tag]?.let { tell(it, true, false, n.notification.`when`) } ?: happened[tag]?.let { say(it, true) }
+        }
     }
 
     companion object {

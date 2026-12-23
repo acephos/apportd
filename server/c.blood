@@ -24,6 +24,10 @@ shareable extern service C {
     fn uid() -> u32 = "getuid"
     fn clock(id: i32, mut out: Time) -> i32 = "clock_gettime"
 
+    fn list(fd: i32, mut buf: [u8]) -> i64 = "getdents64"
+    fn ear(flags: i32) -> i32 = "inotify_init1"
+    fn listen_at(ear: i32, @ptr path: [u8], what: u32) -> i32 = "inotify_add_watch"
+
     fn socket(family: i32, kind: i32, protocol: i32) -> i32 = "socket"
     fn pair(family: i32, kind: i32, protocol: i32, mut fds: Pair) -> i32 = "socketpair"
     fn set(fd: i32, level: i32, name: i32, value: Int, len: u32) -> i32 = "setsockopt"
@@ -71,6 +75,13 @@ fn us() -> i64 needs { C } {
     let t = Time {}
     C.clock(1, mut t)
     t.s * SECOND + t.ns / 1000
+}
+
+/// Seconds since 1970.
+fn unix() -> u64 needs { C } {
+    let t = Time {}
+    C.clock(0, mut t)
+    t.s.to_u64()
 }
 
 fn log(line: str) needs { C } { C.write(2, "$line\n"); () }
