@@ -16,11 +16,12 @@ use deck_net::DeckNews;
 use doom_phone::{Remote as Doom, icons, ui};
 use rune::{
     App, AppSpec, Color, Cx, El, Haptic, ImpactStrength, Key, KeyEvent, TextEdit,
-    TextStyle, Tx, Waker, col, el, row, text,
+    TextStyle, Tx, WakeKey, Waker, col, el, row, text,
 };
 use std::any::{Any, TypeId};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
 
 /// This build's versionCode and versionName, from AndroidManifest.xml.
 pub const VERSION: u32 = parse(env!("APPORTD_CODE"));
@@ -79,6 +80,8 @@ impl Apportd {
     pub fn select_wall(&mut self, id: &'static str, tx: &mut Tx) {
         self.deck.look = id.to_owned();
         self.deck.taps = self.deck.taps.wrapping_add(1);
+        (self.deck.asked, self.deck.asked_at) = (self.deck.asked + 1, Some(Instant::now()));
+        tx.wake_after_key(WALLS_SAID, UNSAID);
         if let Some(out) = &self.deck.out {
             let _ = out.send(format!("L {id}"));
         }
@@ -126,9 +129,41 @@ impl Apportd {
         let ((out, commands), (news, inbox)) = (channel(), channel());
         self.deck.out = Some(out);
         self.deck.inbox = Some(inbox);
-        self.deck.online = false;
+        // An address that worked before starts with what showed last time; the computer's word, or
+        // the news that it is away, follows within moments.
+        let last = kept().filter(|k| k.0 == host);
+        self.link.answered = last.is_some();
+        self.deck.online = last.is_some();
+        self.deck.asked = 0;
+        if let Some((_, look, latest)) = last { (self.deck.look, self.deck.latest) = (look, latest); }
         std::thread::spawn(move || deck_net::run(host, commands, news, wake));
     }
+}
+
+/// How long a wall tapped here shows without the computer having said so.
+const UNSAID: Duration = Duration::from_millis(1500);
+const WALLS_SAID: WakeKey = WakeKey::new(0x7761_6c6c);
+
+fn last_file() -> Option<PathBuf> { Some(rune::dirs::AppDirs::new(FOLDER)?.data().join("last")) }
+
+/// The address that last answered, the wall it had on, and the version it served.
+fn kept() -> Option<(String, String, Option<u32>)> {
+    let text = std::fs::read_to_string(last_file()?).ok()?;
+    let mut lines = text.lines();
+    Some((lines.next()?.to_owned(), lines.next()?.to_owned(), lines.next().and_then(|v| v.parse().ok())))
+}
+
+fn keep(dk: &DeckState) {
+    if let Some(f) = last_file() {
+        let _ = f.parent().map(std::fs::create_dir_all);
+        let _ = std::fs::write(f, format!("{}\n{}\n{}\n", dk.host, dk.look, dk.latest.map_or_else(String::new, |v| v.to_string())));
+    }
+}
+
+fn on_focus(s: &mut Apportd, front: bool, _: &mut Tx) {
+    s.send(if front { lane::FRONT } else { lane::BACK }.to_owned());
+    s.doom.front(front);
+    if !front && s.link.answered { keep(&s.deck); }
 }
 
 fn host_file() -> Option<PathBuf> { Some(rune::dirs::AppDirs::new(FOLDER)?.data().join("address")) }
@@ -176,15 +211,22 @@ fn poll(s: &mut Apportd, clock: f64, tx: &mut Tx) -> bool {
     let mut changed = doom_phone::poll(&mut s.doom, clock, tx);
     let watch = if s.deck.online { s.route.watches() } else { 0 };
     if watch != s.deck.sys.watching {
+        // What went wrong earlier says nothing about now.
+        if s.deck.sys.watching == 0 { s.deck.sys.trouble = None; }
         s.deck.sys.watching = watch;
         s.send(format!("W {watch}"));
     }
     for news in s.deck.inbox.iter().flat_map(Receiver::try_iter).collect::<Vec<_>>() {
         let dk = &mut s.deck;
         match news {
-            DeckNews::Online => if !dk.online { dk.online = true; dk.sys.watching = 0; changed = true; },
+            DeckNews::Online => {
+                changed |= !dk.online;
+                (dk.online, dk.sys.watching) = (true, 0);
+                // It says what is on before it gets to the taps that come again.
+                if dk.asked > 0 { dk.asked += 1; }
+            }
             DeckNews::Offline => if dk.online {
-                (dk.online, dk.sys.watching, s.link.down_at) = (false, 0, f64::INFINITY);
+                (dk.online, dk.sys.watching, dk.asked, s.link.down_at) = (false, 0, 0, f64::INFINITY);
                 changed = true;
             },
             DeckNews::State(snap) => {
@@ -201,20 +243,24 @@ fn poll(s: &mut Apportd, clock: f64, tx: &mut Tx) -> bool {
             DeckNews::Stopped(id, ok) => if !ok && dk.sys.stopping.as_deref() == Some(id.as_str()) { dk.sys.stopping = None; changed = true; },
             DeckNews::Log(id, text) => { dk.sys.log = Some((id, text)); dk.sys.log_asked = false; changed = true; }
             DeckNews::Version(v) => {
-                s.link.answered = true;
+                if !std::mem::replace(&mut s.link.answered, true) { keep(dk); }
                 if dk.latest != Some(v) { dk.latest = Some(v); changed = true; tx.animated(); }
             }
-            DeckNews::Look(look, rtt) => {
+            // Of a few quick taps only the last one's answer counts: the others are already past.
+            DeckNews::Look(look, at) => {
                 s.link.answered = true;
-                if dk.look != look || !dk.online || rtt.is_some() {
-                    dk.online = true;
-                    dk.look = look;
-                    if let Some(ms) = rtt { dk.last_rtt_ms = Some(ms); }
+                dk.said = look;
+                dk.asked = dk.asked.saturating_sub(1);
+                if dk.asked == 0 && let Some(asked) = dk.asked_at.take() {
+                    dk.last_rtt_ms = Some(at.saturating_duration_since(asked).as_millis().min(9999) as u16);
                     changed = true;
                 }
             }
         }
     }
+    let dk = &mut s.deck;
+    if dk.asked_at.is_some_and(|at| at.elapsed() >= UNSAID) { (dk.asked, dk.asked_at) = (0, None); }
+    if dk.asked == 0 && !dk.said.is_empty() && dk.said != dk.look { dk.look.clone_from(&dk.said); changed = true; }
     changed |= s.pace_changes(tx);
     let fetching = s.update.fetching();
     changed |= s.update.poll(clock, tx);
@@ -262,7 +308,7 @@ pub fn start() {
         on_key: Some(on_key),
         ..AppSpec::new("apportd", (412.0, 915.0), Apportd::default, view)
     };
-    App::new(spec).app_id("apportd").on_share(on_share).run();
+    App::new(spec).app_id("apportd").on_share(on_share).on_focus(on_focus).run();
 }
 
 rune::android_main!(start);

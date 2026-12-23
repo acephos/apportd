@@ -3,8 +3,10 @@
 //! Listens on this computer's Tailscale address (or `APPORTD_BIND`) and loopback, port 7668.
 //! - HTTP `GET /apportd.apk` (or `/`) serves the signed Android APK, from an offset with
 //!   `Range: bytes=N-`; `GET /apportd.json` gives its versionCode, size and SHA-256 (see `apk`).
-//! - Persistent `APPORT1` TCP_NODELAY clients send `L <look>\n` (~10 bytes) to
-//!   switch walls on both omace and acephos in <1 frame via link.py (127.0.0.1:7669).
+//! - Phones stay connected over `lane` (Doomscroller's `lane/`): lines both ways, over TCP and as
+//!   datagrams. They start with `S`, answered with the state below.
+//! - `L <look>` switches walls on both omace and acephos in <1 frame via link.py (127.0.0.1:7669),
+//!   and goes back to every phone.
 //! - Clients are told `V <versionCode>` of the APK it serves (from `apportd.version`, written
 //!   by phone/build.sh), so the phone can offer the update.
 //! - Both computers, through `duo` (see `system`): `W 1`/`W 0` while a system page is open
@@ -15,14 +17,15 @@
 mod apk;
 mod system;
 
+use lane::{Conn, Hub};
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread;
 use std::time::Duration;
 
@@ -32,7 +35,7 @@ const VALID_LOOKS: &[&str] = &[
 
 struct State {
     look: Mutex<String>,
-    clients: Mutex<Vec<TcpStream>>,
+    clients: Mutex<Vec<Arc<Conn>>>,
     wall_tx: Sender<String>,
     persist_tx: Sender<String>,
     apk: apk::Apk,
@@ -40,13 +43,9 @@ struct State {
 }
 
 /// `L <look>` and, when an APK is served, `V <versionCode>`.
-fn hello(state: &State) -> String {
-    let cur = state.look.lock().unwrap().clone();
-    let version = state.apk.code();
-    match version {
-        Some(v) => format!("L {cur}\nV {v}\n"),
-        None => format!("L {cur}\n"),
-    }
+fn hello(state: &State) -> Vec<String> {
+    let look = format!("L {}", state.look.lock().unwrap());
+    std::iter::once(look).chain(state.apk.code().map(|v| format!("V {v}"))).collect()
 }
 
 fn home_dir() -> PathBuf {
@@ -141,11 +140,6 @@ fn run_wall_bridge(rx: mpsc::Receiver<String>) {
     }
 }
 
-fn broadcast(state: &State, line: &[u8]) {
-    let mut guard = state.clients.lock().unwrap();
-    guard.retain_mut(|c| c.write_all(line).is_ok());
-}
-
 fn set_look(state: &State, look: &str) {
     if !VALID_LOOKS.contains(&look) {
         return;
@@ -156,8 +150,7 @@ fn set_look(state: &State, look: &str) {
     }
     let _ = state.wall_tx.send(look.to_string());
     let _ = state.persist_tx.send(look.to_string());
-    let msg = format!("L {look}\n");
-    broadcast(state, msg.as_bytes());
+    state.clients.lock().unwrap().retain(|c| c.say(format!("L {look}")));
 }
 
 /// Answers one request. `reader` is the one that read `first_line`: it may hold the headers already.
@@ -249,7 +242,7 @@ fn kind_of(bytes: &[u8]) -> Option<Kind> {
     }
 }
 
-fn handle_client(stream: TcpStream, state: Arc<State>) {
+fn handle_client(stream: TcpStream, state: Arc<State>, hub: Arc<Hub>) {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let client = NEXT.fetch_add(1, Ordering::Relaxed);
     let _ = stream.set_nodelay(true);
@@ -269,46 +262,37 @@ fn handle_client(stream: TcpStream, state: Arc<State>) {
         return;
     }
 
-    // Persistent APPORT1 deck client!
-    let _ = stream.set_read_timeout(None);
-    let writer = match stream.try_clone() {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-    {
-        let mut w = match writer.try_clone() {
-            Ok(s) => s,
-            Err(_) => return,
-        };
-        let _ = w.write_all(hello(&state).as_bytes());
-    }
-    state.clients.lock().unwrap().push(writer);
+    // A deck client. One that stays silent this long, without even its `p` or `P`, is gone.
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+    let Ok(reading) = stream.try_clone() else { return };
+    let (me, st) = (Arc::new(OnceLock::<Weak<Conn>>::new()), Arc::clone(&state));
+    let own = me.clone();
+    let Ok(conn) = Conn::new(stream, move |cmd| if let Some(conn) = own.get().and_then(Weak::upgrade) { act(&st, client, &conn, cmd); }) else { return };
+    let _ = me.set(Arc::downgrade(&conn));
+    state.clients.lock().unwrap().push(conn.clone());
+    state.system.warm();
 
-    let mut reader = BufReader::new(match stream.try_clone() {
-        Ok(s) => s,
-        Err(_) => return,
-    });
-    let mut line = String::new();
-    loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {
-                let cmd = line.trim();
-                if let Some(look) = cmd.strip_prefix("L ").or_else(|| cmd.strip_prefix("look ")) {
-                    set_look(&state, look.trim());
-                } else if cmd == "S" || cmd == "status" {
-                    let _ = (&stream).write_all(hello(&state).as_bytes());
-                } else if cmd == "P" || cmd == "ping" {
-                    let _ = (&stream).write_all(b"P\n");
-                } else {
-                    state.system.take(client, &stream, cmd);
-                }
-            }
-        }
+    for line in BufReader::new(reading).lines() {
+        let Ok(line) = line else { break };
+        conn.take(&hub, line.trim(), || "lane".into());
+        if conn.over() { break; }
     }
     state.system.leave(client);
-    let _ = stream.shutdown(Shutdown::Both);
+    conn.end();
+    state.clients.lock().unwrap().retain(|c| !c.over());
+}
+
+/// One line from a phone. It must not wait: other phones' lines come on the same thread.
+fn act(state: &State, client: u64, conn: &Arc<Conn>, cmd: &str) {
+    if let Some(look) = cmd.strip_prefix("L ").or_else(|| cmd.strip_prefix("look ")) {
+        set_look(state, look.trim());
+    } else if cmd == "S" || cmd == "status" {
+        for line in hello(state) { conn.say(line); }
+    } else if cmd == "P" || cmd == "ping" {
+        conn.say("P");
+    } else {
+        state.system.take(client, conn, cmd);
+    }
 }
 
 /// This computer's Tailscale IPv4 address with the port, from `tailscale ip -4`.
@@ -323,9 +307,11 @@ fn spawn_listener(addr: String, state: Arc<State>) {
         match TcpListener::bind(&addr) {
             Ok(listener) => {
                 eprintln!("apportd-server listening on {addr}");
+                let hub = Arc::<Hub>::default();
+                if let Err(e) = listener.local_addr().and_then(|at| hub.bind(at)) { eprintln!("Phones get no datagrams on {addr}: {e}"); }
                 for stream in listener.incoming().flatten() {
-                    let st = Arc::clone(&state);
-                    thread::spawn(move || handle_client(stream, st));
+                    let (st, hub) = (Arc::clone(&state), Arc::clone(&hub));
+                    thread::spawn(move || handle_client(stream, st, hub));
                 }
             }
             Err(e) => {

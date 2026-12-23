@@ -7,6 +7,7 @@ name = "apportd-phone"
 version = "0.1.0"
 dependencies = [
  "doom-phone",
+ "lane",
  "rune",
  "serde_json",
  "sha2",
@@ -72,6 +73,7 @@ dependencies = [
 name = "doom-phone"
 version = "0.1.0"
 dependencies = [
+ "lane",
  "rune",
  "serde",
  "serde_json",
@@ -127,6 +129,10 @@ dependencies = [
  "futures-util",
  "wasm-bindgen",
 ]
+
+[[package]]
+name = "lane"
+version = "0.1.0"
 
 [[package]]
 name = "libc"

@@ -1,19 +1,16 @@
-//! Persistent `APPORT1` TCP_NODELAY client for sub-millisecond dual-monitor wall switching.
+//! What apportd says and hears over `lane`: walls, the computers' state, controls and jobs.
 
+use crate::system::ANSWER;
+use lane::{Event, Plan};
 use rune::Waker;
-use std::io::{BufRead, BufReader, Write};
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
 pub const PORT: u16 = 7668;
-/// How often the phone pings; the computer answers each one.
-const PING: Duration = Duration::from_secs(8);
-/// Silence this long means the link is gone even if nothing closed it (Wi-Fi dropped, phone slept).
-const SILENCE: Duration = Duration::from_secs(25);
 
 pub enum DeckNews {
-    Look(String, Option<u16>),
+    /// The wall that is on, and when that was heard.
+    Look(String, Instant),
     /// The versionCode of the apportd the computer serves.
     Version(u32),
     /// Both computers' state, while a system page is open.
@@ -31,150 +28,44 @@ pub enum DeckNews {
 }
 
 pub fn run(host: String, commands: Receiver<String>, news: Sender<DeckNews>, wake: Waker) {
-    let mut wait = Duration::ZERO;
-    let mut pending: Option<String> = None;
-    let mut down = Instant::now();
-    loop {
-        if pending.is_none() {
-            match commands.recv_timeout(wait) {
-                Ok(cmd) => pending = Some(cmd),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return,
-            }
-        }
-        if let Ok(stream) = connect(&host) {
-            wait = Duration::ZERO;
-            // A change that waited too long was already shown as failed: it must not happen now.
-            let late = down.elapsed() >= crate::system::ANSWER;
-            let first = pending.take().into_iter().chain(commands.try_iter()).filter(|c| !(late && c.starts_with("C "))).collect();
-            let _ = news.send(DeckNews::Online);
-            wake();
-            talk(stream, first, &commands, &news, &wake);
-            down = Instant::now();
-        }
-        wait = if wait.is_zero() {
-            Duration::from_millis(250)
-        } else {
-            (wait * 2).min(Duration::from_secs(5))
+    // The address may name another port: that one is Doom's.
+    let address = host.split(':').next().unwrap_or(&host).to_owned();
+    let plan = Plan { address, port: PORT, hello: "S\n".into(), agreed: |line| line == "lane", blob: |_| None, keep, merge };
+    lane::run(plan, commands, move |event| {
+        let item = match event {
+            Event::Up => Some(DeckNews::Online),
+            Event::Down => Some(DeckNews::Offline),
+            Event::Line(line) => read(&line),
+            Event::Blob(..) => None,
         };
-        if news.send(DeckNews::Offline).is_err() {
-            return;
-        }
+        let Some(item) = item else { return true };
+        let listened = news.send(item).is_ok();
         wake();
-    }
-}
-
-fn connect(host: &str) -> std::io::Result<TcpStream> {
-    let clean = host.split(':').next().unwrap_or(host);
-    let full = format!("{clean}:{PORT}");
-    let to = full.to_socket_addrs()?.next().ok_or(std::io::ErrorKind::NotFound)?;
-    let stream = TcpStream::connect_timeout(&to, Duration::from_secs(3))?;
-    stream.set_nodelay(true)?;
-    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
-    Ok(stream)
-}
-
-fn talk(
-    mut stream: TcpStream,
-    first: Vec<String>,
-    commands: &Receiver<String>,
-    news: &Sender<DeckNews>,
-    wake: &Waker,
-) {
-    let Ok(reading) = stream.try_clone() else { return };
-    let _ = reading.set_read_timeout(Some(SILENCE));
-    let (sent_at_tx, sent_at_rx) = std::sync::mpsc::channel::<Instant>();
-    let (news_r, wake_r) = (news.clone(), wake.clone());
-    // Set when the reader stops, so the writer gives up at once instead of at its next ping.
-    let gone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let gone_r = gone.clone();
-    let reader = std::thread::spawn(move || {
-        let _gone = Flag(gone_r);
-        let mut r = BufReader::new(reading);
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let Ok(n) = r.read_line(&mut line) else { break };
-            if n == 0 {
-                break;
-            }
-            let trimmed = line.trim();
-            if let Some(look) = trimmed.strip_prefix("L ") {
-                let rtt = sent_at_rx
-                    .try_recv()
-                    .ok()
-                    .map(|t0| t0.elapsed().as_millis().min(9999) as u16);
-                if news_r.send(DeckNews::Look(look.to_owned(), rtt)).is_err() {
-                    break;
-                }
-                wake_r();
-            } else if let Some(v) = trimmed.strip_prefix("V ").and_then(|v| v.parse().ok()) {
-                if news_r.send(DeckNews::Version(v)).is_err() {
-                    break;
-                }
-                wake_r();
-            } else if let Some(item) = system_news(trimmed) {
-                if news_r.send(item).is_err() {
-                    break;
-                }
-                wake_r();
-            }
-        }
+        listened
     });
-
-    // Immediately query live look (and send any queued tap).
-    if stream.write_all(b"S\n").is_err() {
-        let _ = stream.shutdown(Shutdown::Both);
-        let _ = reader.join();
-        return;
-    }
-    for cmd in first {
-        if cmd.starts_with("L ") { let _ = sent_at_tx.send(Instant::now()); }
-        if stream.write_all(format!("{cmd}\n").as_bytes()).is_err() {
-            let _ = stream.shutdown(Shutdown::Both);
-            let _ = reader.join();
-            return;
-        }
-    }
-
-    let mut pinged = Instant::now();
-    loop {
-        if gone.load(std::sync::atomic::Ordering::Relaxed) {
-            break;
-        }
-        match commands.recv_timeout(Duration::from_secs(1)) {
-            Ok(cmd) => {
-                if cmd.starts_with("L ") { let _ = sent_at_tx.send(Instant::now()); }
-                if stream.write_all(format!("{cmd}\n").as_bytes()).is_err() {
-                    break;
-                }
-            }
-            Err(RecvTimeoutError::Timeout) => {
-                if pinged.elapsed() >= PING {
-                    pinged = Instant::now();
-                    if stream.write_all(b"P\n").is_err() {
-                        break;
-                    }
-                }
-            }
-            Err(RecvTimeoutError::Disconnected) => break,
-        }
-    }
-    let _ = stream.shutdown(Shutdown::Both);
-    let _ = reader.join();
 }
 
-/// Raises its flag when dropped, however the reader ends.
-struct Flag(std::sync::Arc<std::sync::atomic::AtomicBool>);
+/// What still counts after a drop. A change that waited as long as an answer may take was shown as
+/// failed, so it must not happen; which page is open is said anew on every connection.
+fn keep(line: &str, age: Duration) -> bool { !line.starts_with("W ") && age < ANSWER }
 
-impl Drop for Flag {
-    fn drop(&mut self) { self.0.store(true, std::sync::atomic::Ordering::Relaxed); }
+/// Of the values a control was given while sending, only the newest goes out.
+fn merge(lines: Vec<String>) -> Vec<String> {
+    let control = |line: &str| line.strip_prefix("C ").and_then(|l| l.rsplit_once(' ')).map(|(c, _)| c.to_owned()).filter(|c| !c.ends_with("media"));
+    let mut out: Vec<String> = Vec::new();
+    for line in lines {
+        if let Some(c) = control(&line) { out.retain(|l| control(l).as_ref() != Some(&c)); }
+        out.push(line);
+    }
+    out
 }
 
-/// A line about the computers: `D json`, `E why`, `R who what ok|no`, `K id ok|no`, `O json`.
-fn system_news(line: &str) -> Option<DeckNews> {
+/// `L look`, `V code`, and about the computers `D json`, `E why`, `R who what ok|no`, `K id ok|no`, `O json`.
+fn read(line: &str) -> Option<DeckNews> {
     let (tag, rest) = line.split_once(' ')?;
     Some(match tag {
+        "L" => DeckNews::Look(rest.to_owned(), Instant::now()),
+        "V" => DeckNews::Version(rest.parse().ok()?),
         "D" => DeckNews::State(crate::system::parse(rest)?),
         "E" => DeckNews::Trouble(rest.to_owned()),
         "R" => { let mut w = rest.split(' '); DeckNews::Done(w.next()?.to_owned(), w.next()?.to_owned(), w.next()? == "ok") }
@@ -185,4 +76,17 @@ fn system_news(line: &str) -> Option<DeckNews> {
         }
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_newest_value_of_a_control_goes_out() {
+        let join = |lines: &[&str]| merge(lines.iter().map(|l| (*l).to_owned()).collect()).join(",");
+        assert_eq!(join(&["C omace volume 1", "C omace fans 3", "C omace volume 2"]), "C omace fans 3,C omace volume 2");
+        assert_eq!(join(&["C omace media next", "C omace media next", "L eyes", "L calm"]), "C omace media next,C omace media next,L eyes,L calm");
+        assert_eq!(join(&["C omace volume 1", "C both volume 2"]), "C omace volume 1,C both volume 2");
+    }
 }

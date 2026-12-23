@@ -1,0 +1,14 @@
+[Unit]
+Description=apportd's server, for the phone
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/apportd-server
+Restart=always
+RestartSec=1
+# A tap comes before builds and other agents.
+CPUWeight=1000
+
+[Install]
+WantedBy=default.target

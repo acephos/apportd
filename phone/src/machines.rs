@@ -135,9 +135,8 @@ pub fn plain_sections(m: &Value) -> Vec<Section> {
     for (id, label, key) in [("read", "Reading", "disk_read"), ("write", "Writing", "disk_write")] {
         disk.extend(n(key).map(|v| Reading::new(id, label, if v < 9.95 { format!("{v:.1}") } else { format!("{v:.0}") }, "MB/s")));
     }
-    disk.extend(n("disk_free").map(|free| {
-        let r = Reading::new("space", "Free space", gb(free), "GB");
-        match n("disk") { Some(all) => r.share((all - free) / all.max(1.0)).more(format!("of {} GB", gb(all))), None => r }
+    disk.extend(n("disk").zip(n("disk_free")).map(|(all, free)| {
+        Reading::new("used", "Space used", gb(all - free), "GB").share((all - free) / all.max(1.0)).more(format!("of {} GB", gb(all)))
     }));
     out.push(Section::new("disk", "Disk", disk));
     let mains = m["plugged_in"].as_bool() != Some(false);
@@ -333,10 +332,17 @@ fn troubles(sys: &SysState, machines: &[Machine], w: f32) -> Option<El> {
     Some(c)
 }
 
+/// A disk's space, used of all: "191 / 256 GB".
+fn used(r: &Reading) -> String {
+    let Some(all) = r.more.strip_prefix("of ") else { return format!("{} used", r.words()) };
+    let same = all.strip_suffix(&r.unit).is_some_and(|n| n.ends_with(' '));
+    format!("{} / {all}", if same { r.value.clone() } else { r.words() })
+}
+
 /// The small lines beside a section's leading value: under its title, and under the value.
 fn asides(s: &Section, lead: &Reading) -> ((String, Color), Option<(String, Color)>) {
     let said = |r: &Reading, words: String| (r.id.clone(), words, r.level.color(dim()));
-    let room = s.rows.iter().find(|r| r.id.starts_with("space") && r.id != lead.id).map(|r| said(r, format!("{} free", r.words())));
+    let room = s.row("used").filter(|r| r.id != lead.id).map(|r| said(r, used(r)));
     let second = room.or_else(|| s.row("temp").filter(|r| r.id != lead.id).map(|r| said(r, r.words())))
         .or_else(|| s.row("up").map(|r| said(r, format!("{} {}", r.label, r.words()))));
     // Trouble that the line would not show otherwise goes first.
@@ -501,6 +507,12 @@ mod tests {
     }
 
     #[test]
+    fn a_disk_says_what_is_used_of_all() {
+        let r = |value: &str, unit: &str, more: &str| used(&Reading::new("used", "Space used", value.into(), unit).more(more.into()));
+        assert_eq!([r("191", "GB", "of 256 GB"), r("33", "GB", "of 1.0 TB"), r("33", "GB", "")], ["191 / 256 GB", "33 GB / 1.0 TB", "33 GB used"]);
+    }
+
+    #[test]
     fn unknown_sections_and_odd_rows_are_still_read() {
         let s = sections(&json!([{"id": "tide", "title": "Tide", "level": "new-word", "rows": [
             {"id": "x", "label": "Height", "value": 3, "unit": "m"}, {}, {"id": "l", "label": "Boats", "value": "", "list": [["Ann", 2]]}]}]));
@@ -518,7 +530,7 @@ mod tests {
         newer["disk_busy"] = json!(7);
         newer["gpus"] = json!([{"name": "RTX 3060", "kind": "dGPU", "busy": 46}, {"name": "AMD graphics", "kind": "iGPU", "busy": 21, "temp": null}]);
         assert_eq!(titles(&newer)[2..5], ["iGPU", "dGPU", "Disk"]);
-        assert_eq!((plain_sections(&old)[3].lead().unwrap().words().as_str(), plain_sections(&newer)[4].lead().unwrap().words().as_str()), ("73 GB", "7%"));
+        assert_eq!((plain_sections(&old)[3].lead().unwrap().words().as_str(), plain_sections(&newer)[4].lead().unwrap().words().as_str()), ("38 GB", "7%"));
     }
 
     /// The page in a runtime without a window, showing `words` as troubles of one computer.

@@ -21,7 +21,7 @@ phone/    the Android app (apportd-phone)
 daemon/   apportd-server, which runs on the computer
 ```
 
-`apportd-server` listens on the computer's Tailscale address and on loopback, port 7668. The phone keeps one connection to it: `L <look>` switches the wall, and the server answers with the current look and `V <versionCode>` of the APK it serves. `GET /apportd.apk` downloads that APK, from an offset with `Range: bytes=N-`, and `GET /apportd.json` gives its versionCode, size and SHA-256.
+`apportd-server` listens on the computer's Tailscale address and on loopback, port 7668. The phone keeps one line to it, over TCP and UDP, that a lost packet doesn't stall (`lane` in the doomscroller repo): `L <look>` switches the wall, and the server answers with the current look and `V <versionCode>` of the APK it serves. `GET /apportd.apk` downloads that APK, from an offset with `Range: bytes=N-`, and `GET /apportd.json` gives its versionCode, size and SHA-256.
 
 The app updates itself with those: `phone/src/update.rs` downloads the APK, carries on after a dropped link and checks it, and `phone/android/Updater.kt` hands it to Android's PackageInstaller. Android wants "Allow from this source" turned on once; from Android 12 on it then usually updates without asking.
 
@@ -29,12 +29,14 @@ The system pages add fixed verbs; anything else is ignored:
 
 | Phone sends | Server does | Server answers |
 | --- | --- | --- |
-| `W 1` / `W 2` / `W 0` | starts reporting while a page is open, with every reading, or stops | `D <json>` every 2 s (3 s with every reading), or `E <why>` |
+| `W 1` / `W 2` / `W 0` | starts reporting while a page is open, with every reading, or stops | the last `D <json>` at once, then a new one every 2 s (3 s with every reading), or `E <why>` |
 | `C <who> <what> <value>` | A change, made at once through an open `duo controls`: who is `omace`, `acephos` or `both`; what is `volume` or `fans` 0-100, `brightness` 1-100, `mute` or `screen` on/off, `laptop-screen` on/off (acephos only), or `media` play-pause/next/previous | `R <who> <what> ok\|no`, for the newest value of a control |
 | `X <id>` | `duo stop` on a running or waiting job | `K <id> ok\|no` |
 | `G <id>` | `duo log`, without colours, last 80 lines | `O {"id","log"}` |
 
 One worker runs these one at a time, and asks `duo` for state only while some phone watches. There is no verb for power off, reboot or sleep.
+
+The phone starts with what it showed last and corrects it when the computer answers. A tap shows at once; an older report never undoes it.
 
 ## Building
 
@@ -48,7 +50,7 @@ git clone -b doom https://github.com/acephos/rune rune-doom
 
 The doomscroller repo's `deploy/rune.sh` checks Rune out at the commit Doom is built with.
 
-- **Server:** `cd daemon && cargo build --release`, then run `target/release/apportd-server` (as a systemd user service, for instance). `APPORTD_BIND` overrides the address it listens on.
+- **Server:** `cd daemon && cargo build --release`, then run `target/release/apportd-server`; `daemon/apportd.service` is a systemd user unit for it. `APPORTD_BIND` overrides the address it listens on.
 - **Phone:** `phone/build.sh` builds the APK, signs it, and puts it where the server serves it. With `duo` installed the Rust library compiles through `duo run` and comes back to `phone/out/`; packaging and signing stay on the computer that has the key. `APPORTD_SERVE=folder` puts the APK somewhere else, for tests. Without `duo` it compiles locally, and `PREBUILT_SO=path` skips the compile.
 
 ## Adding a mini-app

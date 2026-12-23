@@ -105,6 +105,10 @@ pub struct DeckState {
     /// The versionCode of the apportd the computer serves.
     pub latest: Option<u32>,
     pub taps: u32,
+    /// Walls tapped here whose answer is still to come, when the last was, and what the computer last said.
+    pub asked: u32,
+    pub asked_at: Option<Instant>,
+    pub said: String,
     pub pull_x: f32,
     pub out: Option<Sender<String>>,
     pub inbox: Option<Receiver<deck_net::DeckNews>>,
@@ -122,6 +126,9 @@ impl DeckState {
             last_rtt_ms: None,
             latest: None,
             taps: 0,
+            asked: 0,
+            asked_at: None,
+            said: String::new(),
             pull_x: 0.0,
             out: None,
             inbox: None,

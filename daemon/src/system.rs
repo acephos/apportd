@@ -3,13 +3,12 @@
 //! don't wait for it: they go straight to one `duo controls` that stays open. The phone's words
 //! are checked against fixed lists before they reach `duo` (never a shell).
 
+use lane::Conn;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -27,6 +26,8 @@ const SETTLED: Duration = Duration::from_millis(300);
 const UNANSWERED: Duration = Duration::from_secs(8);
 /// How long `duo controls` stays open once no phone watches.
 const LINGER: Duration = Duration::from_secs(60);
+/// How old a state may be that a page starts with, until the fresh one comes.
+const LAST: Duration = Duration::from_secs(600);
 
 #[derive(Default)]
 struct Work {
@@ -35,6 +36,8 @@ struct Work {
     logs: Vec<(u64, String)>,
     /// Ask for the state now, not at the next tick.
     fresh: bool,
+    /// Ask for it once though nobody watches yet.
+    warm: bool,
 }
 
 /// The newest value asked of one control, and what is known about it.
@@ -82,7 +85,11 @@ impl Changes {
     /// A state read since `began` may have looked before a later change was made: it gets the values asked for.
     fn put_in(&mut self, state: &mut Value, began: Instant) {
         self.0.retain(|c| c.at >= began || (c.waiting > 0 && c.at.elapsed() < UNANSWERED));
-        for c in self.0.iter().filter(|c| !c.failed) {
+        self.patch(state, began);
+    }
+
+    fn patch(&self, state: &mut Value, began: Instant) {
+        for c in self.0.iter().filter(|c| !c.failed && (c.at >= began || c.waiting > 0)) {
             let [who, what, value] = &c.set;
             for m in state["machines"].as_array_mut().into_iter().flatten().filter(|m| who == "both" || m["name"] == who.as_str()) {
                 if let Some(now) = m.get_mut("settings").and_then(|s| s.get_mut(what)) {
@@ -95,8 +102,7 @@ impl Changes {
 
 struct Watcher {
     client: u64,
-    /// Its lines, written by a thread of its own, so a phone with a bad link holds nobody up.
-    lines: Sender<Arc<str>>,
+    conn: Arc<Conn>,
     /// It wants every reading.
     full: bool,
 }
@@ -119,11 +125,13 @@ pub struct System {
     wake: Condvar,
     /// Jobs in the last state: (id, still running or waiting).
     jobs: Mutex<Vec<(String, bool)>>,
+    /// The last state read, and when that began.
+    last: Mutex<Option<(Value, Instant)>>,
 }
 
 impl System {
     /// One line from a phone. Returns false when it is not a system verb.
-    pub fn take(self: &Arc<Self>, client: u64, stream: &TcpStream, line: &str) -> bool {
+    pub fn take(self: &Arc<Self>, client: u64, conn: &Arc<Conn>, line: &str) -> bool {
         let words: Vec<&str> = line.split_ascii_whitespace().collect();
         match words.as_slice() {
             ["W", how @ ("1" | "2")] => {
@@ -131,8 +139,10 @@ impl System {
                 let mut list = self.watchers.lock().unwrap();
                 if let Some(w) = list.iter_mut().find(|w| w.client == client) {
                     w.full = full;
-                } else if let Ok(stream) = stream.try_clone() {
-                    list.push(Watcher { client, lines: writer(stream), full });
+                } else {
+                    // What was last read shows at once; a fresh state is on its way.
+                    if let Some(last) = self.last(LAST) { conn.say(last); }
+                    list.push(Watcher { client, conn: conn.clone(), full });
                 }
                 drop(list);
                 self.ask(|w| w.fresh = true);
@@ -181,7 +191,7 @@ impl System {
 
     fn failed(&self, lost: Vec<[String; 3]>) {
         if lost.is_empty() { return; }
-        for [who, what, _] in lost { self.send(&format!("R {who} {what} no\n"), None); }
+        for [who, what, _] in lost { self.send(&format!("R {who} {what} no"), None); }
         self.ask(|w| w.fresh = true);
     }
 
@@ -216,10 +226,21 @@ impl System {
 
     fn answer(&self, who: &str, what: &str, ok: bool) {
         if self.changes.lock().unwrap().answered(who, what, ok) {
-            self.send(&format!("R {who} {what} {}\n", if ok { "ok" } else { "no" }), None);
+            self.send(&format!("R {who} {what} {}", if ok { "ok" } else { "no" }), None);
             self.ask(|w| w.fresh = true);
         }
     }
+
+    /// The last state, if it is younger than `age`, with the changes made since.
+    fn last(&self, age: Duration) -> Option<String> {
+        let mut last = self.last.lock().unwrap();
+        let (state, read) = last.as_mut().filter(|l| l.1.elapsed() < age)?;
+        self.changes.lock().unwrap().patch(state, *read);
+        Some(format!("D {state}"))
+    }
+
+    /// A phone connected: reads the state, so that a page it opens has one.
+    pub fn warm(&self) { if self.last(EVERY_FULL).is_none() { self.ask(|w| w.warm = true); } }
 
     fn ask(&self, f: impl FnOnce(&mut Work)) {
         f(&mut self.work.lock().unwrap());
@@ -241,8 +262,7 @@ impl System {
     }
 
     fn send(&self, line: &str, only: Option<u64>) {
-        let line: Arc<str> = line.into();
-        self.watchers.lock().unwrap().retain(|w| only.is_some_and(|o| o != w.client) || w.lines.send(line.clone()).is_ok());
+        self.watchers.lock().unwrap().retain(|w| only.is_some_and(|o| o != w.client) || w.conn.say(line));
     }
 
     /// The worker: one `duo` call at a time, the state every few seconds while watched and once after the last change.
@@ -256,6 +276,7 @@ impl System {
                 loop {
                     if let Some(id) = w.stops.pop() { break Task::Stop(id); }
                     if let Some((c, id)) = w.logs.pop() { break Task::Log(c, id); }
+                    if std::mem::take(&mut w.warm) && self.watched().is_none() { break Task::State(true); }
                     let watched = self.watched();
                     let wait = if let Some((every, full)) = watched {
                         seen = Instant::now();
@@ -275,12 +296,12 @@ impl System {
                 Task::Close => close(&mut self.controls.lock().unwrap()),
                 Task::Stop(id) => {
                     let ok = duo(&["stop", &id], Duration::from_secs(15)).is_some();
-                    self.send(&format!("K {id} {}\n", if ok { "ok" } else { "no" }), None);
+                    self.send(&format!("K {id} {}", if ok { "ok" } else { "no" }), None);
                     self.work.lock().unwrap().fresh = true;
                 }
                 Task::Log(client, id) => {
                     let log = duo(&["log", &id], Duration::from_secs(8)).map(|out| tail(&out)).unwrap_or_default();
-                    self.send(&format!("O {}\n", json!({ "id": id, "log": log })), Some(client));
+                    self.send(&format!("O {}", json!({ "id": id, "log": log })), Some(client));
                 }
                 Task::State(full) => {
                     asked = Instant::now();
@@ -293,9 +314,10 @@ impl System {
                             trim(&mut state);
                             self.changes.lock().unwrap().put_in(&mut state, asked);
                             state["full"] = full.into();
-                            self.send(&format!("D {state}\n"), None);
+                            self.send(&format!("D {state}"), None);
+                            *self.last.lock().unwrap() = Some((state, asked));
                         }
-                        None => self.send("E duo didn't answer\n", None),
+                        None => self.send("E duo didn't answer", None),
                     }
                 }
             }
@@ -309,13 +331,6 @@ fn close(controls: &mut Option<Open>) {
         drop(ask);
         std::thread::spawn(move || child.wait());
     }
-}
-
-/// A thread that writes lines to a phone until it fails or nobody has lines for it.
-fn writer(mut stream: TcpStream) -> Sender<Arc<str>> {
-    let (lines, inbox) = mpsc::channel::<Arc<str>>();
-    std::thread::spawn(move || { for line in inbox { if stream.write_all(line.as_bytes()).is_err() { break; } } });
-    lines
 }
 
 /// The phone's control, checked word by word: a `WHO WHAT VALUE` line for `duo controls`.
