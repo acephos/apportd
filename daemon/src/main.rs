@@ -262,6 +262,14 @@ fn kind_of(bytes: &[u8]) -> Option<Kind> {
     }
 }
 
+/// Whether a line is the first one of an HTTP request: `POST / HTTP/1.1`.
+fn a_request(line: &str) -> bool {
+    let words: Vec<&str> = line.trim_end().split(' ').collect();
+    let [method, _, version] = words[..] else { return false };
+    !method.is_empty() && method.bytes().all(|b| b.is_ascii_uppercase())
+        && version.strip_prefix("HTTP/").is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+}
+
 fn handle_client(stream: TcpStream, state: Arc<State>, hub: Arc<Hub>) {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let client = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -294,10 +302,11 @@ fn handle_client(stream: TcpStream, state: Arc<State>, hub: Arc<Hub>) {
     state.system.warm();
 
     let wait = reading.try_clone();
-    for line in BufReader::new(reading).lines() {
+    for (i, line) in BufReader::new(reading).lines().enumerate() {
         let Ok(line) = line else { break };
-        // A web page can make a browser send it here, with lines of its own further down.
-        if line.contains(" HTTP/") { break; }
+        // A web page can make a browser send lines of its own here, but only below a request line.
+        // Later lines are the owner's words, and may hold anything.
+        if i == 0 && a_request(&line) { break; }
         // Only waits for news, and a sleeping phone is not woken to say it is there.
         if line == "N" && let Ok(s) = &wait { let _ = s.set_read_timeout(Some(WATCHER)); }
         conn.take(&hub, line.trim(), || "lane".into());
@@ -420,6 +429,12 @@ mod tests {
         assert_eq!(kind_of(b"G"), None);
         assert_eq!(kind_of(b"HE"), None);
         assert_eq!(kind_of(b"GEX"), Some(Kind::Deck));
+    }
+
+    #[test]
+    fn a_browser_is_told_by_its_first_line() {
+        for yes in ["POST / HTTP/1.1", "OPTIONS /x HTTP/1.0\r", "PRI * HTTP/2.0"] { assert!(a_request(yes), "{yes}"); }
+        for no in ["S", "N", "R -", "lane a1.b2", "HTTP/1.1", "Q p-1 {\"find\":\"GET / HTTP/1.1\"}", "#3 Q p-1 {\"message\":\"POST / HTTP/1.1\"}"] { assert!(!a_request(no), "{no}"); }
     }
 
     /// What a client gets for a request sent in one piece, and how long it took.
