@@ -1,0 +1,112 @@
+/// The app the phone updates itself from: `GET /apportd.json` says which version it is, how big and its SHA-256, and
+/// `GET /apportd.apk` (or `/`) serves it, from an offset with `Range: bytes=N-` so a download cut short on a bad link
+/// can carry on.
+namespace apportd
+
+struct App {
+    path: str // without its ending
+    size: i64 = -1 // what the hash belongs to
+    at: i64 = 0
+    hash: str = ""
+    reading: bool = false
+}
+
+/// The versionCode phone/build.sh wrote next to the app.
+fn App.code(a: App) -> Option<u64> needs { C } {
+    if slurp("${a.path}.version") is .Some(v) { number(v.trim()) } else { .None }
+}
+
+/// The offset of a `Range: bytes=N-` header line; other ranges are served whole.
+fn range_from(line: str) -> Option<u64> {
+    let .Some((name, value)) = split(line, ":") else { return .None }
+    if std.text.ascii_lower_str(name.trim()) != "range" { return .None }
+    let v = value.trim()
+    if !v.starts_with("bytes=") || !v.ends_with("-") || v.len() < 8 { return .None }
+    number(v[6..v.len() - 1])
+}
+
+/// Whether everything that was asked has come in: a request ends with an empty line.
+fn whole_request(b: [u8]) -> bool {
+    let at: u64 = 0
+    let lines: u64 = 0
+    while next_line(b, mut at) is .Some(l) {
+        if l.len() == 0 || (l.len() == 1 && l[0] == '\r') || lines >= 48 { return true }
+        lines += 1
+    }
+    b.len() > 65536
+}
+
+fn page(status: str, kind: str, body: str, head_only: bool) -> str {
+    "HTTP/1.1 $status\r\nContent-Type: $kind\r\nContent-Length: ${body.len()}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n${if head_only { "" } else { body.clone() }}"
+}
+
+const JSON: str = "application/json"
+
+fn Server.respond(mut s: Server, i: u64, words: str) needs { C } {
+    s.conns[i].kind = .Sending
+    s.conns[i].out.push_str(words)
+    s.conns[i].flush(s.now)
+}
+
+/// Answers what `got` asks for.
+fn Server.serve(mut s: Server, i: u64) needs { C } {
+    let lines = std.text.from_utf8_lossy(s.conns[i].got).split("\n")
+    let first = lines[0].split(" ")
+    let path = if first.len() > 1 { first[1].trim() } else { "/" }
+    let head_only = first[0] == "HEAD"
+    if path == "/health" { s.respond(i, page("200 OK", JSON, "{\"ok\":true,\"look\":\"${s.look}\"}\n", head_only)); return }
+    if path == "/apportd.json" { s.describe(i); return }
+    if path != "/" && !path.starts_with("/apportd.apk") { s.respond(i, page("404 Not Found", "text/plain", "", true)); return }
+    let from: Option<u64> = .None
+    for l in lines { if from.is_none() { from = range_from(l) } }
+    let file = C.open(z("${s.app.path}.apk"), READ, 0)
+    if file < 0 { s.respond(i, page("404 Not Found", "text/plain", "apportd.apk not built yet\n", head_only)); return }
+    let len = std.num.max(C.seek(file, 0, 2), 0).to_u64()
+    let at = from ?? 0
+    if at > len || (from.is_some() && at == len && len > 0) {
+        C.close(file)
+        s.respond(i, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */$len\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        return
+    }
+    C.seek(file, at.to_i64(), 0)
+    let status = if from.is_some() { "206 Partial Content" } else { "200 OK" }
+    let range = if from.is_some() { "Content-Range: bytes $at-${if len > 0 { len - 1 } else { 0 }}/$len\r\n" } else { "" }
+    s.conns[i].file = file
+    s.conns[i].left = if head_only { 0 } else { len - at }
+    s.respond(i, "HTTP/1.1 $status\r\nContent-Type: application/vnd.android.package-archive\r\nContent-Disposition: attachment; filename=\"apportd.apk\"\r\nAccept-Ranges: bytes\r\n${range}Content-Length: ${len - at}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")
+}
+
+/// `{"code":N,"size":N,"sha256":"hex"}`. The file is read once for each build, by a program of its own.
+fn Server.describe(mut s: Server, i: u64) needs { C } {
+    let head_only = s.conns[i].got.view_of()[0] == 'H'
+    let is = Stat { w: [0; 18] }
+    if C.stat(z("${s.app.path}.apk"), mut is) != 0 { s.respond(i, page("404 Not Found", JSON, "{}\n", head_only)); return }
+    if !s.app.hash.is_empty() && s.app.size == is.w[6] && s.app.at == is.w[11] * 1000000000 + is.w[12] {
+        let code = if s.app.code() is .Some(n) { "$n" } else { "null" }
+        s.respond(i, page("200 OK", JSON, "{\"code\":$code,\"sha256\":\"${s.app.hash}\",\"size\":${s.app.size}}\n", head_only))
+        return
+    }
+    s.conns[i].kind = .Hashing
+    s.conns[i].watch()
+    s.read_app(is)
+}
+
+fn Server.read_app(mut s: Server, is: Stat) needs { C } {
+    if s.app.reading { return }
+    s.app.size = is.w[6]
+    s.app.at = is.w[11] * 1000000000 + is.w[12]
+    s.app.hash = ""
+    s.app.reading = s.run_for(["sha256sum", "${s.app.path}.apk"], .Reading, 60 * SECOND, "", 0, false) != 0
+    if !s.app.reading { s.app_read("") }
+}
+
+/// The file has been read: answers whoever waits. A file that changed meanwhile is read again.
+fn Server.app_read(mut s: Server, said: str) needs { C } {
+    s.app.reading = false
+    let ok = said.len() > 64
+    if ok { s.app.hash = said[0..64].clone() } else { s.app.size = -1 }
+    for i in 0..s.conns.len() {
+        if s.conns[i].over || s.conns[i].kind != .Hashing { continue }
+        if ok { s.describe(i) } else { s.respond(i, page("404 Not Found", JSON, "{}\n", false)) }
+    }
+}

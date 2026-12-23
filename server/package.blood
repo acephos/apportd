@@ -1,0 +1,11 @@
+Package {
+    name: "apportd"
+    entry: "apportd.main"
+    ffi: Ffi {
+        symbols: [
+            "open", "close", "read", "write", "lseek", "stat", "rename", "realpath", "getuid", "clock_gettime", "kill"
+            "socket", "socketpair", "setsockopt", "getsockopt", "bind", "listen", "accept4", "connect", "send", "recv", "sendto", "recvfrom", "shutdown"
+            "epoll_*", "pidfd_open", "waitpid", "posix_spawnp", "posix_spawn_file_actions_*"
+        ]
+    }
+}

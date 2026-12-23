@@ -1,0 +1,506 @@
+/// apportd-server: what the phone app apportd talks to, on this computer's Tailscale address (or `APPORTD_BIND`) and
+/// loopback, port 7668.
+///
+/// - `GET /apportd.apk`, `/apportd.json` and `/health` over HTTP (download.blood).
+/// - Phones stay connected over a line that lost packets don't stall (lane.blood). They start with `S`, answered with
+///   `L <look>`, `V <versionCode>` of the app served here, and `N` with what waits for the owner.
+/// - `L <look>` switches the walls on both computers through the wall's program (127.0.0.1:7669), and goes back to
+///   every phone.
+/// - Both computers through `duo` (system.blood): `W 1`/`W 0` while a system page is open (`W 2` for every reading),
+///   then `D <state>` every 2 or 3 s; `C WHO WHAT VALUE` changes something at once (answer `R WHO WHAT ok|no`, for the
+///   newest value of a control); `X ID` stops a job (`K ID ok|no`); `G ID` asks for the end of its log
+///   (`O {"id","log"}`). `E why` when duo can't answer.
+/// - The rules and skills of both computers through `rules app` (rules.blood): `R HASH`, `Q ID {request}`, `N`.
+///
+/// One loop does it all, and nothing in it waits: whatever takes time runs as a program of its own.
+///
+/// For tests: `APPORTD_WALL` is another port for the wall, `APPORTD_RULES` a pretend rules program.
+namespace apportd
+
+struct Door { at: Address, name: str, fd: i32 = -1, udp: i32 = -1, try_at: i64 = 0 }
+/// What a phone that went away may come back to: the last message of it that happened.
+struct Left { session: str, udp: i32, done: u64, at: i64 }
+
+struct Wall { at: Address, fd: i32 = -1, out: std.bytes.Bytes, tries: u64 = 0 }
+
+struct Server {
+    now: i64
+    ep: i32
+    env: Vec<str>
+    doors: Vec<Door> = []
+    find_at: i64 = 0 // when to ask Tailscale for our address, NEVER once it is known
+    conns: Vec<Conn> = []
+    count: u64 = 0
+    left: Vec<Left> = []
+    kids: Vec<Kid> = []
+    look: str
+    keep: bool = false // the look is still to be written down
+    conf: str
+    wall: Wall
+    app: App
+    system: System
+    rules: Rules
+}
+
+fn is_look(s: str) -> bool {
+    s == "calm" || s == "eyes" || s == "ribbons" || s == "clockwork" || s == "prism" || s == "mercury" || s == "tectonic" || s == "synapse"
+}
+
+/// Where the value of "look" stands in wall.json: from its first to its last quote.
+fn look_at(conf: str) -> Option<(u64, u64)> {
+    let b: [u8] = conf
+    let key = "\"look\""
+    let i = try { conf.find(key)? + key.len() } catch { NotFound {} => return .None }
+    while i < b.len() && (b[i] == ' ' || b[i] == '\n' || b[i] == '\t' || b[i] == '\r' || b[i] == ':') { i += 1 }
+    if i >= b.len() || b[i] != '"' { return .None }
+    let end = std.bytes.find_byte(b, i + 1, b.len(), '"')
+    if end >= b.len() { .None } else { .Some((i, end)) }
+}
+
+/// wall.json with another look in it.
+fn with_look(conf: str, look: str) -> str {
+    if look_at(conf) is .Some((from, to)) { return "${conf[0..from]}\"$look${conf[to..conf.len()]}" }
+    let b: [u8] = conf
+    let brace = b.len()
+    while brace > 0 && b[brace - 1] != '}' { brace -= 1 }
+    if brace == 0 || conf.contains("\"look\"") { return conf.clone() }
+    let head = conf[0..brace - 1].trim_end()
+    "$head${if head.ends_with("{") { "" } else { "," }}\"look\":\"$look\"}"
+}
+
+fn Server.set_look(mut s: Server, look: str) needs { C } {
+    if !is_look(look) { return }
+    s.look = look.clone()
+    s.wall.out.clear() // only the last one counts
+    s.wall.out.push_str("L $look\n")
+    s.wall.tries = 2
+    s.reach_wall()
+    for c in mut s.conns { if c.looks { c.say("L $look", s.now) } }
+    s.keep = true
+}
+
+/// Sends the look to the wall's program, over a line that stays open. That may have been started anew, so a line that
+/// broke is tried once more; if it is away, it finds the look in wall.json when it starts.
+fn Server.reach_wall(mut s: Server) needs { C } {
+    while !s.wall.out.is_empty() {
+        if s.wall.fd < 0 {
+            if s.wall.tries == 0 { s.wall.out.clear(); return }
+            s.wall.tries -= 1
+            s.wall.fd = C.socket(2, APART | 1, 0)
+            yes(s.wall.fd, 6, 1) // TCP_NODELAY
+            C.connect(s.wall.fd, s.wall.at, 16)
+            C.watch(s.ep, 1, s.wall.fd, Event { what: IN | OUT, fd: s.wall.fd })
+        }
+        let n: i64 = try { C.send(s.wall.fd, s.wall.out, QUIETLY)? } catch {
+            std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { 0 } else { -1 }
+        }
+        if n == 0 { C.watch(s.ep, 3, s.wall.fd, Event { what: IN | OUT, fd: s.wall.fd }); return } // still connecting: it says when it is there
+        if n > 0 { s.wall.out.consume(n.to_u64()) } else { s.leave_wall() }
+    }
+    if s.wall.fd >= 0 { C.watch(s.ep, 3, s.wall.fd, Event { what: IN, fd: s.wall.fd }); () }
+}
+
+fn Server.leave_wall(mut s: Server) needs { C } {
+    if s.wall.fd >= 0 { C.close(s.wall.fd); s.wall.fd = -1 }
+}
+
+fn Server.on_wall(mut s: Server, what: u32) needs { C } {
+    if (what & (IN | GONE)) != 0 {
+        let buf: [u8; 256] = [0; 256]
+        let n: i64 = try { C.recv(s.wall.fd, mut buf, 0)? } catch {
+            std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { 1 } else { -1 }
+        }
+        if n <= 0 { s.leave_wall() }
+    }
+    s.reach_wall()
+}
+
+// The programs we run
+
+fn Server.run(mut s: Server, words: Vec<str>, job: Job, limit: i64) -> u64 needs { C } { s.run_for(words, job, limit, "", 0, false) }
+
+/// Starts a program; its number, or 0 when it did not start. Its end is told to `ended`, also then.
+fn Server.run_for(mut s: Server, words: Vec<str>, job: Job, limit: i64, id: str, conn: u64, full: bool) -> u64 needs { C } {
+    let ends = Pair {}
+    if C.pair(1, 0x80001, 0, mut ends) != 0 { return 0 }
+    let pid = Int {}
+    let ok = start(words, s.env, ends.b, job == .Controls || job == .Rules, mut pid)
+    C.close(ends.b)
+    if !ok {
+        C.close(ends.a)
+        if job != .Controls && job != .Rules && job != .Knowing && job != .Reading {
+            s.finished(Kid { number: 0, job, pid: 0, end: -1, fd: -1, got: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), id: id.clone(), conn, full }, false)
+        }
+        return 0
+    }
+    s.count += 1
+    let end = C.pidfd(pid.v, 0)
+    C.watch(s.ep, 1, end, Event { what: IN, fd: end })
+    C.watch(s.ep, 1, ends.a, Event { what: IN, fd: ends.a })
+    s.kids.push(Kid {
+        number: s.count, job, pid: pid.v, end, fd: ends.a, got: std.bytes.Bytes.new(), out: std.bytes.Bytes.new()
+        until: if limit == NEVER { NEVER } else { s.now + limit }, began: s.now, id: id.clone(), conn, full
+    })
+    s.count
+}
+
+/// Sends a program a line. False when it has gone.
+fn Server.tell(mut s: Server, number: u64, line: str) -> bool needs { C } {
+    if number == 0 { return false }
+    for k in mut s.kids {
+        if k.number == number { k.out.push_str(line); return k.flush(s.ep) }
+    }
+    false
+}
+
+/// Closes its input, so that it ends in its own time.
+fn Server.leave(mut s: Server, number: u64) needs { C } {
+    if number == 0 { return }
+    for k in mut s.kids { if k.number == number { k.job = .Leaving; k.until = s.now + 10 * SECOND; C.shutdown(k.fd, 1); () } }
+}
+
+fn Server.stop(mut s: Server, number: u64) needs { C } {
+    for k in s.kids { if k.number == number { C.kill(k.pid, 9); () } }
+}
+
+fn Server.on_kid(mut s: Server, at: u64, fd: i32, what: u32) needs { C } {
+    let ends = fd == s.kids[at].end
+    if (what & OUT) != 0 && !ends { s.kids[at].flush(s.ep); () }
+    let open = s.kids[at].hear()
+    // A program that stays open speaks in lines. It may be told to leave, or a new one started, because of one.
+    let job = s.kids[at].job
+    if job == .Controls || job == .Rules {
+        let got = std.mem.replace(mut s.kids[at].got, move std.bytes.Bytes.new())
+        let from: u64 = 0
+        while next_line(got, mut from) is .Some(l) {
+            let line = std.text.from_utf8_lossy(l)
+            if job == .Rules { s.rules_said(line) } else { s.controls_said(line) }
+        }
+        got.consume(from)
+        s.kids[at].got = got
+    }
+    if ends {
+        let status = Int {}
+        if C.waitpid(s.kids[at].pid, mut status, 1) == 0 { return }
+        let k = s.kids.remove(at) catch { _ => return }
+        C.close(k.fd)
+        C.close(k.end)
+        s.finished(k, status.v == 0)
+    } else if !open {
+        // It has nothing more to say. A program of ours that stays open is over then, whether it has ended or not.
+        C.watch(s.ep, 2, fd, Event {})
+        if job == .Controls || job == .Rules { C.kill(s.kids[at].pid, 15); () }
+    }
+}
+
+fn Server.finished(mut s: Server, k: Kid, ok: bool) needs { C } {
+    match k.job {
+        .Leaving => (),
+        .Controls => if k.number == s.system.controls { s.controls_ended() },
+        .Rules => if k.number == s.rules.kid { s.rules_ended() },
+        .State => s.state_read(k, ok),
+        .Knowing => s.known(k, ok),
+        .Reading => s.app_read(if ok { k.got.to_str() ?? "" } else { "" }),
+        .Stop => {
+            s.say_watchers("K ${k.id} ${if ok { "ok" } else { "no" }}")
+            s.system.busy = false
+            s.system.fresh = true
+        },
+        .Log => {
+            let words = "O {\"id\":${quoted(k.id)},\"log\":${quoted(if ok { tail(k.got) } else { "" })}}"
+            for c in mut s.conns { if c.id == k.conn && c.system > 0 { c.say(words, s.now) } }
+            s.system.busy = false
+        },
+        .Addressing => {
+            let ip = (k.got.to_str() ?? "").split("\n")[0].trim()
+            if ok && address("$ip:7668") is .Some(at) { s.doors.push(Door { at, name: "$ip:7668" }) } else { s.find_at = s.now + 2 * SECOND }
+        },
+    }
+}
+
+// The phones
+
+fn Server.say_to(mut s: Server, conn: u64, line: str) needs { C } {
+    for c in mut s.conns { if c.id == conn { c.say(line, s.now) } }
+}
+
+/// Opens a door that isn't. Gives when to try again.
+fn Server.tend_door(mut s: Server, i: u64) -> i64 needs { C } {
+    if s.doors[i].fd >= 0 { return NEVER }
+    if s.doors[i].try_at > s.now { return s.doors[i].try_at }
+    let at = s.doors[i].at
+    let fd = C.socket(2, APART | 1, 0)
+    yes(fd, 1, 2) // SO_REUSEADDR
+    if C.bind(fd, at, 16) != 0 || C.listen(fd, 128) != 0 {
+        C.close(fd)
+        log("apportd-server could not listen on ${s.doors[i].name}, trying again")
+        s.doors[i].try_at = s.now + 2 * SECOND
+        return s.doors[i].try_at
+    }
+    let udp = C.socket(2, APART | 2, 0)
+    if C.bind(udp, at, 16) != 0 {
+        C.close(udp)
+        udp = -1
+        log("Phones get no datagrams on ${s.doors[i].name}")
+    } else { C.watch(s.ep, 1, udp, Event { what: IN, fd: udp }); () }
+    C.watch(s.ep, 1, fd, Event { what: IN, fd })
+    s.doors[i].fd = fd
+    s.doors[i].udp = udp
+    log("apportd-server listening on ${s.doors[i].name}")
+    NEVER
+}
+
+fn Server.welcome(mut s: Server, i: u64) needs { C } {
+    while true {
+        let from = Address {}
+        let len = Int { v: 16 }
+        let fd = C.accept(s.doors[i].fd, mut from, mut len, APART)
+        if fd < 0 { return }
+        if s.conns.len() >= 400 { C.close(fd); continue }
+        yes(fd, 6, 1) // TCP_NODELAY
+        C.watch(s.ep, 1, fd, Event { what: IN, fd })
+        s.count += 1
+        s.conns.push(Conn.new(s.count, fd, s.ep, s.doors[i].udp, from.ip, s.now))
+    }
+}
+
+fn Server.on_conn(mut s: Server, i: u64, what: u32) needs { C } {
+    let kind = s.conns[i].kind
+    if kind == .Sending || kind == .Hashing {
+        if (what & GONE) != 0 { s.conns[i].end() } else { s.conns[i].flush(s.now) }
+        return
+    }
+    if (what & OUT) != 0 { s.conns[i].flush(s.now) }
+    if s.conns[i].over || (what & (IN | GONE)) == 0 { return }
+    let open = s.conns[i].hear(s.now)
+    if s.conns[i].kind == .New && kind_of(s.conns[i].got) != .New { s.settle(i) }
+    if s.conns[i].kind == .Asking && whole_request(s.conns[i].got) { s.serve(i); return }
+    if s.conns[i].kind == .Deck { s.read_lines(i) }
+    if !open || s.conns[i].got.len() > LONGEST { s.conns[i].end() }
+}
+
+/// It is known what this connection is.
+fn Server.settle(mut s: Server, i: u64) needs { C } {
+    s.conns[i].kind = kind_of(s.conns[i].got)
+    if s.conns[i].kind == .Asking { s.conns[i].quiet = s.now + FIRST_WORDS; return }
+    s.conns[i].kind = .Deck // also one that has said nothing for long
+    s.conns[i].quiet = s.now + SILENT
+    s.conns[i].looks = true
+    if s.last_state(EVERY_FULL).is_none() { s.system.warm = true }
+}
+
+fn Server.read_lines(mut s: Server, i: u64) needs { C } {
+    let got = std.mem.replace(mut s.conns[i].got, move std.bytes.Bytes.new())
+    let at: u64 = 0
+    while next_line(got, mut at) is .Some(l) {
+        let line = std.text.from_utf8_slice(l) catch { _ => { s.conns[i].end(); return } }
+        // A web page can make a browser send lines of its own here, but only below a request line.
+        // Later lines are the owner's words, and may hold anything.
+        if s.conns[i].untold && a_request(line) { s.conns[i].end(); return }
+        s.conns[i].untold = false
+        s.take(i, line.trim())
+        if s.conns[i].over { return }
+    }
+    got.consume(at)
+    s.conns[i].got = got
+}
+
+/// One line that came over TCP.
+fn Server.take(mut s: Server, i: u64, line: str) needs { C } {
+    if line.starts_with("lane ") { s.name_line(i, line[5..line.len()].trim()); return }
+    if !s.conns[i].lane.head.is_empty() && numbered(line) is .Some((n, from)) {
+        // A connection's first line over TCP is the oldest the phone still has. When that is not the next one here,
+        // this computer was started anew or forgot the phone, and counts from there.
+        if !s.conns[i].lane.begun {
+            s.conns[i].lane.begun = true
+            if n > s.conns[i].lane.done + 1 { s.conns[i].lane.done = n - 1 }
+        }
+        s.happen(i, n, line[from..line.len()].clone())
+        return
+    }
+    s.act(i, line)
+}
+
+/// A phone names its line. When it had another before, this one goes on where that was.
+fn Server.name_line(mut s: Server, i: u64, head: str) needs { C } {
+    let name = session(head)
+    let udp = s.conns[i].udp
+    if udp < 0 || name.is_empty() || head.len() > 48 || !s.conns[i].lane.head.is_empty() { return }
+    let done: u64 = 0
+    for l in s.left { if l.session == name && l.udp == udp { done = std.num.max(done, l.done) } }
+    for c in mut s.conns {
+        if c.udp == udp && c.lane.head != "" && session(c.lane.head) == name {
+            done = std.num.max(done, c.lane.done)
+            c.end() // nothing more may happen by way of the connection this one takes over from
+        }
+    }
+    s.conns[i].out.push_str("lane\n")
+    s.conns[i].lane.head = head.clone()
+    s.conns[i].lane.done = done
+    s.conns[i].flush(s.now)
+}
+
+/// Message `n` came in, over TCP or as a datagram: it happens when it is the next one.
+fn Server.happen(mut s: Server, i: u64, n: u64, line: str) needs { C } {
+    if s.conns[i].over || n != s.conns[i].lane.done + 1 { return }
+    s.conns[i].lane.done = n
+    // An empty line stands for one that came too late to matter.
+    if !line.is_empty() { s.act(i, line) }
+}
+
+fn Server.on_datagram(mut s: Server, udp: i32) needs { C } {
+    let buf: [u8; 2048] = [0; 2048]
+    for _ in 0..64u64 {
+        let from = Address {}
+        let len = Int { v: 16 }
+        let n = C.recv_from(udp, mut buf, 0, mut from, mut len)
+        if n < 0 { return }
+        let b: [u8] = buf[0..n.to_u64()]
+        let at: u64 = 0
+        let .Some(first) = next_line(b, mut at) else { continue }
+        let words = (std.text.from_utf8_slice(first) ?? "").split(" ")
+        if words.len() < 2 { continue }
+        let .Some(heard) = number(words[1]) else { continue }
+        for i in 0..s.conns.len() {
+            if s.conns[i].over || s.conns[i].udp != udp || s.conns[i].lane.head != words[0] { continue }
+            s.conns[i].lane.peer = from
+            s.conns[i].lane.heard(heard)
+            let any = words.len() > 2 && words[2] == "?"
+            while next_line(b, mut at) is .Some(l) {
+                let .Some((k, begins)) = numbered(l) else { continue }
+                any = true
+                s.happen(i, k, std.text.from_utf8_slice(l[begins..l.len()]) ?? "")
+            }
+            if any && !s.conns[i].over { s.conns[i].lane.send(udp, true) }
+            break
+        }
+    }
+}
+
+/// One line from a phone.
+fn Server.act(mut s: Server, i: u64, line: str) needs { C } {
+    if line.starts_with("L ") { s.set_look(line[2..line.len()].trim()) }
+    else if line.starts_with("look ") { s.set_look(line[5..line.len()].trim()) }
+    else if line == "S" || line == "status" {
+        s.conns[i].say("L ${s.look}", s.now)
+        if s.app.code() is .Some(v) { s.conns[i].say("V $v", s.now) }
+        s.await_news(i)
+    }
+    else if line.starts_with("Q ") { s.ask_rules(i, line[2..line.len()]) }
+    else if line.starts_with("R ") {
+        s.conns[i].looks = false
+        s.join_rules(i, line[2..line.len()])
+    }
+    else if line == "N" {
+        s.conns[i].looks = false
+        // It only waits for news, and a sleeping phone is not woken to say it is there.
+        s.conns[i].patience = WATCHER
+        s.conns[i].quiet = s.now + WATCHER
+        s.await_news(i)
+    }
+    else if line == "P" || line == "ping" { s.conns[i].say("P", s.now) }
+    else { s.system_line(i, line) }
+}
+
+// The loop
+
+fn Server.on(mut s: Server, fd: i32, what: u32) needs { C } {
+    for i in 0..s.conns.len() { if s.conns[i].fd == fd && !s.conns[i].over { s.on_conn(i, what); return } }
+    for i in 0..s.doors.len() {
+        if s.doors[i].udp == fd { s.on_datagram(fd); return }
+        if s.doors[i].fd == fd { s.welcome(i); return }
+    }
+    for i in 0..s.kids.len() { if s.kids[i].fd == fd || s.kids[i].end == fd { s.on_kid(i, fd, what); return } }
+    if s.wall.fd == fd { s.on_wall(what) }
+}
+
+/// Does what is due. Gives when something will be next.
+fn Server.tend(mut s: Server) -> i64 needs { C } {
+    let next = NEVER
+    if s.find_at <= s.now {
+        s.find_at = NEVER
+        if s.run(["tailscale", "ip", "-4"], .Addressing, 5 * SECOND) == 0 { s.find_at = s.now + 2 * SECOND }
+    }
+    next = std.num.min(next, s.find_at)
+    for i in 0..s.doors.len() { next = std.num.min(next, s.tend_door(i)) }
+    next = std.num.min(next, s.tend_rules())
+    next = std.num.min(next, s.tend_system())
+    for k in s.kids {
+        if k.until <= s.now { C.kill(k.pid, 9); () } else { next = std.num.min(next, k.until) }
+    }
+    let i: u64 = 0
+    while i < s.conns.len() {
+        if s.conns[i].lane.due(s.now) { s.conns[i].lane.send(s.conns[i].udp, false) }
+        if !s.conns[i].over && s.conns[i].stuck != 0 && s.conns[i].stuck <= s.now { s.conns[i].end() }
+        if !s.conns[i].over && s.conns[i].quiet <= s.now {
+            match s.conns[i].kind {
+                .New => s.settle(i),
+                .Asking => s.serve(i),
+                .Deck => s.conns[i].end(),
+                .Hashing | .Sending => { s.conns[i].quiet = NEVER },
+            }
+        }
+        if s.conns[i].over {
+            let c = s.conns.remove(i) catch { _ => return s.now }
+            if !c.lane.head.is_empty() {
+                let name = session(c.lane.head)
+                let now = s.now
+                s.left.retain { l => now - l.at < 120 * SECOND && (l.session != name || l.udp != c.udp || l.done > c.lane.done) }
+                s.left.push(Left { session: name, udp: c.udp, done: c.lane.done, at: now })
+            }
+            continue
+        }
+        next = std.num.min(next, s.conns[i].quiet)
+        if s.conns[i].stuck != 0 { next = std.num.min(next, s.conns[i].stuck) }
+        if s.conns[i].lane.at != 0 { next = std.num.min(next, s.conns[i].lane.at) }
+        i += 1
+    }
+    next
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, C } {
+        let env = [std.text.from_utf8_lossy(e) for e in std.os.environ_bytes()]
+        let home = std.sys.Env.var("HOME") ?? "/home/acephos"
+        let conf = "$home/.config/omarchy/wall.json"
+        let look = "ribbons"
+        if slurp(conf) is .Some(words) {
+            if look_at(words) is .Some((from, to)) { if is_look(words[from + 1..to]) { look = words[from + 1..to].clone() } }
+        }
+        let program = std.sys.Env.var("APPORTD_RULES") ?? ""
+        let pretend = !program.is_empty() && !is_real(program, home)
+        let wall = "127.0.0.1:${std.sys.Env.var("APPORTD_WALL") ?? "7669"}"
+        let .Some(wall_at) = address(wall) else { log("APPORTD_WALL is no port"); return 1 }
+        let s = Server {
+            now: us(), ep: C.epoll(0x80000), env, look, conf
+            wall: Wall { at: wall_at, out: std.bytes.Bytes.new() }
+            app: App { path: "$home/.local/share/apportd/apportd" }
+            system: System {}
+            rules: Rules { program: if pretend { program } else { "$home/.local/bin/rules" }, pretend }
+        }
+        if std.sys.Env.var("APPORTD_BIND") is .Some(bind) {
+            let .Some(at) = address(bind) else { log("APPORTD_BIND is no address"); return 1 }
+            s.doors.push(Door { at, name: bind })
+            s.find_at = NEVER
+        }
+        s.doors.push(Door { at: Address { port: 0xF41D, ip: 0x0100007F }, name: "127.0.0.1:7668" })
+        let is = Stat { w: [0; 18] }
+        if C.stat(z("${s.app.path}.apk"), mut is) == 0 { s.read_app(is) }
+        let on = Events { at: [Event {}; 64] }
+        while true {
+            s.now = us()
+            let next = s.tend()
+            if s.keep {
+                // After everybody has been told: writing takes longer.
+                s.keep = false
+                if slurp(s.conf) is .Some(words) { replace(s.conf, with_look(words, s.look)) }
+                s.now = us()
+            }
+            let left = std.num.min(std.num.max(next - s.now, 0), 3600 * SECOND)
+            let n = C.wait(s.ep, mut on, 64, ((left + 999) / 1000).to_i32())
+            s.now = us()
+            for i in 0..std.num.max(n, 0).to_u64() { s.on(on.at[i].fd, on.at[i].what) }
+        }
+        0
+    }
+}

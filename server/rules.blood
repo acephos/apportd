@@ -1,0 +1,245 @@
+/// The rules and skills of both computers, for apportd's Rules pages. One `rules app` stays open and answers
+/// everything; `~/Projects/rules/APP.md` says what it takes and tells.
+///
+/// From a phone, on a connection of its own so a long text never holds up a wall or a control: `R HASH` (the list it
+/// has), then `Q ID {request}`. To it: `D HASH [docs]`, or `D HASH` when it has them, `C [changes]`, `A ID {answer}`,
+/// and `E why` while there is no `rules app`.
+/// What the owner decides (everything but reading) counts only from a phone of theirs, by what Tailscale says the
+/// connection comes from: a program on either computer, or a page in its browser, is refused.
+/// Every phone, and whoever says `N`, hears `N [{id, title, version}]`: what waits for the owner.
+namespace apportd
+
+const HUNG: i64 = 60000000 // a request without an answer this long: the program hangs, and is started anew
+const DECISIONS: u64 = 64 // answers to the owner's decisions kept for a phone that lost the line meanwhile
+const STOPPED: str = "The rules program on omace stopped before it answered. Look at what is there now, then try again."
+const MISSING: str = "The rules program on omace is not running"
+const NOT_YOU: str = "Only your phone can decide about rules. This came from a computer, so nothing was done."
+const UNSURE: str = "omace could not check that this comes from your phone, so nothing was done. Try again."
+
+struct Asked { n: u64, id: str, conn: u64, at: i64 }
+/// One of the owner's decisions by the phone's own number for it, so one asked twice happens once.
+struct Decided { id: str, answer: Option<str> = .None }
+
+struct Rules {
+    program: str
+    pretend: bool // rules for a test: everybody may decide
+    kid: u64 = 0
+    start_at: i64 = 0
+    began: i64 = 0
+    wait: i64 = SECOND
+    n: u64 = 0
+    asked: Vec<Asked> = []
+    decided: Vec<Decided> = []
+    hash: str = ""
+    docs: str = ""
+    changes: str = ""
+    waiting: str = "[]"
+}
+
+/// Whether a request only reads: nothing else is in it than what reading takes. None when it is no request.
+fn reads_only(request: str) -> Option<bool> {
+    try {
+        std.json.Value.parse(request)? // all of it, to its end
+        let all = std.json.Cursor.new(request)
+        if !(all.kind()? is .Object) { return .None }
+        let only = true
+        while all.next_field()? is .Some(f) {
+            let k = f.key_str()?
+            if !(k == "files" || k == "read" || k == "path" || k == "on" || k == "versions" || k == "find" || k == "change" || k == "n") { only = false }
+        }
+        .Some(only)
+    } catch { _ => .None }
+}
+
+/// The request with our number in it.
+fn with_number(request: str, n: u64) -> str {
+    try {
+        let out = std.bytes.Bytes.with_capacity(request.len() + 32)
+        out.push_byte('{')
+        let all = std.json.Cursor.new(request)
+        while all.next_field()? is .Some(f) {
+            if f.key_str()? == "n" { continue }
+            put_key(mut out, f)
+            out.push_bytes(f.value.raw()?)
+        }
+        if out.len() > 1 { out.push_byte(',') }
+        out.push_str("\"n\":$n}\n")
+        out.to_str()?
+    } catch { _ => "" }
+}
+
+/// What waits for the owner, without the reasons: a notice may show on a locked screen.
+fn waiting(changes: std.json.Cursor) -> str fails { std.json.Bad } {
+    let out = "["
+    let all = changes
+    while all.next_elem()? is .Some(c) {
+        if word(c, "state") != "waiting" { continue }
+        if out.len() > 1 { out.push(",") }
+        out.push("{\"id\":${raw(c, "id")},\"title\":${raw(c, "title")},\"version\":${raw(c, "version")}}")
+    }
+    out.push("]")
+    out
+}
+
+/// Whether Tailscale knows this address as a phone or tablet of the user this computer belongs to.
+fn among(status: str, ip: str) -> bool {
+    try {
+        let all = std.json.Cursor.new(status)
+        let owner = all.field("Self")?.field("UserID")?.as_u64()?
+        let peers = all.field("Peer")?
+        while peers.next_field()? is .Some(f) {
+            let p = f.value
+            let os = word(p, "OS")
+            if os != "android" && os != "iOS" { continue }
+            let .Some(user) = p.opt_u64("UserID")? else { continue }
+            let .Some(ips) = p.get_field("TailscaleIPs")? else { continue }
+            if user != owner || !(ips.kind()? is .Array) { continue }
+            while ips.next_elem()? is .Some(one) { if one.kind()? is .Str && one.as_str()? == ip { return true } }
+        }
+        false
+    } catch { _ => false }
+}
+
+/// Whether this is the program that holds the owner's rules, by whatever name. Their home comes from the system's
+/// list of users: a test may say it is elsewhere.
+fn is_real(program: str, home: str) -> bool needs { C } {
+    let it = real(program)
+    if it.is_empty() || it == real("$home/.local/bin/rules") { return true }
+    let me = "${C.uid()}"
+    for line in (slurp("/etc/passwd") ?? "").split("\n") {
+        let u = line.split(":")
+        if u.len() > 5 && u[2] == me && it == real("${u[5]}/.local/bin/rules") { return true }
+    }
+    false
+}
+
+// What the server does with it
+
+/// Keeps `rules app` open for as long as the server runs. Gives when to look again.
+fn Server.tend_rules(mut s: Server) -> i64 needs { C } {
+    if s.rules.kid != 0 { return NEVER }
+    if s.rules.start_at > s.now { return s.rules.start_at }
+    s.rules.began = s.now
+    s.rules.kid = s.run([s.rules.program.clone(), "app"], .Rules, NEVER)
+    if s.rules.kid == 0 {
+        log("${s.rules.program} did not start")
+        s.rules_ended()
+        return s.rules.start_at
+    }
+    NEVER
+}
+
+fn Server.rules_ended(mut s: Server) needs { C } {
+    s.rules.kid = 0
+    let lost = std.mem.take(mut s.rules.asked)
+    for a in lost { s.answer(a, refusal(STOPPED)) }
+    for c in mut s.conns { if c.reads { c.say("E $MISSING", s.now) } }
+    s.rules.wait = if s.now - s.rules.began > 60 * SECOND { SECOND } else { std.num.min(s.rules.wait * 2, 60 * SECOND) }
+    s.rules.start_at = s.now + s.rules.wait
+}
+
+/// A phone opened its line for the Rules pages. `has` names the list it kept.
+fn Server.join_rules(mut s: Server, i: u64, has: str) needs { C } {
+    if !s.rules.hash.is_empty() {
+        s.conns[i].say(if s.rules.hash == has { "D $has" } else { "D ${s.rules.hash} ${s.rules.docs}" }, s.now)
+    }
+    if !s.rules.changes.is_empty() { s.conns[i].say("C ${s.rules.changes}", s.now) }
+    if s.rules.kid == 0 { s.conns[i].say("E $MISSING", s.now) }
+    s.conns[i].reads = true
+}
+
+/// Tells a phone what waits for the owner, now and on every change.
+fn Server.await_news(mut s: Server, i: u64) needs { C } {
+    if !s.rules.changes.is_empty() { s.conns[i].say("N ${s.rules.waiting}", s.now) }
+    s.conns[i].waits = true
+}
+
+/// `ID {request}` from a phone.
+fn Server.ask_rules(mut s: Server, i: u64, words: str) needs { C } {
+    let .Some((id, request)) = split(words, " ") else { return }
+    let .Some(only) = reads_only(request) else { return }
+    let conn = s.conns[i].id
+    if only || s.rules.pretend { s.pass(conn, id, request, !only); return }
+    if (s.conns[i].from & 255) == 127 { s.say_to(conn, "A $id ${refusal(NOT_YOU)}"); return }
+    // Tailscale is asked who this is; everything else goes on meanwhile.
+    let kid = s.run_for(["tailscale", "status", "--json"], .Knowing, 3 * SECOND, id, conn, false)
+    if kid == 0 { s.say_to(conn, "A $id ${refusal(UNSURE)}"); return }
+    for k in mut s.kids { if k.number == kid { k.words = request.clone() } }
+}
+
+/// Tailscale has said who is there.
+fn Server.known(mut s: Server, k: Kid, ok: bool) needs { C } {
+    let from: u32 = 0
+    for c in s.conns { if c.id == k.conn { from = c.from } }
+    if from == 0 { return } // it is gone, and asks again when it is back
+    let status = if ok { k.got.to_str() ?? "" } else { "" }
+    let sure = std.json.Value.parse(status) catch { _ => { s.say_to(k.conn, "A ${k.id} ${refusal(UNSURE)}"); return } }
+    if sure.is_object() && among(status, dotted(from)) { s.pass(k.conn, k.id, k.words, true) }
+    else { s.say_to(k.conn, "A ${k.id} ${refusal(NOT_YOU)}") }
+}
+
+/// Hands a request on. One asked again after a drop is not done again.
+fn Server.pass(mut s: Server, conn: u64, id: str, request: str, decides: bool) needs { C } {
+    for a in mut s.rules.asked { if a.id == id { a.conn = conn; return } }
+    let before: Option<str> = .None
+    for d in s.rules.decided { if d.id == id { before = d.answer.clone() } }
+    if before is .Some(answer) { s.say_to(conn, "A $id $answer"); return }
+    if s.rules.kid == 0 { s.say_to(conn, "A $id ${refusal(MISSING)}"); return }
+    let hangs = false
+    for a in s.rules.asked { if s.now - a.at > HUNG { hangs = true } }
+    if hangs { s.stop(s.rules.kid) }
+    if decides {
+        s.rules.decided.retain { d => d.id != id }
+        s.rules.decided.push(Decided { id: id.clone() })
+        if s.rules.decided.len() > DECISIONS { s.rules.decided.remove(0) catch { _ => return } }
+    }
+    s.rules.n += 1
+    s.rules.asked.push(Asked { n: s.rules.n, id: id.clone(), conn, at: s.now })
+    s.tell(s.rules.kid, with_number(request, s.rules.n)) // when it has ended, that is seen soon, and answered
+    ()
+}
+
+fn Server.answer(mut s: Server, to: Asked, words: str) needs { C } {
+    for d in mut s.rules.decided { if d.id == to.id { d.answer = .Some(words.clone()) } }
+    s.say_to(to.conn, "A ${to.id} $words")
+}
+
+/// One line from `rules app`.
+fn Server.rules_said(mut s: Server, line: str) needs { C } {
+    try {
+        let said = std.json.Cursor.new(line)
+        if !(said.kind()? is .Object) { return }
+        if said.get_field("n")? is .Some(n) {
+            let k = n.as_u64()?
+            for i in 0..s.rules.asked.len() {
+                if s.rules.asked[i].n != k { continue }
+                let to = s.rules.asked.remove(i) catch { _ => return }
+                s.answer(to, line)
+                return
+            }
+            return
+        }
+        if said.get_field("docs")? is .Some(docs) {
+            if docs.kind()? is .Array {
+                let words = docs.raw()?
+                let hash = name_of(words)
+                let new = hash != s.rules.hash
+                if new { s.rules.docs = std.text.from_utf8_slice(words)?; s.rules.hash = hash.clone() }
+                let tells = if new { "D $hash ${s.rules.docs}" } else { "D $hash" } // the short one also says that the program is back
+                for c in mut s.conns { if c.reads { c.say(tells, s.now) } }
+            }
+        }
+        if said.get_field("changes")? is .Some(changes) {
+            if changes.kind()? is .Array {
+                let first = s.rules.changes.is_empty()
+                s.rules.changes = std.text.from_utf8_slice(changes.raw()?)?
+                let now = waiting(changes)?
+                for c in mut s.conns { if c.reads { c.say("C ${s.rules.changes}", s.now) } }
+                if first || now != s.rules.waiting {
+                    for c in mut s.conns { if c.waits { c.say("N $now", s.now) } }
+                    s.rules.waiting = now
+                }
+            }
+        }
+    } catch { _ => () } // not for us
+}

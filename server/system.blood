@@ -1,0 +1,451 @@
+/// Both computers through `duo`: their state while a phone has a system page open, a fixed set of controls, and jobs.
+/// States, logs and stops go one at a time. Changes don't wait for them: they go straight to one `duo controls` that
+/// stays open. The phone's words are checked against fixed lists before they reach `duo` (never a shell).
+namespace apportd
+
+const EVERY: i64 = 2000000 // between two states while a phone watches
+const EVERY_FULL: i64 = 3000000 // with every reading, which costs more
+const RECENT: u64 = 6 // jobs that ended, kept for each computer
+const LOG_LINES: u64 = 80
+const LOG_BYTES: u64 = 6000
+const SETTLED: i64 = 300000 // quiet after the last change before the state is asked for again
+const UNANSWERED: i64 = 8000000 // a change with no answer this long is given up
+const LINGER: i64 = 60000000 // how long `duo controls` stays open once no phone watches
+const LAST: i64 = 600000000 // how old a state may be that a page starts with
+
+@derive(Eq) struct Wish { who: str, what: str, value: str }
+
+/// The newest value asked of one control, and what is known about it.
+struct Change {
+    set: Wish
+    waiting: u64 // values sent and not known to be over. `duo` always answers the newest, not one replaced by a newer
+    failed: bool = false
+    at: i64 // when it was last asked or answered
+}
+
+struct Finished { id: str, running: bool }
+struct Wanted { conn: u64, id: str }
+
+struct System {
+    changes: Vec<Change> = []
+    stops: Vec<str> = []
+    logs: Vec<Wanted> = []
+    fresh: bool = false // ask for the state now, not at the next tick
+    warm: bool = false // ask for it once though nobody watches yet
+    busy: bool = false // one of our `duo` calls runs
+    asked: i64 = -3000000
+    seen: i64 = 0 // when a phone last watched
+    jobs: Vec<Finished> = [] // those in the last state
+    last: str = "" // the last state, and when reading it began
+    last_at: i64 = 0
+    controls: u64 = 0 // the open `duo controls`, 0 when there is none
+    opened: i64 = 0
+}
+
+/// The phone's control, checked word by word.
+fn control(who: str, what: str, value: str) -> Option<Wish> {
+    if who != "omace" && who != "acephos" && who != "both" { return .None }
+    let on_off = value == "on" || value == "off"
+    let n = if value.len() <= 3 { number(value) ?? 999 } else { 999 }
+    let fits = if what == "volume" || what == "fans" { n <= 100 }
+        else if what == "brightness" { n >= 1 && n <= 100 }
+        else if what == "mute" || what == "screen" { on_off }
+        else if what == "laptop-screen" { who == "acephos" && on_off }
+        else if what == "media" { value == "play-pause" || value == "next" || value == "previous" }
+        else { false }
+    if fits { .Some(Wish { who: who.clone(), what: what.clone(), value: value.clone() }) } else { .None }
+}
+
+fn System.note(mut s: System, set: Wish, now: i64) {
+    for c in mut s.changes {
+        if c.set.who == set.who && c.set.what == set.what {
+            c.set = set.clone()
+            c.waiting += 1
+            c.failed = false
+            c.at = now
+            return
+        }
+    }
+    s.changes.push(Change { set: set.clone(), waiting: 1, at: now })
+}
+
+/// Whether this answers the newest value of that control.
+fn System.answered(mut s: System, who: str, what: str, ok: bool, now: i64) -> bool {
+    for c in mut s.changes {
+        if c.set.who == who && c.set.what == what {
+            // Every media press is answered. Of other values only the one being made and the newest are left.
+            if what != "media" && c.waiting > 2 { c.waiting = 2 }
+            if c.waiting > 0 { c.waiting -= 1 }
+            c.failed = !ok
+            c.at = now
+            return c.waiting == 0
+        }
+    }
+    true
+}
+
+/// Nothing more will be answered: the changes still waiting have failed.
+fn System.give_up(mut s: System, now: i64) -> Vec<Wish> {
+    let lost: Vec<Wish> = []
+    for c in mut s.changes {
+        if c.waiting > 0 {
+            c.waiting = 0
+            c.failed = true
+            c.at = now
+            lost.push(c.set.clone())
+        }
+    }
+    lost
+}
+
+/// When the changes will have settled.
+fn System.settles(s: System) -> i64 {
+    let at: i64 = 0
+    for c in s.changes { at = std.num.max(at, c.at + if c.waiting > 0 { UNANSWERED } else { SETTLED }) }
+    at
+}
+
+/// Drops the changes that a state read since `began` has seen.
+fn System.forget(mut s: System, began: i64, now: i64) {
+    s.changes.retain { c => c.at >= began || (c.waiting > 0 && now - c.at < UNANSWERED) }
+}
+
+/// A job the last state listed; `active` asks for one that is still running or waiting.
+fn System.knows(s: System, id: str, active: bool) -> bool {
+    if id.len() > 48 { return false }
+    for j in s.jobs { if j.id == id && (j.running || !active) { return is_name(id) } }
+    false
+}
+
+fn is_name(id: str) -> bool {
+    let b: [u8] = id
+    for i in 0..b.len() {
+        let c = b[i]
+        if !(digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_' || c == '.') { return false }
+    }
+    b.len() > 0 && b[0] != '-'
+}
+
+fn job_ids(state: str) -> Vec<Finished> fails { std.json.Bad } {
+    let out: Vec<Finished> = []
+    let seen: std.Set<str> = std.Set.new()
+    let all = std.json.Cursor.new(state)
+    let .Some(machines) = all.get_field("machines")? else { return out }
+    while machines.next_elem()? is .Some(m) {
+        for list in ["jobs", "recent"] {
+            let .Some(jobs) = m.get_field(list)? else { continue }
+            if !(jobs.kind()? is .Array) { continue }
+            while jobs.next_elem()? is .Some(j) {
+                let id = word(j, "id")
+                if !id.is_empty() && seen.insert(id.clone()) { out.push(Finished { id, running: list == "jobs" }) }
+            }
+        }
+    }
+    out
+}
+
+/// The state with only what the phone shows, and the values asked for since it was read: it may have looked before
+/// a later change was made.
+fn shown(state: str, full: bool, changes: Vec<Change>, began: i64) -> str fails { std.json.Bad, std.Malformed } {
+    let out = std.bytes.Bytes.with_capacity(state.len() + 64)
+    out.push_byte('{')
+    let all = std.json.Cursor.new(state)
+    while all.next_field()? is .Some(f) {
+        if f.key_eq("devices") || f.key_eq("full") { continue }
+        put_key(mut out, f)
+        if f.key_eq("machines") && f.value.kind()? is .Array {
+            out.push_byte('[')
+            let machines = f.value
+            let n: u64 = 0
+            while machines.next_elem()? is .Some(m) {
+                if n > 0 { out.push_byte(',') }
+                n += 1
+                put_machine(mut out, m, changes, began)?
+            }
+            out.push_byte(']')
+        } else { out.push_bytes(f.value.raw()?) }
+    }
+    if out.len() > 1 { out.push_byte(',') }
+    out.push_str(if full { "\"full\":true}" } else { "\"full\":false}" })
+    out.to_str()?
+}
+
+fn put_key(mut out: std.bytes.Bytes, f: std.json.Field) {
+    if out.view_of()[out.len() - 1] != '{' { out.push_byte(',') }
+    out.push_byte('"')
+    out.push_bytes(f.key_raw)
+    out.push_str("\":")
+}
+
+fn put_machine(mut out: std.bytes.Bytes, m: std.json.Cursor, changes: Vec<Change>, began: i64) fails { std.json.Bad, std.Malformed } {
+    let name = word(m, "name")
+    out.push_byte('{')
+    let all = m
+    while all.next_field()? is .Some(f) {
+        if f.key_eq("about") || f.key_eq("projects") || f.key_eq("slots") { continue }
+        put_key(mut out, f)
+        let kind = f.value.kind()?
+        if f.key_eq("jobs") && kind is .Array { put_jobs(mut out, f.value, 0)? }
+        else if f.key_eq("recent") && kind is .Array {
+            let n: u64 = 0
+            let count = f.value
+            while count.next_elem()? is .Some(_) { n += 1 }
+            put_jobs(mut out, f.value, if n > RECENT { n - RECENT } else { 0 })?
+        } else if f.key_eq("settings") && kind is .Object {
+            out.push_byte('{')
+            let settings = f.value
+            while settings.next_field()? is .Some(s) {
+                put_key(mut out, s)
+                let asked = ""
+                for c in changes {
+                    if !c.failed && (c.at >= began || c.waiting > 0) && (c.set.who == "both" || c.set.who == name) && s.key_eq(c.set.what) {
+                        asked = if number(c.set.value) is .Some(_) { c.set.value.clone() } else { quoted(c.set.value) }
+                    }
+                }
+                if asked.is_empty() { out.push_bytes(s.value.raw()?) } else { out.push_str(asked) }
+            }
+            out.push_byte('}')
+        } else { out.push_bytes(f.value.raw()?) }
+    }
+    out.push_byte('}')
+}
+
+fn put_jobs(mut out: std.bytes.Bytes, list: std.json.Cursor, skip: u64) fails { std.json.Bad, std.Malformed } {
+    out.push_byte('[')
+    let all = list
+    let n: u64 = 0
+    while all.next_elem()? is .Some(j) {
+        n += 1
+        if n <= skip { continue }
+        if n > skip + 1 { out.push_byte(',') }
+        if !(j.kind()? is .Object) { out.push_bytes(j.raw()?); continue }
+        out.push_byte('{')
+        let job = j
+        while job.next_field()? is .Some(f) {
+            if f.key_eq("project") { continue }
+            put_key(mut out, f)
+            if f.key_eq("cmd") && f.value.kind()? is .Str { quote(mut out, short(f.value.as_str()?, 160)) } else { out.push_bytes(f.value.raw()?) }
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+/// The first `most` characters, and an ellipsis for the rest.
+fn short(s: str, most: u64) -> str {
+    let b: [u8] = s
+    let chars: u64 = 0
+    for i in 0..b.len() {
+        if (b[i] & 0xC0) == 0x80 { continue }
+        if chars == most { return "${s[0..i]}…" }
+        chars += 1
+    }
+    s.clone()
+}
+
+/// The end of a log, as plain text: no colour codes, and a line redrawn in place shows only its last drawing.
+fn tail(all: [u8]) -> str {
+    let log = all[if all.len() > 200000 { all.len() - 200000 } else { 0 }..all.len()] // more would hold up a tap
+    let clean = std.bytes.Bytes.with_capacity(log.len())
+    let i: u64 = 0
+    while i < log.len() {
+        let c = log[i]
+        i += 1
+        if c == 27 {
+            if i < log.len() && log[i] == '[' {
+                i += 1
+                while i < log.len() && !(log[i] >= '@' && log[i] <= '~') { i += 1 }
+                i += 1
+            }
+        } else if c == 0xC2 && i < log.len() && log[i] < 0xA0 { i += 1 } // a control character of two bytes
+        else if (c >= 32 && c != 127) || c == '\n' || c == '\r' || c == '\t' { clean.push_byte(c) }
+    }
+    if !clean.is_empty() && clean.view_of()[clean.len() - 1] != '\n' { clean.push_byte('\n') }
+    let lines: Vec<std.bytes.Bytes> = []
+    let at: u64 = 0
+    while next_line(clean, mut at) is .Some(l) {
+        let end = l.len()
+        while end > 0 && l[end - 1] == '\r' { end -= 1 }
+        let from = end
+        while from > 0 && l[from - 1] != '\r' { from -= 1 }
+        let one = std.bytes.Bytes.new()
+        one.push_bytes(l[from..end])
+        lines.push(one)
+    }
+    let out = std.bytes.Bytes.new()
+    let first = if lines.len() > LOG_LINES { lines.len() - LOG_LINES } else { 0 }
+    for k in first..lines.len() {
+        if k > first { out.push_byte('\n') }
+        out.push_bytes(lines[k])
+    }
+    let cut = if out.len() > LOG_BYTES { out.len() - LOG_BYTES } else { 0 }
+    while cut < out.len() && (out.view_of()[cut] & 0xC0) == 0x80 { cut += 1 }
+    std.text.from_utf8_lossy(out.view_of()[cut..out.len()])
+}
+
+// What the server does with it
+
+/// One line from a phone. Nothing happens when it is not a system verb.
+fn Server.system_line(mut s: Server, i: u64, line: str) needs { C } {
+    let w: Vec<str> = []
+    for one in line.split(" ") { if !one.is_empty() { w.push(one.clone()) } }
+    if w.len() == 2 && w[0] == "W" {
+        if w[1] == "0" { s.conns[i].system = 0; return }
+        if w[1] != "1" && w[1] != "2" { return }
+        // What was last read shows at once; a fresh state is on its way.
+        if s.conns[i].system == 0 && s.last_state(LAST) is .Some(state) { s.conns[i].say("D $state", s.now) }
+        s.conns[i].system = if w[1] == "2" { 2 } else { 1 }
+        s.system.fresh = true
+        s.open_controls()
+    } else if w.len() == 4 && w[0] == "C" {
+        if control(w[1], w[2], w[3]) is .Some(set) { s.change(set) }
+    } else if w.len() == 2 && w[0] == "X" {
+        if s.system.knows(w[1], true) && !s.system.stops.contains(w[1]) { s.system.stops.push(w[1].clone()) }
+    } else if w.len() == 2 && w[0] == "G" && s.system.knows(w[1], false) {
+        let conn = s.conns[i].id
+        s.system.logs.retain { l => l.conn != conn }
+        s.system.logs.push(Wanted { conn, id: w[1].clone() })
+    }
+}
+
+/// Hands a change to `duo controls` at once.
+fn Server.change(mut s: Server, set: Wish) needs { C } {
+    let line = "${set.who} ${set.what} ${set.value}\n"
+    let lost: Vec<Wish> = []
+    for again in 0..2u64 {
+        s.open_controls()
+        if s.tell(s.system.controls, line) { s.system.note(set, s.now); break }
+        for l in s.system.give_up(s.now) { lost.push(l.clone()) }
+        s.close_controls()
+        if again == 1 { lost.push(set.clone()) }
+    }
+    s.failed(lost)
+}
+
+fn Server.failed(mut s: Server, lost: Vec<Wish>) needs { C } {
+    for l in lost { s.say_watchers("R ${l.who} ${l.what} no") }
+    if !lost.is_empty() { s.system.fresh = true }
+}
+
+fn Server.open_controls(mut s: Server) needs { C } {
+    if s.system.controls != 0 { return }
+    s.system.controls = s.run(["duo", "controls"], .Controls, NEVER)
+    s.system.opened = s.now
+}
+
+/// `duo controls` stops when its input closes.
+fn Server.close_controls(mut s: Server) needs { C } {
+    s.leave(s.system.controls)
+    s.system.controls = 0
+}
+
+/// It ended by itself. What it still had to do is asked once more of a new one, except a media press, which may have
+/// been made: a second one would undo it. One that ends at once is broken.
+fn Server.controls_ended(mut s: Server) needs { C } {
+    s.system.controls = 0
+    let works = s.now - s.system.opened > 2 * SECOND
+    if works && s.watched() > 0 { s.open_controls() }
+    let again: Vec<Wish> = []
+    let lost: Vec<Wish> = []
+    for l in s.system.give_up(s.now) { if works && l.what != "media" { again.push(l.clone()) } else { lost.push(l.clone()) } }
+    s.failed(lost)
+    for a in again { s.change(a) }
+}
+
+/// `WHO WHAT ok|no` from `duo controls`.
+fn Server.controls_said(mut s: Server, line: str) needs { C } {
+    let w = line.split(" ")
+    if w.len() < 3 { return }
+    let ok = w[2] == "ok"
+    if s.system.answered(w[0], w[1], ok, s.now) {
+        s.say_watchers("R ${w[0]} ${w[1]} ${if ok { "ok" } else { "no" }}")
+        s.system.fresh = true
+    }
+}
+
+/// 0 while nobody has a system page open, 2 when somebody wants every reading.
+fn Server.watched(s: Server) -> u8 {
+    let most: u8 = 0
+    for c in s.conns { if !c.over && c.system > most { most = c.system } }
+    most
+}
+
+fn Server.say_watchers(mut s: Server, line: str) needs { C } {
+    for c in mut s.conns { if c.system > 0 { c.say(line, s.now) } }
+}
+
+/// The last state if it is young enough, with the changes made since.
+fn Server.last_state(s: Server, age: i64) -> Option<str> {
+    if s.system.last.is_empty() || s.now - s.system.last_at >= age { return .None }
+    let full = std.json.Cursor.new(s.system.last).bool_or("full", false) ?? false
+    try { .Some(shown(s.system.last, full, s.system.changes, s.system.last_at)?) } catch { _ => .None }
+}
+
+/// Starts what is next when nothing runs. Gives when to look again.
+fn Server.tend_system(mut s: Server) -> i64 needs { C } {
+    if s.system.busy { return NEVER }
+    if !s.system.stops.is_empty() {
+        let id = s.system.stops.pop() ?? ""
+        s.system.busy = true
+        s.run_for(["duo", "stop", id.clone()], .Stop, 15 * SECOND, id, 0, false)
+        return NEVER
+    }
+    if !s.system.logs.is_empty() {
+        let l = s.system.logs.pop() ?? Wanted { conn: 0, id: "" }
+        s.system.busy = true
+        s.run_for(["duo", "log", l.id.clone()], .Log, 8 * SECOND, l.id, l.conn, false)
+        return NEVER
+    }
+    let watched = s.watched()
+    let warm = s.system.warm
+    s.system.warm = false
+    if watched == 0 && warm { s.read_state(true); return NEVER }
+    if watched > 0 {
+        s.system.seen = s.now
+        let due = s.system.asked + if watched == 2 { EVERY_FULL } else { EVERY }
+        if s.system.fresh { due = std.num.min(due, s.system.settles()) }
+        if due > s.now { return due }
+        s.system.fresh = false
+        s.read_state(watched == 2)
+        return NEVER
+    }
+    if s.system.controls != 0 {
+        let until = s.system.seen + LINGER
+        if until > s.now { return until }
+        s.close_controls()
+    }
+    NEVER
+}
+
+fn Server.read_state(mut s: Server, full: bool) needs { C } {
+    s.system.asked = s.now
+    s.system.busy = true
+    s.ask_state(full)
+}
+
+fn Server.ask_state(mut s: Server, full: bool) needs { C } {
+    let words: Vec<str> = ["duo", "status", "--json"]
+    if full { words.push("--full") }
+    s.run_for(words, .State, 20 * SECOND, "", 0, full)
+    ()
+}
+
+fn Server.state_read(mut s: Server, k: Kid, ok: bool) needs { C } {
+    let state = if ok { k.got.to_str() ?? "" } else { "" }
+    let line = try {
+        let jobs = job_ids(state)?
+        s.system.forget(s.system.asked, s.now)
+        let line = shown(state, k.full, s.system.changes, s.system.asked)?
+        s.system.jobs = jobs
+        line
+    } catch { _ => "" }
+    if line.is_empty() {
+        if k.full { s.ask_state(false); return } // an older duo doesn't know `--full`
+        s.say_watchers("E duo didn't answer")
+    } else {
+        s.say_watchers("D $line")
+        s.system.last = line
+        s.system.last_at = s.system.asked
+    }
+    s.system.busy = false
+}

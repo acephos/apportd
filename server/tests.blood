@@ -1,0 +1,217 @@
+namespace apportd
+
+test "first words tell downloads from phones" {
+    assert kind_of("GET /") == .Asking
+    assert kind_of("HEAD ") == .Asking
+    assert kind_of("S\n") == .Deck
+    assert kind_of("L eye") == .Deck
+    assert kind_of("G") == .New
+    assert kind_of("HE") == .New
+    assert kind_of("GEX") == .Deck
+}
+
+test "a browser is told by its first line" {
+    for yes in ["POST / HTTP/1.1", "OPTIONS /x HTTP/1.0\r", "PRI * HTTP/2.0"] { assert a_request(yes) }
+    for no in ["S", "N", "R -", "lane a1.b2", "HTTP/1.1", "Q p-1 {\"find\":\"GET / HTTP/1.1\"}", "#3 Q p-1 {\"message\":\"POST / HTTP/1.1\"}"] {
+        assert !a_request(no)
+    }
+}
+
+test "only open ranges are taken" {
+    assert range_from("Range: bytes=1000-\r") == .Some(1000)
+    assert range_from("range:bytes=0-") == .Some(0)
+    assert range_from("Range: bytes=0-99") == .None
+    assert range_from("Range: bytes=-5") == .None
+    assert range_from("Range: bytes=-") == .None
+    assert range_from("Host: x") == .None
+}
+
+test "a request ends with an empty line" {
+    assert whole_request("GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+    assert whole_request("GET /\n\n")
+    assert !whole_request("GET / HTTP/1.1\r\nHost: x\r\n")
+}
+
+test "addresses" {
+    let .Some(a) = address("127.0.0.1:7668") else { assert false; return }
+    assert a.ip == 0x0100007F
+    assert a.port == 0xF41D
+    assert dotted(a.ip) == "127.0.0.1"
+    assert dotted(0xFE64_64FF) == "255.100.100.254"
+    for no in ["127.0.0.1", "127.0.0:1", "127.0.0.256:1", "a.b.c.d:1", "1.1.1.1:70000", "::1:7668", ""] { assert address(no) == .None }
+}
+
+test "the look goes into wall.json and nothing else changes" {
+    let conf = "{\n  \"speed\": 1.5,\n  \"look\": \"eyes\",\n  \"x\": {\"a\": [1]}\n}\n"
+    assert look_at(conf).is_some()
+    assert with_look(conf, "calm") == conf.replace("eyes", "calm")
+    assert with_look("{\"a\":1}", "calm") == "{\"a\":1,\"look\":\"calm\"}"
+    assert with_look("{ }", "calm") == "{\"look\":\"calm\"}"
+    assert with_look("", "calm") == ""
+    assert with_look("{\"look\":", "calm") == "{\"look\":"
+}
+
+test "only fixed words become controls" {
+    for ok in ["both volume 40", "acephos brightness 1", "omace media next", "omace fans 0", "both fans 100", "acephos laptop-screen on", "acephos laptop-screen off", "omace mute on"] {
+        let w = ok.split(" ")
+        assert control(w[0], w[1], w[2]).is_some()
+    }
+    for no in ["omace laptop-screen off", "both laptop-screen off", "acephos laptop-screen toggle", "omace volume 101", "omace volume -1", "omace volume 4O"
+        "omace brightness 0", "omace fans 101", "omace fans max", "omace fans 7.5", "omace mute yes", "omace wall restart", "omace power off"
+        "everyone volume 4", "omace volume 0040", "omace;rm volume 4", "omace media next;ls", "omace volume +4"] {
+        let w = no.split(" ")
+        assert control(w[0], w[1], w[2]).is_none()
+    }
+}
+
+fn wish(v: str) -> Wish { Wish { who: "both", what: "fans", value: v.clone() } }
+
+test "a state never undoes a later change" {
+    let state = "{\"machines\":[{\"name\":\"omace\",\"settings\":{\"fans\":100,\"volume\":50}},{\"name\":\"acephos\",\"settings\":{\"fans\":100}},{\"name\":\"x\",\"settings\":{}}]}"
+    let s = System {}
+    for v in ["10", "20", "30"] { s.note(wish(v), 1000) }
+    // 10 was being made, 20 was replaced and has no answer, 30 is the newest.
+    assert !s.answered("both", "fans", true, 2000)
+    assert s.settles() == 2000 + UNANSWERED
+    assert s.answered("both", "fans", true, 3000)
+    assert s.settles() == 3000 + SETTLED
+    s.forget(500, 4000)
+    assert shown(state, true, s.changes, 500)? == "{\"machines\":[{\"name\":\"omace\",\"settings\":{\"fans\":30,\"volume\":50}},{\"name\":\"acephos\",\"settings\":{\"fans\":30}},{\"name\":\"x\",\"settings\":{}}],\"full\":true}"
+    // One read after the change is right as it is.
+    s.forget(5000, 6000)
+    assert s.changes.is_empty()
+    // A change that failed shows what the computer says.
+    s.note(wish("40"), 7000)
+    assert s.answered("both", "fans", false, 8000)
+    assert shown(state, false, s.changes, 6500)?.contains("\"fans\":100,\"volume\":50")
+}
+
+test "every media press is answered" {
+    let s = System {}
+    for _ in 0..3u64 { s.note(Wish { who: "omace", what: "media", value: "next" }, 1) }
+    assert !s.answered("omace", "media", true, 2)
+    assert !s.answered("omace", "media", true, 2)
+    assert s.answered("omace", "media", true, 2)
+}
+
+test "changes nobody answers are given up once" {
+    let s = System {}
+    s.note(wish("1"), 1)
+    assert s.give_up(2).len() == 1
+    assert s.give_up(3).is_empty()
+}
+
+test "logs lose colours and redraws" {
+    assert tail("a\r\n\u{1b}[32mok\u{1b}[0m\n10%\r50%\r100%\ndone") == "a\nok\n100%\ndone"
+    assert tail("") == ""
+    let long = ""
+    for i in 0..200u64 { long.push("line $i é……………………………………………………………………………………………\n") }
+    let t = tail(long)
+    assert t.len() <= LOG_BYTES
+    assert t.ends_with("…")
+    assert !t.contains("\u{fffd}")
+}
+
+test "the state keeps what the phone shows" {
+    let cmd = ""
+    for _ in 0..300u64 { cmd.push("é") }
+    let recent = ""
+    for i in 0..9u64 { recent.push("${if i > 0 { "," } else { "" }}{\"id\":\"$i\"}") }
+    let state = "{\"devices\":[],\"machines\":[{\"name\":\"omace\",\"about\":\"x\",\"slots\":{},\"projects\":[],\"load\":1.50,\"jobs\":[{\"id\":\"a\",\"project\":\"p\",\"cmd\":\"$cmd\"}],\"recent\":[$recent]}]}"
+    let ids = job_ids(state)?
+    assert ids.len() == 10
+    assert ids[0].running
+    assert !ids[1].running
+    let out = shown(state, true, [], 0)?
+    assert out.contains("\"load\":1.50")
+    assert !out.contains("devices")
+    assert !out.contains("about")
+    assert !out.contains("project")
+    assert !out.contains("{\"id\":\"2\"}")
+    assert out.contains("[{\"id\":\"3\"}")
+    assert short(cmd, 160).len() == 323
+    assert shown(out, true, [], 0)? == out
+}
+
+test "a job is one the last state listed" {
+    let s = System { jobs: [Finished { id: "a.b-1", running: true }, Finished { id: "old", running: false }, Finished { id: "-x", running: true }] }
+    assert s.knows("a.b-1", true)
+    assert s.knows("old", false)
+    assert !s.knows("old", true)
+    assert !s.knows("-x", true)
+    assert !s.knows("nope", false)
+}
+
+test "reading is told from deciding" {
+    for r in ["{\"read\":\"rule:a\"}", "{\"files\":1,\"on\":\"omace\",\"n\":4}", "{}"] { assert reads_only(r) == .Some(true) }
+    for d in ["{\"approve\":\"c1\",\"version\":\"v1\"}", "{\"commit\":[]}", "{\"undo\":\"c1\"}", "{\"read\":\"a\",\"approve\":\"c1\"}", "{\"\\u0061pprove\":\"c1\"}", "{\"something\":\"new\"}"] { assert reads_only(d) == .Some(false) }
+    for no in ["", "[]", "{\"read\":\"a\"} {\"approve\":\"b\"}", "{\"read\":}", "text"] { assert reads_only(no) == .None }
+    assert with_number("{\"n\":9,\"read\":\"a\\nb\"}", 12) == "{\"read\":\"a\\nb\",\"n\":12}\n"
+    assert with_number("{}", 1) == "{\"n\":1}\n"
+}
+
+fn peer(ip: str, os: str, user: u64) -> str { "{\"TailscaleIPs\":[\"$ip\",\"fd7a::9\"],\"OS\":\"$os\",\"UserID\":$user}" }
+
+test "a phone is known by its address, its kind and its owner" {
+    let status = "{\"Self\":{\"TailscaleIPs\":[\"100.64.0.1\"],\"OS\":\"linux\",\"UserID\":7},\"Peer\":{\"a\":${peer("100.64.0.2", "linux", 7)},\"b\":${peer("100.64.0.3", "android", 7)},\"c\":${peer("100.64.0.4", "android", 8)}}}"
+    assert among(status, "100.64.0.3")
+    for ip in ["100.64.0.1", "100.64.0.2", "100.64.0.4", "192.168.1.5", "127.0.0.1"] { assert !among(status, ip) }
+    assert !among("{\"Peer\":{\"b\":{\"TailscaleIPs\":[\"1.1.1.1\"],\"OS\":\"android\"}}}", "1.1.1.1")
+}
+
+test "what waits is told without the reason" {
+    let all = "[{\"id\":\"c1\",\"version\":\"v1\",\"state\":\"waiting\",\"title\":\"T\",\"why\":\"secret words\"},{\"id\":\"c0\",\"state\":\"applied\"},{\"id\":\"c2\",\"state\":\"waiting\",\"title\":\"U\"}]"
+    assert waiting(std.json.Cursor.new(all))? == "[{\"id\":\"c1\",\"title\":\"T\",\"version\":\"v1\"},{\"id\":\"c2\",\"title\":\"U\",\"version\":null}]"
+}
+
+test "numbered lines" {
+    let .Some((n, at)) = numbered("#12 next one") else { assert false; return }
+    assert n == 12
+    assert at == 4
+    for no in ["", "#", "# x", "#x y", "12 next", "#12"] { assert numbered(no).is_none() }
+    assert numbered("#12 ").is_some()
+}
+
+test "what the phone has is not sent again" {
+    let l = Lane { head: "a.b", done: 7 }
+    assert l.add("one", 0) == 1
+    assert l.add("two", 0) == 2
+    assert l.datagrams() == ["a.b 7\n#1 one\n#2 two\n"]
+    l.heard(1)
+    assert l.datagrams() == ["a.b 7\n#2 two\n"]
+    let big = ""
+    for _ in 0..1200u64 { big.push("x") }
+    l.add(big, 0)
+    l.add("after", 0)
+    assert l.datagrams() == ["a.b 7\n#2 two\n"] // the long one comes over TCP, and the next one waits for it
+    l.heard(3)
+    assert l.datagrams() == ["a.b 7\n#4 after\n"]
+    l.heard(4)
+    assert l.datagrams().is_empty()
+}
+
+test "no datagram is too big, and only a few go out at once" {
+    let l = Lane { head: "a.b" }
+    let some = ""
+    for _ in 0..300u64 { some.push("y") }
+    for _ in 0..100u64 { l.add(some, 0); () }
+    let out = l.datagrams()
+    assert out.len() == MOST
+    for d in out { assert d.len() <= ROOM }
+    for _ in 0..300u64 { l.add("z", 0); () }
+    assert l.said.len() == KEPT
+}
+
+test "again after 40 ms, then slower, and never for what is old" {
+    let l = Lane { head: "a.b" }
+    assert !l.due(1)
+    l.add("x", 1000)
+    assert !l.due(40999)
+    assert l.due(41000)
+    assert !l.due(120000)
+    assert l.due(121000)
+    assert l.due(400000)
+    assert l.wait == SLOWEST
+    assert !l.due(4000000)
+    assert l.at == 0
+}

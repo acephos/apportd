@@ -1,3 +1,6 @@
 target/
 *.apk
 out/
+.blood/
+server/apportd-server
+__pycache__/
