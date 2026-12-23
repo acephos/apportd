@@ -3,6 +3,7 @@
 //! What the messages mean is in `~/Projects/rules/APP.md`.
 
 mod bell;
+mod care;
 mod diff;
 mod edit;
 mod kept;
@@ -22,6 +23,7 @@ use std::rc::Rc;
 /// How long a request may stay without an answer before the page says so.
 pub const PATIENCE: Duration = Duration::from_secs(45);
 const TICK: WakeKey = WakeKey::new(0x7275_6c65);
+const REST: WakeKey = WakeKey::new(0x7275_6c66);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Kind { Rule, Skill, Guide, Lock }
@@ -193,8 +195,8 @@ pub struct Rules {
     cache: RefCell<view::Cache>,
     disk: kept::Disk,
     unsaved: Option<Instant>,
-    /// When what the buttons stand for last changed under the finger, and the review it was a newer version for.
-    pub swapped: Option<Instant>,
+    pub care: care::Care,
+    /// The review a newer version came in for while it was on screen.
     pub newer: String,
     /// The changes that wait, as they came, so a review opens at once after a restart too.
     whole: HashMap<String, Value>,
@@ -216,7 +218,7 @@ impl Default for Rules {
             me: format!("{:x}", std::hash::RandomState::new().build_hasher().finish()), next: 0,
             stack: vec![Page::List], skills: false, turned: HashSet::new(), drafts, notes,
             field: TextEdit::new(""), noting: None, message: TextEdit::new(""), hits: Rc::default(), found: String::new(), sought: String::new(), places: Vec::new(), bell: bell::Bell::default(),
-            unfolded: HashSet::new(), goal: None, lit: None, on: None, cache: RefCell::default(), disk, unsaved: None, swapped: None, newer: String::new(), whole, sent: Vec::new(),
+            unfolded: HashSet::new(), goal: None, lit: None, on: None, cache: RefCell::default(), disk, unsaved: None, care: care::Care::default(), newer: String::new(), whole, sent: Vec::new(),
         }
     }
 }
@@ -377,12 +379,13 @@ impl Rules {
             _ => {}
         }
         self.want();
+        self.stepped(tx);
         tx.instant();
     }
 
     /// One page back; false when there is none.
     pub fn back(&mut self, tx: &mut Tx) -> bool {
-        if self.noting.take().is_some() { tx.instant(); return true; }
+        if self.noting.take().is_some() { self.stepped(tx); tx.instant(); return true; }
         if self.stack.len() < 2 { return false; }
         self.leave_field(tx);
         self.stack.pop();
@@ -449,6 +452,12 @@ impl Rules {
             self.follow_field(tx);
             if changed { self.want(); }
             changed |= self.reach_goal(tx);
+            // Last, when everything that came is taken in: the next tap meets what is drawn from this.
+            let (offer, now) = (self.offer(), Instant::now());
+            changed |= self.care.see(offer, now);
+            let was = self.care.dim();
+            if let Some(left) = self.care.left(now) { tx.wake_after_key(REST, left); }
+            changed |= was != self.care.dim();
         }
         if self.unsaved.is_some_and(|at| at.elapsed() >= edit::REST) { self.save_now(); }
         if !self.asked.is_empty() || self.unsaved.is_some() { tx.wake_after_key(TICK, if self.unsaved.is_some() { edit::REST } else { Duration::from_secs(5) }); }
@@ -482,7 +491,6 @@ impl Rules {
     fn take(&mut self, id: &str, answer: &Value, tx: &mut Tx) {
         let Some(at) = self.asked.iter().position(|w| w.id == id) else { return };
         let ask = self.asked.remove(at).ask;
-        self.swapped = Some(Instant::now());
         if answer["ok"] != true {
             let why = word(answer, "why");
             if ask.acts() {
@@ -568,21 +576,47 @@ impl Rules {
         true
     }
 
-    /// A tap that was on its way while the page changed was meant for what stood there before.
-    pub fn just_swapped(&self) -> bool { self.swapped.is_some_and(|at| at.elapsed() < Duration::from_millis(500)) }
+    /// Everything the buttons that decide stand for on this page. Two offers that differ are two questions.
+    fn offer(&self) -> String {
+        match self.page() {
+            Page::Review(id) if self.noting.is_some() || !self.details.contains_key(id) => String::new(),
+            Page::Review(id) => format!("{:?} {:?} {:?} {:?}", self.change(id).map(|c| (&c.id, &c.state, &c.version, &c.stopped, &c.anyway, c.undo)),
+                self.details.get(id).map(|d| &d.change.version), self.refused.get(&Ask::Approve(id.clone())), self.refused.get(&Ask::Undo(id.clone()))),
+            Page::Reply { id, no } => format!("{id} {no} {:?} {:?} {:?}", self.change(id).map(|c| (&c.state, &c.version)), self.details.get(id).map(|d| &d.change.version), self.refused.get(&Ask::Reply(id.clone(), *no))),
+            Page::Commit => format!("{:?} {:?}", self.commit_ask(), self.commit_refused()),
+            _ => String::new(),
+        }
+    }
 
-    pub fn approve(&mut self, id: &str, version: &str, tx: &mut Tx) {
-        if self.just_swapped() { return; }
+    /// After a step of the owner's own: the buttons that show now are new to them.
+    pub fn stepped(&mut self, tx: &mut Tx) {
+        let now = Instant::now();
+        self.care.opened(self.offer(), now);
+        if let Some(left) = self.care.left(now) { tx.wake_after_key(REST, left); }
+    }
+
+    /// Whether this tap was meant for what the button stands for now. Asked first by everything that decides.
+    pub fn meant(&mut self, tx: &mut Tx) -> bool {
+        let now = Instant::now();
+        self.care.see(self.offer(), now);
+        let yes = self.care.tap(now);
+        if let Some(left) = self.care.left(now) { tx.wake_after_key(REST, left); tx.instant(); }
+        yes
+    }
+
+    /// Yes to exactly what the button was drawn with: this version, and past these reasons if it said so.
+    pub fn approve(&mut self, id: &str, version: &str, anyway: Option<&str>, tx: &mut Tx) {
+        if !self.meant(tx) { return; }
         let ask = Ask::Approve(id.to_owned());
         let mut request = json!({"approve": id, "version": version});
-        // The word for going on stands for the reasons on screen, and for nothing else.
-        let anyway = self.refused.remove(&ask).and_then(|r| r.anyway).or_else(|| self.change(id).and_then(|c| c.anyway.clone()));
         if let Some(token) = anyway { request["anyway"] = token.into(); }
+        self.refused.remove(&ask);
         self.send(ask, &request);
         tx.instant();
     }
 
     pub fn undo(&mut self, id: &str, tx: &mut Tx) {
+        if !self.meant(tx) || !self.change(id).is_some_and(|c| c.undo) { return; }
         let ask = Ask::Undo(id.to_owned());
         self.refused.remove(&ask);
         self.send(ask, &json!({"undo": id}));

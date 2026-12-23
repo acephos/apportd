@@ -156,6 +156,11 @@ fn stale(s: &Rules, w: f32) -> Option<El> {
     Some(small(words, orange()).w(w).wrap().px(4.0).pb(10.0))
 }
 
+/// Says why a tap did nothing: what the button stands for had just changed.
+fn look_first(s: &Rules, w: f32) -> Option<El> {
+    s.care.hasty.then(|| text("This just changed. Look at it, then tap again.").font(soft()).color(ink()).w(w).wrap().px(4.0))
+}
+
 fn refusal(r: &Refusal, w: f32) -> El {
     col().w(w).px(16.0).py(14.0).radius(20.0).continuous_corners().fill(card()).border(1.5, orange())
         .children(r.why.lines().filter(|l| !l.trim().is_empty()).map(|l| body(l.to_owned(), ink()).w(w - 32.0).wrap()))
@@ -671,6 +676,12 @@ fn review_head(s: &Rules, d: &Detail, c: &Change, w: f32) -> El {
         e = e.child(text(outcome(c, &place)).font(TextStyle::new(15.0, 600.0).lh(21.0)).color(if matches!(c.state.as_str(), "stopped") { orange() } else { ink() }).w(w - 8.0).wrap());
         if c.own && matches!(c.state.as_str(), "approved" | "applied" | "partly") { e = e.child(line("The Rules and skills chat gets it too, with your message.".into())); }
         e = e.child(line(format!("{}, {}", if c.own { "By you" } else { "By an agent" }, ago(&c.at))));
+        // Up here, far from where the yes was given: a thumb that taps on must not take it back.
+        if s.asking(&Ask::Undo(c.id.clone())) { e = e.child(row().h(BAR).items_center().child(body("Undoing", dim()))); }
+        else if c.undo {
+            let id = c.id.clone();
+            e = e.children(look_first(s, w - 8.0)).child(strong("rules_undo_it", "Undo this change", (w - 8.0).min(220.0), false, move |s, tx| s.rules.undo(&id, tx)));
+        }
     }
     if !d.tests.is_empty() {
         let half = (w - 40.0) / 5.0;
@@ -746,7 +757,7 @@ fn note_box(s: &Rules, at: &edit::Spot, w: f32) -> Option<El> {
         .child(text(words).font(soft()).color(dim()).w(w - 32.0).h(19.0).truncate())
         .child(field(s, "rules_note", "Your note on this line", "What should change here?", w - 32.0, 88.0))
         .child(row().gap(GAP)
-            .child(strong("rules_note_no", "Cancel", half, false, |s, tx| { s.rules.noting = None; s.rules.field = TextEdit::new(""); tx.blur(); tx.instant(); }))
+            .child(strong("rules_note_no", "Cancel", half, false, |s, tx| { s.rules.noting = None; s.rules.field = TextEdit::new(""); s.rules.stepped(tx); tx.blur(); tx.instant(); }))
             .child(strong("rules_note_yes", if empty && had { "Remove note" } else { "Keep note" }, half, !empty || had, |s, tx| s.rules.keep_note(tx))));
     Some(e)
 }
@@ -757,12 +768,14 @@ fn answer_bar(s: &Rules, c: &Change, d: &Detail, w: f32) -> Option<El> {
     // What stands in the way shows before the button that goes on past it.
     let extra = refused.map(|r| refusal(r, w));
     let id = c.id.clone();
-    let foot = |e: El| Some(col().w(w).gap(GAP).children(extra).child(e));
+    let foot = |e: El| Some(col().w(w).gap(GAP).children(extra).children(look_first(s, w)).child(e));
+    let ready = !s.care.dim();
     if s.asking(&ask) { return foot(row().size(w, BAR).center().child(body(if s.online { "Approving" } else { "Waiting for omace to answer" }, dim()))); }
-    if s.asking(&Ask::Undo(id.clone())) { return foot(row().size(w, BAR).center().child(body("Undoing", dim()))); }
     let stopped = matches!(c.state.as_str(), "stopped" | "asked") && c.anyway.is_some();
     if c.state == "waiting" || stopped {
-        let token = refused.is_some_and(|r| r.anyway.is_some()) || stopped;
+        // The word for going on stands for the reasons on screen, and for nothing else.
+        let word = refused.and_then(|r| r.anyway.clone()).or_else(|| c.anyway.clone().filter(|_| stopped));
+        let token = word.is_some();
         // Only what is on screen can be approved, so a newer version waits until it is.
         let version = d.change.version.clone();
         let notes = s.notes.get(&c.id).map_or(0, |n| n.lines.len());
@@ -770,7 +783,7 @@ fn answer_bar(s: &Rules, c: &Change, d: &Detail, w: f32) -> Option<El> {
         let (ask_words, id2, id3) = (if notes > 0 { format!("Send {}", count_words(notes, "note")) } else { "Ask for changes".into() }, id.clone(), id.clone());
         let mut r = row().w(w).gap(GAP);
         let wide = if token { w * 0.5 } else { a };
-        r = r.child(strong("rules_yes", if token { "Approve anyway" } else { "Approve" }, wide, notes == 0, move |s, tx| s.rules.approve(&id, &version, tx)));
+        r = r.child(strong("rules_yes", if token { "Approve anyway" } else { "Approve" }, wide, ready && notes == 0, move |s, tx| s.rules.approve(&id, &version, word.as_deref(), tx)));
         if token {
             r = r.child(strong("rules_no", "Leave it", w * 0.5 - GAP, false, move |s, tx| { s.rules.refused.remove(&Ask::Approve(id3.clone())); if !s.rules.back(tx) { s.route = Route::Home; } }));
         } else {
@@ -779,9 +792,7 @@ fn answer_bar(s: &Rules, c: &Change, d: &Detail, w: f32) -> Option<El> {
         }
         return foot(r);
     }
-    if c.undo { return foot(strong("rules_undo_it", "Undo this change", w, false, move |s, tx| s.rules.undo(&id, tx))); }
-    if refused.is_some() { return foot(el()); }
-    None
+    refused.map(|r| refusal(r, w))
 }
 
 fn reply_view(s: &Apportd, id: &str, no: bool, w: f32, h: f32) -> El {
@@ -803,8 +814,8 @@ fn reply_view(s: &Apportd, id: &str, no: bool, w: f32, h: f32) -> El {
     let id = id.to_owned();
     let foot = if r.asking(&ask) { row().size(w, BAR).center().child(body(if r.online { "Sending" } else { "Waiting for omace to answer" }, dim())) }
         else if empty { row().size(w, BAR).center().child(body("Write what should change, or tap a line in the change", dim())) }
-        else { strong("rules_send", if no { "Turn it down" } else { "Send to the Rules and skills chat" }, w, true, move |s, tx| s.rules.reply(&id, no, tx)) };
-    pages(head, content, Some(foot), w, h)
+        else { strong("rules_send", if no { "Turn it down" } else { "Send to the Rules and skills chat" }, w, !r.care.dim(), move |s, tx| s.rules.reply(&id, no, tx)) };
+    pages(head, content, Some(col().w(w).gap(GAP).children(look_first(r, w)).child(foot)), w, h)
 }
 
 // ---------------------------------------------------------------- changing
@@ -875,10 +886,11 @@ fn commit_view(s: &Apportd, w: f32, h: f32) -> El {
         }
     });
     let refused = r.commit_refused();
+    let word = refused.and_then(|x| x.anyway.clone());
     let foot = if r.committing() { row().size(w, BAR).center().child(body(if r.online { "Committing" } else { "Waiting for omace to answer" }, dim())) }
-        else { strong("rules_commit_go", if refused.is_some_and(|x| x.anyway.is_some()) { "Commit anyway" } else { "Commit on both computers" }, w, true, |s, tx| s.rules.commit(tx)) };
+        else { strong("rules_commit_go", if word.is_some() { "Commit anyway" } else { "Commit on both computers" }, w, !r.care.dim(), move |s, tx| s.rules.commit(word.as_deref(), tx)) };
     // What stands in the way shows before the button that goes on past it.
-    pages(head, content, Some(col().w(w).gap(GAP).children(refused.map(|x| refusal(x, w))).child(foot)), w, h)
+    pages(head, content, Some(col().w(w).gap(GAP).children(refused.map(|x| refusal(x, w))).children(look_first(r, w)).child(foot)), w, h)
 }
 
 // ---------------------------------------------------------------- searching

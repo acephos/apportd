@@ -14,7 +14,8 @@
 //!   media at once (answer `R WHO WHAT ok|no`, for the newest value of a control); `X ID` stops a job (`K ID ok|no`); `G ID` asks for the end
 //!   of its log (`O {"id","log"}`). `E why` when duo can't answer.
 //! - The rules and skills of both computers, through `rules app` (see `rules`): `R HASH` or `R -`
-//!   starts it (`D HASH [docs]`, `C [changes]`), `Q ID {request}` asks (`A ID {answer}`), and `N`
+//!   starts it (`D HASH [docs]`, `C [changes]`), `Q ID {request}` asks (`A ID {answer}`;
+//!   what decides something counts only from the owner's phone), and `N`
 //!   only waits: `N [{"id","version","title"}]` says which changes wait for the owner.
 
 mod apk;
@@ -25,8 +26,8 @@ use lane::{Conn, Hub};
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::net::{IpAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -55,6 +56,17 @@ fn hello(state: &State) -> Vec<String> {
 
 fn home_dir() -> PathBuf {
     PathBuf::from(env::var("HOME").unwrap_or_else(|_| "/home/acephos".into()))
+}
+
+/// Whether this is the program that holds the owner's rules, by whatever name. Their home comes from
+/// the system's list of users: a test may say it is elsewhere.
+fn real_rules(program: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(me) = fs::metadata("/proc/self").map(|m| m.uid().to_string()) else { return true };
+    let users = fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let homes = users.lines().map(|l| l.split(':').collect::<Vec<_>>()).filter(|u| u.get(2) == Some(&me.as_str())).filter_map(|u| u.get(5).map(PathBuf::from));
+    let Ok(program) = program.canonicalize() else { return true };
+    homes.chain([home_dir()]).any(|h| h.join(".local/bin/rules").canonicalize().is_ok_and(|real| real == program))
 }
 
 fn read_initial_look(conf_path: &PathBuf) -> String {
@@ -253,6 +265,7 @@ fn kind_of(bytes: &[u8]) -> Option<Kind> {
 fn handle_client(stream: TcpStream, state: Arc<State>, hub: Arc<Hub>) {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let client = NEXT.fetch_add(1, Ordering::Relaxed);
+    let from = stream.peer_addr().ok().map(|a| a.ip());
     let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(4)));
 
@@ -275,7 +288,7 @@ fn handle_client(stream: TcpStream, state: Arc<State>, hub: Arc<Hub>) {
     let Ok(reading) = stream.try_clone() else { return };
     let (me, st) = (Arc::new(OnceLock::<Weak<Conn>>::new()), Arc::clone(&state));
     let own = me.clone();
-    let Ok(conn) = Conn::new(stream, move |cmd| if let Some(conn) = own.get().and_then(Weak::upgrade) { act(&st, client, &conn, cmd); }) else { return };
+    let Ok(conn) = Conn::new(stream, move |cmd| if let Some(conn) = own.get().and_then(Weak::upgrade) { act(&st, client, from, &conn, cmd); }) else { return };
     let _ = me.set(Arc::downgrade(&conn));
     state.clients.lock().unwrap().push(conn.clone());
     state.system.warm();
@@ -283,6 +296,8 @@ fn handle_client(stream: TcpStream, state: Arc<State>, hub: Arc<Hub>) {
     let wait = reading.try_clone();
     for line in BufReader::new(reading).lines() {
         let Ok(line) = line else { break };
+        // A web page can make a browser send it here, with lines of its own further down.
+        if line.contains(" HTTP/") { break; }
         // Only waits for news, and a sleeping phone is not woken to say it is there.
         if line == "N" && let Ok(s) = &wait { let _ = s.set_read_timeout(Some(WATCHER)); }
         conn.take(&hub, line.trim(), || "lane".into());
@@ -295,14 +310,14 @@ fn handle_client(stream: TcpStream, state: Arc<State>, hub: Arc<Hub>) {
 }
 
 /// One line from a phone. It must not wait: other phones' lines come on the same thread.
-fn act(state: &State, client: u64, conn: &Arc<Conn>, cmd: &str) {
+fn act(state: &State, client: u64, from: Option<IpAddr>, conn: &Arc<Conn>, cmd: &str) {
     if let Some(look) = cmd.strip_prefix("L ").or_else(|| cmd.strip_prefix("look ")) {
         set_look(state, look.trim());
     } else if cmd == "S" || cmd == "status" {
         for line in hello(state) { conn.say(line); }
         state.rules.watch(conn);
     } else if let Some(words) = cmd.strip_prefix("Q ") {
-        state.rules.ask(conn, words);
+        state.rules.ask(conn, from, words);
     } else if let Some(has) = cmd.strip_prefix("R ") {
         state.clients.lock().unwrap().retain(|c| !Arc::ptr_eq(c, conn));
         state.rules.join(conn, has);
@@ -367,7 +382,10 @@ fn main() -> io::Result<()> {
         persist_tx,
         apk: apk::Apk::new(apk_path),
         system: Arc::default(),
-        rules: Arc::new(rules::Rules::new(env::var_os("APPORTD_RULES").map_or_else(|| home.join(".local/bin/rules"), PathBuf::from))),
+        rules: Arc::new(match env::var_os("APPORTD_RULES").map(PathBuf::from).filter(|p| !real_rules(p)) {
+            Some(pretend) => rules::Rules::new(pretend, rules::anyone),
+            None => rules::Rules::new(home.join(".local/bin/rules"), rules::a_phone),
+        }),
     });
     let st = Arc::clone(&state);
     thread::spawn(move || st.rules.run());

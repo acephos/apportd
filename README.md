@@ -45,6 +45,10 @@ Rules has a line of its own. The server keeps one `rules app` running and passes
 | `Q <id> {request}` | `A <id> {answer}`. A decision asked again with the same id, after a dropped line, is not made twice |
 | `N` | `N [{"id","version","title"}]`: the changes that wait, again at every change |
 
+Everybody on the private network may read. A decision (commit, approve, notes, decline, undo) counts only when `tailscale status` says that its connection comes from an Android or iOS device of the same user, so no program on a computer, and no page in its browser, can answer for the owner. A server that `APPORTD_RULES` gives another program than the real one takes them from anywhere, for tests.
+
+In the app a button that decides rests for 1.5 seconds whenever it begins to mean something else, and each tap meanwhile makes that longer (`phone/src/rules/care.rs`). It sends the version and the go-ahead it was drawn with. Undo stands far from Approve.
+
 Texts are kept on the phone under the name git gives them, so only what changed is fetched. Drafts and notes are written there with every pause in typing.
 
 The notices need no push service. `phone/android/Watch.kt` is a foreground service in a small process of its own that holds one connection, says `N`, and sleeps until a word comes in. A check about every 15 minutes, a network change and the screen turning on find a dead line. The owner allows notices and running in the background once, from the Rules page. On a locked screen a notice only says that a change waits.

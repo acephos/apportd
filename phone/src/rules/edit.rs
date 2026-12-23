@@ -134,6 +134,7 @@ impl Rules {
         self.save_now();
         self.refused.clear();
         if self.drafts.is_empty() && matches!(self.page(), Page::Commit) { self.stack.pop(); }
+        self.stepped(tx);
         tx.instant();
     }
 
@@ -158,19 +159,20 @@ impl Rules {
         self.open(Page::Edit { doc: doc.into(), path }, tx);
     }
 
-    fn commit_ask(&self) -> Ask { Ask::Commit(self.drafts.iter().map(|d| (d.doc.clone(), d.path.clone())).collect()) }
+    pub fn commit_ask(&self) -> Ask { Ask::Commit(self.drafts.iter().map(|d| (d.doc.clone(), d.path.clone())).collect()) }
 
     pub fn commit_refused(&self) -> Option<&Refusal> { self.refused.get(&self.commit_ask()) }
     pub fn committing(&self) -> bool { self.asked.iter().any(|w| matches!(w.ask, Ask::Commit(_))) }
 
-    /// Sends everything the owner changed, with the word for going on if they just gave it.
-    pub fn commit(&mut self, tx: &mut Tx) {
-        if self.committing() || self.drafts.is_empty() || self.just_swapped() { return; }
+    /// Sends everything the owner changed, with the word for going on if the button said so.
+    pub fn commit(&mut self, anyway: Option<&str>, tx: &mut Tx) {
+        if self.committing() || self.drafts.is_empty() || !self.meant(tx) { return; }
         self.leave_field(tx);
         let ask = self.commit_ask();
         let files: Vec<Value> = self.drafts.iter().map(|d| json!({"doc": d.doc, "path": d.path, "rev": d.rev, "text": d.text})).collect();
         let mut request = json!({"commit": files, "message": self.message.text.trim()});
-        if let Some(token) = self.refused.remove(&ask).and_then(|r| r.anyway) { request["anyway"] = token.into(); }
+        if let Some(token) = anyway { request["anyway"] = token.into(); }
+        self.refused.remove(&ask);
         self.sent = self.drafts.clone();
         self.send(ask, &request);
         tx.instant();
@@ -203,13 +205,14 @@ impl Rules {
         if !text.is_empty() { n.lines.push(Note { at, text }); }
         self.field = TextEdit::new("");
         self.save_now();
+        self.stepped(tx);
         tx.blur();
         tx.instant();
     }
 
     pub fn follow_version(&mut self, id: &str, d: &Detail) {
         if self.page() == &Page::Review(id.to_owned()) && self.details.get(id).is_some_and(|o| o.change.version != d.change.version) {
-            (self.swapped, self.newer) = (Some(Instant::now()), id.to_owned());
+            id.clone_into(&mut self.newer);
         }
         if let Some(n) = self.notes.get_mut(id) { n.follow(&d.change.version, &d.files); }
         if *self.page() == (Page::Reply { id: id.to_owned(), no: false }) && let Some(n) = self.notes.get(id) && n.message != self.field.text { self.field = TextEdit::new(n.message.as_str()); }
@@ -219,6 +222,7 @@ impl Rules {
 
     /// Sends the answer that isn't a yes.
     pub fn reply(&mut self, id: &str, no: bool, tx: &mut Tx) {
+        if !self.meant(tx) { return; }
         self.leave_field(tx);
         let n = self.notes.get(id).cloned().unwrap_or_default();
         let version = self.details.get(id).map(|d| d.change.version.clone()).unwrap_or_default();
