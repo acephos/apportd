@@ -23,6 +23,8 @@ pub enum DeckNews {
     Stopped(String, bool),
     /// The end of a job's log.
     Log(String, String),
+    /// How many changes to the rules wait for the owner.
+    Waiting(usize),
     Online,
     Offline,
 }
@@ -67,6 +69,7 @@ fn read(line: &str) -> Option<DeckNews> {
         "L" => DeckNews::Look(rest.to_owned(), Instant::now()),
         "V" => DeckNews::Version(rest.parse().ok()?),
         "D" => DeckNews::State(crate::system::parse(rest)?),
+        "N" => DeckNews::Waiting(serde_json::from_str::<serde_json::Value>(rest).ok()?.as_array()?.len()),
         "E" => DeckNews::Trouble(rest.to_owned()),
         "R" => { let mut w = rest.split(' '); DeckNews::Done(w.next()?.to_owned(), w.next()?.to_owned(), w.next()? == "ok") }
         "K" => { let (id, ok) = rest.split_once(' ')?; DeckNews::Stopped(id.to_owned(), ok == "ok") }

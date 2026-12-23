@@ -266,7 +266,8 @@ pub fn home_view(s: &Apportd, w: f32, h: f32) -> El {
         .child(deck_pad("pad_machines", "Machines", system::pad_words(s, Route::Machines), &system::IC_MACHINES, card(), ink(), pad_w, pad_h, go(Route::Machines)))
         .child(deck_pad("pad_controls", "Controls", system::pad_words(s, Route::Controls), &system::IC_CONTROLS, card(), ink(), pad_w, pad_h, go(Route::Controls)));
     let last = row().w(w).h(pad_h).gap(pad_gap)
-        .child(deck_pad("pad_jobs", "Jobs", system::pad_words(s, Route::Jobs), &system::IC_JOBS, card(), ink(), pad_w, pad_h, go(Route::Jobs)));
+        .child(deck_pad("pad_jobs", "Jobs", system::pad_words(s, Route::Jobs), &system::IC_JOBS, card(), ink(), pad_w, pad_h, go(Route::Jobs)))
+        .child(deck_pad("pad_rules", "Rules", rules::pad_words(s), &rules::IC_RULES, if s.rules.told.is_some_and(|n| n > 0) { ink() } else { card() }, if s.rules.told.is_some_and(|n| n > 0) { black() } else { ink() }, pad_w, pad_h, go(Route::Rules)));
 
     col().w(w).h(h).gap(22.0)
         .child(header)

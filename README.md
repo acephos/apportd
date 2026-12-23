@@ -7,8 +7,9 @@ A stream deck for a desk setup, on an Android phone. The home screen is a grid o
 - **Machines** leads with what needs a look on either computer, and why. Below are one computer's sections (processor, memory, graphics, disks, network and more), each a line with its main reading and a small graph; tap one for every reading in it. `duo` names and judges the readings, so new ones appear without an app update.
 - **Controls** sets volume, mute, screen, laptop brightness, fans and media on one computer or both. A change shows at once and is corrected by the next report.
 - **Jobs** lists the builds and renders running, waiting and lately ended on each computer, with the end of each log and a Stop that asks first.
+- **Rules** shows every rule and skill the agents on both computers follow: read them, search them, edit them and commit, and review the changes agents propose as a diff, with notes on lines. A notice says when a change waits, also with the app closed.
 
-Machines, Controls and Jobs read and drive `duo`, the tool that shares work between the two computers; the server needs it on its `PATH`.
+Machines, Controls and Jobs read and drive `duo`, the tool that shares work between the two computers; the server needs it on its `PATH`. Rules is the face of `rules app`, a program that keeps the rules in git and speaks JSON lines; `APPORTD_RULES` names another one, such as a pretend copy for tests.
 
 The first screen asks for the computer's Tailscale address. apportd keeps it, and every mini-app uses it, Doom included; the home grid shows once the computer has answered there, and changing the address in Settings moves them all.
 
@@ -35,6 +36,18 @@ The system pages add fixed verbs; anything else is ignored:
 | `G <id>` | `duo log`, without colours, last 80 lines | `O {"id","log"}` |
 
 One worker runs these one at a time, and asks `duo` for state only while some phone watches. There is no verb for power off, reboot or sleep.
+
+Rules has a line of its own. The server keeps one `rules app` running and passes its words on:
+
+| Phone sends | Server answers |
+| --- | --- |
+| `R <hash>`, or `R -` with nothing kept | `D <hash> [docs]` if the list is another one, else `D <hash>`; `C [changes]`; both again whenever they change; `E <why>` while the program is away |
+| `Q <id> {request}` | `A <id> {answer}`. A decision asked again with the same id, after a dropped line, is not made twice |
+| `N` | `N [{"id","version","title"}]`: the changes that wait, again at every change |
+
+Texts are kept on the phone under the name git gives them, so only what changed is fetched. Drafts and notes are written there with every pause in typing.
+
+The notices need no push service. `phone/android/Watch.kt` is a foreground service in a small process of its own that holds one connection, says `N`, and sleeps until a word comes in. A check about every 15 minutes, a network change and the screen turning on find a dead line. The owner allows notices and running in the background once, from the Rules page. On a locked screen a notice only says that a change waits.
 
 The phone starts with what it showed last and corrects it when the computer answers. A tap shows at once; an older report never undoes it.
 

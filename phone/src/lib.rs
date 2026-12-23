@@ -8,6 +8,7 @@ mod connect;
 mod deck;
 mod deck_net;
 mod machines;
+mod rules;
 mod system;
 mod update;
 
@@ -46,6 +47,7 @@ pub enum Route {
     Controls,
     Jobs,
     Job,
+    Rules,
     Update,
 }
 
@@ -61,6 +63,7 @@ pub struct Apportd {
     pub route: Route,
     pub deck: DeckState,
     pub doom: Doom,
+    pub rules: rules::Rules,
     /// Whether the computer answers, and so whether the pages show.
     pub link: connect::Link,
     pub update: update::Updater,
@@ -72,7 +75,7 @@ impl Default for Apportd {
         let mut doom = Doom::default();
         doom.leading = Some(deck::to_deck);
         let host = saved_host().unwrap_or_default();
-        Self { route: Route::Home, deck: DeckState::new(host), doom, link: connect::Link::starting(), update: update::Updater::default(), wake: None }
+        Self { route: Route::Home, deck: DeckState::new(host), doom, rules: rules::Rules::default(), link: connect::Link::starting(), update: update::Updater::default(), wake: None }
     }
 }
 
@@ -163,6 +166,7 @@ fn keep(dk: &DeckState) {
 fn on_focus(s: &mut Apportd, front: bool, _: &mut Tx) {
     s.send(if front { lane::FRONT } else { lane::BACK }.to_owned());
     s.doom.front(front);
+    s.rules.front(front);
     if !front && s.link.answered { keep(&s.deck); }
 }
 
@@ -191,6 +195,7 @@ fn view(s: &Apportd, cx: &mut Cx<Apportd>) -> El {
         Route::Jobs => ("jobs", system::jobs_view(s, w, h)),
         Route::Job => ("job", system::job_view(s, w, h)),
         Route::Update => ("update", update::view(s, w, h)),
+        Route::Rules => rules::view(s, w, h, (cx.keyboard_inset() - bottom).max(0.0)),
         Route::Doom => doom_phone::page(&s.doom, w, h, (cx.keyboard_inset() - bottom).max(0.0)),
     } };
     el().w_full().h_full().fill(ui::black()).child(ui::screen(name, page).absolute(left + ui::EDGE, top + ui::EDGE * 0.75))
@@ -224,9 +229,11 @@ fn poll(s: &mut Apportd, clock: f64, tx: &mut Tx) -> bool {
                 (dk.online, dk.sys.watching) = (true, 0);
                 // It says what is on before it gets to the taps that come again.
                 if dk.asked > 0 { dk.asked += 1; }
+                s.rules.reached(true);
             }
             DeckNews::Offline => if dk.online {
                 (dk.online, dk.sys.watching, dk.asked, s.link.down_at) = (false, 0, 0, f64::INFINITY);
+                s.rules.reached(false);
                 changed = true;
             },
             DeckNews::State(snap) => {
@@ -238,6 +245,7 @@ fn poll(s: &mut Apportd, clock: f64, tx: &mut Tx) -> bool {
                 }
                 changed = true;
             }
+            DeckNews::Waiting(n) => { changed |= s.rules.told != Some(n); s.rules.told = Some(n); }
             DeckNews::Trouble(why) => { dk.sys.trouble = Some(why); changed = true; }
             DeckNews::Done(who, what, ok) => if dk.sys.done(&who, &what, ok) { changed = true; },
             DeckNews::Stopped(id, ok) => if !ok && dk.sys.stopping.as_deref() == Some(id.as_str()) { dk.sys.stopping = None; changed = true; },
@@ -262,6 +270,9 @@ fn poll(s: &mut Apportd, clock: f64, tx: &mut Tx) -> bool {
     if dk.asked_at.is_some_and(|at| at.elapsed() >= UNSAID) { (dk.asked, dk.asked_at) = (0, None); }
     if dk.asked == 0 && !dk.said.is_empty() && dk.said != dk.look { dk.look.clone_from(&dk.said); changed = true; }
     changed |= s.pace_changes(tx);
+    // What waits is fetched before its page opens.
+    if (s.route == Route::Rules || s.rules.told.is_some_and(|n| n > 0)) && s.link.answered && let Some(wake) = &s.wake { s.rules.connect(&s.deck.host, wake.clone()); }
+    changed |= s.rules.poll(s.route == Route::Rules, tx);
     let fetching = s.update.fetching();
     changed |= s.update.poll(clock, tx);
     // Android is about to ask something: show why.
@@ -276,12 +287,20 @@ fn on_share(s: &mut Apportd, content: rune::SharedContent, tx: &mut Tx) {
     s.doom.open_shared(content.text.as_deref().unwrap_or_default(), tx);
 }
 
+/// `apportd:review/ID`, from a notification.
+fn on_open_url(s: &mut Apportd, url: &str, tx: &mut Tx) {
+    if !url.starts_with("apportd:r") { return; }
+    s.route = Route::Rules;
+    if let Some(id) = url.strip_prefix("apportd:review/") { s.rules.show_change(id, tx); }
+}
+
 fn on_key(s: &mut Apportd, event: &KeyEvent, tx: &mut Tx) -> bool {
     if s.route == Route::Update && event.key == Key::Escape { s.leave_update(tx); return true; }
     if s.link.gate != connect::Gate::Open { return false; }
     match s.route {
         Route::Doom if doom_phone::on_key(&mut s.doom, event, tx) => true,
         Route::Home => false,
+        Route::Rules if event.key == Key::Escape && s.rules.back(tx) => true,
         Route::Job if event.key == Key::Escape => { s.route = Route::Jobs; tx.instant(); true }
         _ if event.key == Key::Escape => { s.route = Route::Home; tx.instant(); true }
         _ => false,
@@ -308,7 +327,7 @@ pub fn start() {
         on_key: Some(on_key),
         ..AppSpec::new("apportd", (412.0, 915.0), Apportd::default, view)
     };
-    App::new(spec).app_id("apportd").on_share(on_share).on_focus(on_focus).run();
+    App::new(spec).app_id("apportd").on_share(on_share).on_open_url(on_open_url).on_focus(on_focus).run();
 }
 
 rune::android_main!(start);

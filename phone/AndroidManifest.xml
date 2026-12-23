@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="dev.acephos.apportd"
-    android:versionCode="12"
-    android:versionName="0.1.11">
+    android:versionCode="13"
+    android:versionName="0.1.12">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
     <uses-permission android:name="android.permission.INTERNET" />
@@ -10,6 +10,12 @@
     <uses-permission android:name="android.permission.VIBRATE" />
     <!-- For the Wi-Fi lock that keeps taps quick: see Radio in android/Updater.kt. -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Notices of changes to review, with apportd closed and the phone asleep: see android/Watch.kt. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <!-- apportd updates itself: see android/Updater.kt. -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION" />
@@ -44,6 +50,17 @@
         <receiver android:name="dev.acephos.apportd.InstallResult" android:exported="false" />
         <receiver android:name="dev.acephos.apportd.Replaced" android:exported="false">
             <intent-filter><action android:name="android.intent.action.MY_PACKAGE_REPLACED" /></intent-filter>
+        </receiver>
+        <service android:name="dev.acephos.apportd.Watch" android:process=":watch" android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Waits on the owner's own computer for changes that need their answer" />
+        </service>
+        <receiver android:name="dev.acephos.apportd.Started" android:process=":watch" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
         </receiver>
     </application>
 </manifest>

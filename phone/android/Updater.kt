@@ -23,7 +23,9 @@ import kotlin.concurrent.thread
 class App : Application() {
     override fun onCreate() {
         super.onCreate()
+        if (watching()) return
         Radio.start(this)
+        Bell.start(this)
         Updater.start(this)
     }
 }
@@ -57,7 +59,8 @@ object Updater : Application.ActivityLifecycleCallbacks {
     private lateinit var dir: File
     /** Kept, since an observer that is collected stops watching. */
     private var observer: FileObserver? = null
-    private var top: Activity? = null
+    var top: Activity? = null
+        private set
     /** The install under way; what Android says of an earlier, replaced one is not news. */
     @Volatile var session = -1
     private val main = Handler(Looper.getMainLooper())
@@ -152,6 +155,7 @@ object Updater : Application.ActivityLifecycleCallbacks {
     override fun onActivityResumed(activity: Activity) {
         top = activity
         Radio.awake(true)
+        Bell.look()
         back()
     }
     override fun onActivityPaused(activity: Activity) = Radio.awake(false)

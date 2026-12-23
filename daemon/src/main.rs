@@ -13,8 +13,12 @@
 //!   (`W 2` for every reading), then `D <state json>` every 2 or 3 s; `C WHO WHAT VALUE` changes volume, mute, screen, laptop-screen, brightness, fans or
 //!   media at once (answer `R WHO WHAT ok|no`, for the newest value of a control); `X ID` stops a job (`K ID ok|no`); `G ID` asks for the end
 //!   of its log (`O {"id","log"}`). `E why` when duo can't answer.
+//! - The rules and skills of both computers, through `rules app` (see `rules`): `R HASH` or `R -`
+//!   starts it (`D HASH [docs]`, `C [changes]`), `Q ID {request}` asks (`A ID {answer}`), and `N`
+//!   only waits: `N [{"id","version","title"}]` says which changes wait for the owner.
 
 mod apk;
+mod rules;
 mod system;
 
 use lane::{Conn, Hub};
@@ -40,6 +44,7 @@ struct State {
     persist_tx: Sender<String>,
     apk: apk::Apk,
     system: Arc<system::System>,
+    rules: Arc<rules::Rules>,
 }
 
 /// `L <look>` and, when an APK is served, `V <versionCode>`.
@@ -207,6 +212,9 @@ enum Kind {
 /// How long a new connection may stay silent before it is taken for a deck client anyway.
 const FIRST_WORDS: Duration = Duration::from_secs(10);
 
+/// How long the part of the phone app that waits for a review may stay silent.
+const WATCHER: Duration = Duration::from_secs(45 * 60);
+
 /// Waits for a new connection's first words instead of guessing from a short silence: over
 /// Tailscale a browser's `GET` can take a quarter of a second or more to arrive. Every deck
 /// client says `S` as soon as it connects, so deck clients are told apart at once.
@@ -272,13 +280,17 @@ fn handle_client(stream: TcpStream, state: Arc<State>, hub: Arc<Hub>) {
     state.clients.lock().unwrap().push(conn.clone());
     state.system.warm();
 
+    let wait = reading.try_clone();
     for line in BufReader::new(reading).lines() {
         let Ok(line) = line else { break };
+        // Only waits for news, and a sleeping phone is not woken to say it is there.
+        if line == "N" && let Ok(s) = &wait { let _ = s.set_read_timeout(Some(WATCHER)); }
         conn.take(&hub, line.trim(), || "lane".into());
         if conn.over() { break; }
     }
     state.system.leave(client);
     conn.end();
+    state.rules.leave();
     state.clients.lock().unwrap().retain(|c| !c.over());
 }
 
@@ -288,6 +300,15 @@ fn act(state: &State, client: u64, conn: &Arc<Conn>, cmd: &str) {
         set_look(state, look.trim());
     } else if cmd == "S" || cmd == "status" {
         for line in hello(state) { conn.say(line); }
+        state.rules.watch(conn);
+    } else if let Some(words) = cmd.strip_prefix("Q ") {
+        state.rules.ask(conn, words);
+    } else if let Some(has) = cmd.strip_prefix("R ") {
+        state.clients.lock().unwrap().retain(|c| !Arc::ptr_eq(c, conn));
+        state.rules.join(conn, has);
+    } else if cmd == "N" {
+        state.clients.lock().unwrap().retain(|c| !Arc::ptr_eq(c, conn));
+        state.rules.watch(conn);
     } else if cmd == "P" || cmd == "ping" {
         conn.say("P");
     } else {
@@ -346,7 +367,10 @@ fn main() -> io::Result<()> {
         persist_tx,
         apk: apk::Apk::new(apk_path),
         system: Arc::default(),
+        rules: Arc::new(rules::Rules::new(env::var_os("APPORTD_RULES").map_or_else(|| home.join(".local/bin/rules"), PathBuf::from))),
     });
+    let st = Arc::clone(&state);
+    thread::spawn(move || st.rules.run());
     let st = Arc::clone(&state);
     thread::spawn(move || st.system.run());
 

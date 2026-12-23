@@ -12,8 +12,9 @@ name = "apportd-phone"
 path = "src/main.rs"
 
 [dependencies]
-rune = { path = "../../rune-doom/crates/rune", default-features = false, features = ["accessibility", "text-edit", "jpeg", "icons", "layer-effects", "uber-shaders", "partial-damage", "retained-paint"] }
+rune = { path = "../../rune-doom/crates/rune", default-features = false, features = ["accessibility", "text-edit", "text-selection", "virtual-list", "jpeg", "icons", "layer-effects", "uber-shaders", "partial-damage", "retained-paint"] }
 doom-phone = { path = "../../doomscroller/phone", default-features = false }
+rune-markdown = { path = "../../rune-doom/crates/rune-markdown" }
 lane = { path = "../../doomscroller/lane" }
 serde_json = "1"
 sha2 = "0.10"
