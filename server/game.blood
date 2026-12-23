@@ -1,4 +1,4 @@
-/// Gaming on acephos, through `game app`, which stays open like `rules app`; `~/Projects/game/APP.md` says what it
+/// Gaming on acephos, through `game app`, which stays open like `rules app`; `~/Projects/duo/game/APP.md` says what it
 /// takes and tells.
 ///
 /// To every phone: `M NOW STATE`, its whole state as it stands with this computer's time in unix seconds, or
@@ -40,7 +40,8 @@ fn Game.read(mut g: Game, line: str) -> bool {
         let state = word(all, "state")
         if state.is_empty() { return false }
         let walls: Vec<str> = []
-        if all.get_field("walls")? is .Some(list) {
+        if all.get_field("walls")? is .Some(found) {
+            let list = found
             if list.kind()? is .Array {
                 while list.next_elem()? is .Some(w) { if w.kind()? is .Str { if is_name(w.as_str()?) { walls.push(w.as_str()?.clone()) } } }
             }

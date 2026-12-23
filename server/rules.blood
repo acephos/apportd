@@ -75,7 +75,8 @@ fn waiting(changes: std.json.Cursor) -> str fails { std.json.Bad } {
     while all.next_elem()? is .Some(c) {
         if word(c, "state") != "waiting" { continue }
         if out.len() > 1 { out.push(",") }
-        out.push("{\"id\":${raw(c, "id")},\"title\":${raw(c, "title")},\"version\":${raw(c, "version")}}")
+        let says = if word(c, "says").is_empty() { "title" } else { "says" } // the plain sentence, where there is one
+        out.push("{\"id\":${raw(c, "id")},\"title\":${raw(c, says)},\"version\":${raw(c, "version")}}")
     }
     out.push("]")
     out

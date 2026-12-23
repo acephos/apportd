@@ -5,7 +5,7 @@
 //! until a state read after it was made arrives, so an older state can't move a bar back; one that
 //! wasn't made, or got no answer, says so and the bar goes to what the computer has.
 
-use super::machines::{Look, Section, plain_sections, sections};
+use super::machines::{Look, Section, needs, plain_sections, sections};
 use super::ui::*;
 use super::*;
 use rune::{Align, Drag, Icon, Phase, ScrollSpec, Spring, WakeKey, icon};
@@ -73,6 +73,16 @@ pub struct Machine {
     pub settings: Vec<(String, String)>,
     pub jobs: Vec<Job>,
     pub recent: Vec<Job>,
+}
+
+impl Machine {
+    pub fn section(&self, id: &str) -> Option<&Section> { self.sections.iter().find(|s| s.id == id) }
+
+    /// What says at a glance how it is: its processor, best graphics, memory and main disk.
+    pub fn glanced(&self) -> impl Iterator<Item = &Section> {
+        let disk = self.sections.iter().find(|s| s.id.starts_with("disk"));
+        [self.section("processor"), self.section("dgpu").or_else(|| self.section("igpu")), self.section("memory"), disk].into_iter().flatten()
+    }
 }
 
 /// The state both computers last reported.
@@ -626,8 +636,9 @@ pub fn pad_words(s: &Apportd, which: Route) -> String {
     };
     match which {
         Route::Machines if s.game.away() => "acephos is gaming".into(),
+        Route::Machines if needs(&snap.machines).0 > 0 => match needs(&snap.machines).0 { 1 => "1 thing needs you".into(), n => format!("{n} things need you") },
         Route::Machines => match snap.machines.iter().filter(|m| !m.online).map(|m| m.name.as_str()).collect::<Vec<_>>().as_slice() {
-            [] => "Both online".into(),
+            [] => "Both are fine".into(),
             [one] => format!("{one} away"),
             _ => "Both away".into(),
         },

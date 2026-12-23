@@ -1,5 +1,5 @@
 //! Gaming: acephos restarts into Windows, and everything here knows that it does. `game app` on
-//! omace carries it out and says how it stands (`~/Projects/game/APP.md`); this shows a tap at once
+//! omace carries it out and says how it stands (`~/Projects/duo/game/APP.md`); this shows a tap at once
 //! and settles on what that says. A wish goes out once: after a lost line the state is read, never
 //! the wish repeated.
 

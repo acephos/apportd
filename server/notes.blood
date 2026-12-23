@@ -47,9 +47,7 @@ fn guard_note(name: str, at: u64, words: str) -> str {
     let tell = c.bool_or("tell", false) catch { _ => false }
     let title = short(word(c, "title"), 80)
     if !tell || title.is_empty() { return "" }
-    let place = short(word(c, "computer"), 40)
-    let full = if place.is_empty() { title } else { "$place: $title" }
-    "{\"id\":${quoted("guard-${name[0..name.len() - 5]}")},\"kind\":\"guard\",\"title\":${quoted(full)},\"text\":${quoted(short(word(c, "text"), 400))},\"at\":$at}"
+    "{\"id\":${quoted("guard-${name[0..name.len() - 5]}")},\"kind\":\"guard\",\"title\":${quoted(title)},\"text\":${quoted(short(word(c, "text"), 400))},\"at\":$at}"
 }
 
 fn game_note(g: Game) -> str {

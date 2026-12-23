@@ -34,6 +34,9 @@ pub struct Doc {
     pub kind: Kind,
     pub name: String,
     pub about: String,
+    /// What it does, or when it is used, in one sentence for the owner; and the group it belongs to.
+    pub says: String,
+    pub purpose: String,
     pub place: Vec<String>,
     pub agents: Vec<String>,
     pub by: String,
@@ -50,6 +53,8 @@ pub struct Change {
     pub version: String,
     pub state: String,
     pub title: String,
+    /// What will be different, in one sentence for the owner.
+    pub says: String,
     pub why: String,
     pub own: bool,
     pub at: String,
@@ -61,6 +66,9 @@ pub struct Change {
     pub anyway: Option<String>,
     pub waits: Vec<String>,
 }
+
+impl Doc { pub fn gist(&self) -> &str { if self.says.is_empty() { &self.about } else { &self.says } } }
+impl Change { pub fn gist(&self) -> &str { if self.says.is_empty() { &self.title } else { &self.says } } }
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct File { pub path: String, pub size: u64, pub text: bool, pub rev: String }
@@ -78,6 +86,8 @@ pub struct Hit { pub doc: String, pub path: String, pub line: usize, pub text: S
 #[derive(Clone, PartialEq, Debug)]
 pub enum Page {
     List,
+    /// The rules, or the skills, that are for one thing; `by` narrows it to those one app brings.
+    Group { skills: bool, name: String, by: String },
     Text { doc: String, path: String },
     Files(String),
     Versions { doc: String, path: String },
@@ -98,6 +108,7 @@ impl Page {
     fn list(&self) -> Option<&'static str> {
         Some(match self {
             Self::List => "rules_list",
+            Self::Group { by, .. } => if by.is_empty() { "rules_group" } else { "rules_by" },
             Self::Text { .. } => "rules_text",
             Self::Files(_) => "rules_files",
             Self::Versions { .. } | Self::Recent => "rules_past",
@@ -168,9 +179,6 @@ pub struct Rules {
     me: String,
     next: u64,
     pub stack: Vec<Page>,
-    pub skills: bool,
-    /// Groups of the list that are open or closed against their habit.
-    pub turned: HashSet<String>,
     pub drafts: Vec<Draft>,
     pub notes: HashMap<String, Notes>,
     /// The field on screen: a file, a message, a note, or a search.
@@ -216,7 +224,7 @@ impl Default for Rules {
             texts: RefCell::default(), files: HashMap::new(), apart: HashMap::new(), details, versions: HashMap::new(),
             asked: Vec::new(), failed: HashMap::new(), refused: HashMap::new(),
             me: format!("{:x}", std::hash::RandomState::new().build_hasher().finish()), next: 0,
-            stack: vec![Page::List], skills: false, turned: HashSet::new(), drafts, notes,
+            stack: vec![Page::List], drafts, notes,
             field: TextEdit::new(""), noting: None, message: TextEdit::new(""), hits: Rc::default(), found: String::new(), sought: String::new(), places: Vec::new(), bell: bell::Bell::default(),
             unfolded: HashSet::new(), goal: None, lit: None, on: None, cache: RefCell::default(), disk, unsaved: None, care: care::Care::default(), newer: String::new(), whole, sent: Vec::new(),
         }
@@ -295,7 +303,7 @@ impl Rules {
     /// Asks for what the page on screen lacks. Everything it already has shows meanwhile.
     fn want(&mut self) {
         match self.page().clone() {
-            Page::List | Page::Recent | Page::Commit | Page::NewFile(_) => {}
+            Page::List | Page::Group { .. } | Page::Recent | Page::Commit | Page::NewFile(_) => {}
             Page::Text { doc, path } => self.want_text(&doc, &path),
             Page::Edit { doc, path } => if !self.drafts.iter().any(|d| d.is(&doc, &path)) { self.want_text(&doc, &path); },
             Page::Files(doc) => self.want_files(&doc),
@@ -630,14 +638,14 @@ fn list(v: &Value) -> Vec<String> { v.as_array().into_iter().flatten().filter_ma
 fn doc(v: &Value) -> Option<Doc> {
     let kind = match v["kind"].as_str()? { "rule" => Kind::Rule, "skill" => Kind::Skill, "guide" => Kind::Guide, "lock" => Kind::Lock, _ => return None };
     Some(Doc {
-        id: v["id"].as_str()?.to_owned(), kind, name: word(v, "name"), about: word(v, "about"), place: list(&v["where"]), agents: list(&v["agents"]), by: word(v, "by"),
+        id: v["id"].as_str()?.to_owned(), kind, name: word(v, "name"), about: word(v, "about"), says: word(v, "says"), purpose: word(v, "for"), place: list(&v["where"]), agents: list(&v["agents"]), by: word(v, "by"),
         edit: v["edit"] == true, main: word(v, "main"), rev: word(v, "rev"), count: v["count"].as_u64().unwrap_or(1), changed: word(v, "changed"),
     })
 }
 
 fn change(v: &Value) -> Option<Change> {
     Some(Change {
-        id: v["id"].as_str()?.to_owned(), version: word(v, "version"), state: v["state"].as_str()?.to_owned(), title: word(v, "title"), why: word(v, "why"), own: v["from"] == "owner",
+        id: v["id"].as_str()?.to_owned(), version: word(v, "version"), state: v["state"].as_str()?.to_owned(), title: word(v, "title"), says: word(v, "says"), why: word(v, "why"), own: v["from"] == "owner",
         at: word(v, "at"), plus: v["plus"].as_u64().unwrap_or(0), minus: v["minus"].as_u64().unwrap_or(0), docs: list(&v["docs"]), undo: v["undo"] == true,
         stopped: v["stopped"].as_str().map(str::to_owned), anyway: v["anyway"].as_str().map(str::to_owned), waits: list(&v["waits"]),
     })

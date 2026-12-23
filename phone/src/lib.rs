@@ -59,7 +59,20 @@ impl Route {
     pub fn watches(self) -> u8 {
         match self { Self::Machines => 2, Self::Controls | Self::Jobs | Self::Job => 1, _ => 0 }
     }
+    /// The same, with the home page asking now and then: it says whether something needs the owner,
+    /// and Machines opens with what is already here.
+    fn asks(self, snap: Option<&system::Snapshot>, tx: &mut Tx) -> u8 {
+        if self != Self::Home { return self.watches(); }
+        let left = snap.map_or(Duration::ZERO, |s| HOME_ASKS.saturating_sub(s.got.elapsed()));
+        if left.is_zero() { return 2; }
+        tx.wake_after_key(HOME, left);
+        0
+    }
 }
+
+/// How old the home page lets the computers' state get.
+const HOME_ASKS: Duration = Duration::from_secs(30);
+const HOME: rune::WakeKey = rune::WakeKey::new(0x686f_6d65);
 
 pub struct Apportd {
     pub route: Route,
@@ -206,7 +219,7 @@ fn view(s: &Apportd, cx: &mut Cx<Apportd>) -> El {
         Route::Wall => ("wall", deck::wall_view(s, w, h)),
         Route::Host => ("host", deck::host_sheet(s, w, h)),
         Route::Game => ("game", game::view(s, w, h)),
-        Route::Machines => ("machines", machines::view(s, w, h)),
+        Route::Machines => machines::view(s, w, h),
         Route::Controls => ("controls", system::controls_view(s, w, h)),
         Route::Jobs => ("jobs", system::jobs_view(s, w, h)),
         Route::Job => ("job", system::job_view(s, w, h)),
@@ -230,7 +243,7 @@ fn setup(s: &mut Apportd, wake: Waker) {
 fn poll(s: &mut Apportd, clock: f64, tx: &mut Tx) -> bool {
     s.doom.shown = s.route == Route::Doom;
     let mut changed = doom_phone::poll(&mut s.doom, clock, tx);
-    let watch = if s.deck.online { s.route.watches() } else { 0 };
+    let watch = if s.deck.online { s.route.asks(s.deck.sys.snap.as_ref(), tx) } else { 0 };
     if watch != s.deck.sys.watching {
         // What went wrong earlier says nothing about now.
         if s.deck.sys.watching == 0 { s.deck.sys.trouble = None; }
@@ -310,7 +323,7 @@ fn on_share(s: &mut Apportd, content: rune::SharedContent, tx: &mut Tx) {
 
 /// `apportd:review/ID`, from a notification.
 fn on_open_url(s: &mut Apportd, url: &str, tx: &mut Tx) {
-    if url == "apportd:machines" { s.route = Route::Machines; return tx.instant(); }
+    if url == "apportd:machines" { s.deck.sys.look.back(); s.route = Route::Machines; return tx.instant(); }
     if url == "apportd:game" { return s.open_game(Route::Home, tx); }
     if !url.starts_with("apportd:r") { return; }
     s.route = Route::Rules;
@@ -326,6 +339,7 @@ fn on_key(s: &mut Apportd, event: &KeyEvent, tx: &mut Tx) -> bool {
         Route::Rules if event.key == Key::Escape && s.rules.back(tx) => true,
         Route::Game if event.key == Key::Escape => { s.route = s.game_from; tx.instant(); true }
         Route::Job if event.key == Key::Escape => { s.route = Route::Jobs; tx.instant(); true }
+        Route::Machines if event.key == Key::Escape && s.deck.sys.look.back() => { tx.instant(); true }
         _ if event.key == Key::Escape => { s.route = Route::Home; tx.instant(); true }
         _ => false,
     }

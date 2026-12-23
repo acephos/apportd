@@ -104,7 +104,8 @@ pub fn pad_words(s: &Apportd) -> String {
     match (s.rules.told.unwrap_or(0), s.rules.drafts.len()) {
         (0, 0) => "For all agents".into(),
         (0, n) => format!("{} to commit", count_words(n, "file")),
-        (n, _) => format!("{n} to review"),
+        (1, _) => "1 waits for your yes".into(),
+        (n, _) => format!("{n} wait for your yes"),
     }
 }
 
@@ -173,57 +174,98 @@ fn field(s: &Rules, key: &'static str, name: &str, hint: &str, w: f32, h: f32) -
 
 // ---------------------------------------------------------------- the list
 
-enum Item { Review(String), Asked(String), Bell, Drafts, Recent, Switch, Head(String, usize, bool), Doc(String), Space(f32) }
+enum Item { Say, Review(String), Asked(String), Bell, Drafts, Find, Groups(bool), Recent, Space(f32) }
 
-fn group(d: &Doc) -> (u8, String) {
+/// The order groups come in; one this app has never heard of goes before the last.
+const ORDER: [&str; 8] = ["How agents answer you", "How work gets done", "When something is built", "Writing", "Your computers", "Limits for agents", "In one project only", ELSEWHERE];
+const ELSEWHERE: &str = "Brought by other apps";
+
+/// What a rule or skill is for: as `rules app` says, or the nearest there is.
+fn purpose(d: &Doc) -> &str {
     match d.kind {
-        Kind::Skill if d.edit => (0, "Yours".into()),
-        Kind::Skill => (5, d.by.clone()),
-        Kind::Lock => (1, "Locks".into()),
-        Kind::Guide => (2, "Guides".into()),
-        Kind::Rule if d.edit => (0, "Yours".into()),
-        Kind::Rule if d.by.starts_with("built") => (3, "Built from yours".into()),
-        Kind::Rule if d.by.starts_with("the ") => (4, "In projects".into()),
-        Kind::Rule => (5, d.by.clone()),
+        _ if !d.purpose.is_empty() => &d.purpose,
+        Kind::Lock => "Limits for agents",
+        _ if d.by.starts_with("the ") => "In one project only",
+        _ if d.edit || d.by.starts_with("built") => "How work gets done",
+        _ => ELSEWHERE,
     }
 }
 
 impl Rules {
     fn items(&self) -> Vec<Item> {
-        let mut out = Vec::new();
+        let mut out = vec![Item::Say];
         out.extend(self.waiting().map(|c| Item::Review(c.id.clone())));
         out.extend(self.changes.iter().filter(|c| matches!(c.state.as_str(), "asked" | "stopped" | "partly" | "approved")).map(|c| Item::Asked(c.id.clone())));
-        if self.bell.state != bell::State::On { out.push(Item::Bell); }
         if !self.drafts.is_empty() { out.push(Item::Drafts); }
-        if !self.changes.is_empty() { out.push(Item::Recent); }
-        out.extend([Item::Space(6.0), Item::Switch]);
-        let mut groups: Vec<((u8, String), Vec<&Doc>)> = Vec::new();
-        for d in self.docs.iter().filter(|d| (d.kind == Kind::Skill) == self.skills) {
-            let g = group(d);
-            match groups.iter_mut().find(|x| x.0 == g) { Some(x) => x.1.push(d), None => groups.push((g, vec![d])) }
-        }
-        groups.sort_by_key(|g| (g.0.0, usize::MAX - g.1.len()));
-        for ((_, name), docs) in groups {
-            let key = format!("{} {name}", self.skills);
-            // Skills other apps bring are many: they open when asked for.
-            let open = (!self.skills || docs[0].edit) != self.turned.contains(&key);
-            out.push(Item::Head(name, docs.len(), open));
-            if open { out.extend(docs.iter().map(|d| Item::Doc(d.id.clone()))); }
-        }
+        if self.bell.state != bell::State::On { out.push(Item::Bell); }
+        out.extend([Item::Find, Item::Groups(false), Item::Groups(true)]);
+        if !self.changes.is_empty() { out.extend([Item::Space(4.0), Item::Recent]); }
         out.push(Item::Space(24.0));
         out
     }
+
+    /// The groups of rules, or of skills, with what each holds.
+    fn groups(&self, skills: bool) -> Vec<(String, Vec<&Doc>)> {
+        let mut all: Vec<(String, Vec<&Doc>)> = Vec::new();
+        for d in self.docs.iter().filter(|d| (d.kind == Kind::Skill) == skills) {
+            let name = purpose(d);
+            match all.iter_mut().find(|g| g.0 == name) { Some(g) => g.1.push(d), None => all.push((name.to_owned(), vec![d])) }
+        }
+        all.sort_by_key(|g| ORDER.iter().position(|o| *o == g.0).map_or(ORDER.len() * 2 - 3, |i| i * 2));
+        all
+    }
+
+    /// What a group's page lists: its rules or skills, or the apps they come from when many bring them.
+    fn within(&self, skills: bool, name: &str, by: &str) -> (Vec<(String, Vec<&Doc>)>, Vec<&Doc>) {
+        let docs = self.groups(skills).into_iter().find(|g| g.0 == name).map(|g| g.1).unwrap_or_default();
+        if !by.is_empty() { return (Vec::new(), docs.into_iter().filter(|d| d.by == by).collect()); }
+        let mut apps: Vec<(String, Vec<&Doc>)> = Vec::new();
+        for d in &docs { match apps.iter_mut().find(|a| a.0 == d.by) { Some(a) => a.1.push(*d), None => apps.push((d.by.clone(), vec![*d])) } }
+        if apps.len() < 2 || docs.len() < 15 { return (Vec::new(), docs); }
+        apps.sort_by_key(|a| std::cmp::Reverse(a.1.len()));
+        (apps, Vec::new())
+    }
 }
 
+/// Lines that each lead to a page with more: a name, what it holds, and how many.
+fn lines(groups: &[(String, Vec<&Doc>)], w: f32, page: impl Fn(&str) -> Page) -> El {
+    let in_w = w - 32.0;
+    let mut c = col().w(w).radius(20.0).continuous_corners().clip_rounded(20.0).fill(card());
+    for (i, (name, docs)) in groups.iter().enumerate() {
+        if i > 0 { c = c.child(el().w(w).px(16.0).child(el().size(in_w, 1.0).fill(hair()))); }
+        // One alone needs no page that lists it.
+        let (holds, page) = match docs.as_slice() {
+            [d] => (d.gist().to_owned(), Page::Text { doc: d.id.clone(), path: d.main.clone() }),
+            _ => (docs.iter().take(12).map(|d| d.name.as_str()).collect::<Vec<_>>().join(", "), page(name)),
+        };
+        c = c.child(surface(go(format!("group:{name}:{page:?}"), format!("{name}, {}", docs.len()), page), card()).w(w).h(66.0).px(16.0).justify_between()
+            .child(col().w(in_w - 58.0).gap(2.0).child(static_label(name.clone(), ink()).font(TextStyle::new(16.0, 600.0).lh(22.0)).w(in_w - 58.0).truncate())
+                .child(text(holds).font(soft()).color(dim()).w(in_w - 58.0).truncate()))
+            .child(row().gap(10.0).items_center().child(small(docs.len().to_string(), dim())).child(icon(&icons::RIGHT, 14.0).color(dim()))));
+    }
+    c
+}
+
+/// Does anything wait for the owner?
+fn say(r: &Rules, w: f32) -> El {
+    let words = match r.waiting().count() { 0 => "Nothing waits for you".to_owned(), 1 => "1 change waits for your yes".into(), n => format!("{n} changes wait for your yes") };
+    text(words).font(TextStyle::new(27.0, 700.0).lh(34.0)).color(ink()).w(w).wrap().px(4.0).pt(10.0)
+}
+
+fn find_line(w: f32) -> El {
+    surface(press_on::<Apportd>("rules_find", "Search all rules and skills", |s: &mut Apportd, tx: &mut Tx| s.rules.open(Page::Search, tx)), raised()).w(w).h(BAR).radius(20.0).px(16.0).justify_start().gap(12.0)
+        .child(icon(&IC_SEARCH, 19.0).color(dim())).child(text("Search all rules and skills").font(TextStyle::new(16.0, 500.0).lh(22.0)).color(dim()))
+}
+
+/// A change in the list: what would be different in one sentence, and why. The rest is on its page.
 fn change_card(c: &Change, w: f32, waiting: bool) -> El {
     let id = c.id.clone();
     let in_w = w - 32.0;
-    let facts = if waiting { format!("+{} −{}  ·  {}", c.plus, c.minus, ago(&c.at)) } else { outcome(c, &[]) };
-    surface(go(format!("change:{id}"), format!("Review {}", c.title), Page::Review(id)), if waiting { raised() } else { card() }).w(w).radius(20.0).items_start().justify_start()
+    let facts = if waiting { ago(&c.at) } else { outcome(c, &[]) };
+    surface(go(format!("change:{id}"), format!("Look at: {}", c.gist()), Page::Review(id)), if waiting { raised() } else { card() }).w(w).radius(20.0).items_start().justify_start()
         .child(col().w(w).px(16.0).py(15.0).gap(5.0)
-            .children(waiting.then(|| section("To review")))
-            .child(label(c.title.clone(), ink()).font(TextStyle::new(17.0, 600.0).lh(23.0)).w(in_w).wrap())
-            .children((waiting && !c.why.is_empty()).then(|| text(c.why.clone()).font(soft()).color(ink().alpha(0.72)).w(in_w).wrap().max_lines(3)))
+            .child(text(c.gist().to_owned()).font(if waiting { TextStyle::new(18.0, 650.0).lh(24.0) } else { TextStyle::new(15.0, 600.0).lh(20.0) }).color(ink()).w(in_w).wrap())
+            .children((waiting && !c.why.is_empty()).then(|| text(c.why.clone()).font(TextStyle::new(15.0, 500.0).lh(21.0)).color(ink().alpha(0.72)).w(in_w).wrap().max_lines(3)))
             .child(text(facts).font(soft()).color(if c.state == "stopped" { orange() } else { dim() }).w(in_w).wrap()))
 }
 
@@ -242,31 +284,19 @@ fn line_row(key: &'static str, name: String, more: Option<String>, page: Page, w
         .child(row().gap(10.0).items_center().children(more.map(|m| small(m, dim()))).child(icon(&icons::RIGHT, 15.0).color(dim()))).radius(20.0)
 }
 
+/// A rule or skill in a list: its name, and what it does or when it is used.
 fn doc_row(d: &Doc, w: f32) -> El {
     let page = Page::Text { doc: d.id.clone(), path: d.main.clone() };
     let in_w = w - 32.0;
     surface(go(format!("doc:{}", d.id), d.name.clone(), page), card()).w(w).radius(20.0)
-        .child(col().w(w).px(16.0).py(12.0).gap(2.0)
-            .child(static_label(d.name.clone(), ink()).w(in_w).truncate())
-            .children((!d.about.is_empty()).then(|| text(d.about.clone()).font(soft()).color(ink().alpha(0.62)).w(in_w).truncate()))
-            .child(text(format!("{}  ·  {}", places(&d.place), joined(&d.agents))).font(TextStyle::new(12.5, 500.0).lh(18.0)).color(dim()).w(in_w).truncate()))
-}
-
-fn switch(skills: bool, counts: (usize, usize), w: f32) -> El {
-    let half = (w - 8.0) / 2.0;
-    let part = |key: &'static str, name: &str, n: usize, on: bool, to: bool| press_on::<Apportd>(key, name.to_owned(), move |s: &mut Apportd, tx: &mut Tx| {
-        s.rules.skills = to;
-        tx.instant();
-    }).size(half, 44.0).child(row().gap(7.0).items_center().child(static_label(name.to_owned(), if on { black() } else { ink() })).child(static_label(n.to_string(), if on { black().alpha(0.5) } else { dim() })));
-    el().size(w, BAR).radius(26.0).continuous_corners().fill(raised())
-        .child(el().key("rules_thumb").size(half, 44.0).radius(22.0).continuous_corners().fill(ink()).absolute(4.0, 4.0).offset(if skills { half } else { 0.0 }, 0.0).offset_motion(Spring::new(0.18, 0.0)))
-        .child(part("rules_rules", "Rules", counts.0, !skills, false).absolute(4.0, 4.0))
-        .child(part("rules_skills", "Skills", counts.1, skills, true).absolute(4.0 + half, 4.0))
+        .child(col().w(w).px(16.0).py(13.0).gap(3.0)
+            .child(static_label(d.name.clone(), ink()).font(TextStyle::new(16.0, 600.0).lh(22.0)).w(in_w).truncate())
+            .children((!d.gist().is_empty()).then(|| text(d.gist().to_owned()).font(TextStyle::new(14.5, 500.0).lh(20.0)).color(ink().alpha(0.66)).w(in_w).wrap().max_lines(2))))
 }
 
 fn list_view(s: &Apportd, w: f32, h: f32) -> El {
     let r = &s.rules;
-    let head = bar("Rules and skills", w, vec![tool("rules_find", "Search", &IC_SEARCH, |s, tx| s.rules.open(Page::Search, tx))], BAR);
+    let head = bar("Rules and skills", w, Vec::new(), 0.0);
     if r.docs.is_empty() { return pages(head, wait(r, None, w), None, w, h); }
     let items = Rc::new(r.items());
     let n = items.len();
@@ -274,24 +304,40 @@ fn list_view(s: &Apportd, w: f32, h: f32) -> El {
         let r = &s.rules;
         let Some(item) = i.checked_sub(1).and_then(|i| items.get(i)) else { return col().w(w).children(stale(r, w)) };
         let e = match item {
+            Item::Say => say(r, w),
             Item::Review(id) | Item::Asked(id) => r.change(id).map_or_else(el, |c| change_card(c, w, c.state == "waiting")),
             Item::Drafts => line_row("rules_drafts", format!("{} changed by you, not committed", count_words(r.drafts.len(), "file")), None, Page::Commit, w),
             Item::Recent => line_row("rules_recent", "Earlier changes".into(), None, Page::Recent, w),
-            Item::Switch => { let skills = r.docs.iter().filter(|d| d.kind == Kind::Skill).count(); switch(r.skills, (r.docs.len() - skills, skills), w) }
-            Item::Head(name, n, open) => {
-                let key = format!("{} {name}", r.skills);
-                press_on::<Apportd>(format!("group:{key}"), name.clone(), move |s: &mut Apportd, tx: &mut Tx| {
-                    if !s.rules.turned.remove(&key) { s.rules.turned.insert(key.clone()); }
-                    tx.instant();
-                }).size(w, 48.0).px(8.0).justify_between()
-                    .child(static_label(name.clone(), ink()))
-                    .child(row().gap(10.0).items_center().child(small(n.to_string(), dim())).child(icon(if *open { &icons::UP } else { &icons::DOWN }, 14.0).color(dim())))
+            Item::Find => col().pt(6.0).child(find_line(w)),
+            Item::Groups(skills) => {
+                let (groups, skills) = (r.groups(*skills), *skills);
+                if groups.is_empty() { return el(); }
+                let (name, what) = if skills { ("Skills", "Know-how an agent takes up when the work calls for it") } else { ("Rules", "What every agent has to keep to, all the time") };
+                col().w(w).pt(16.0).gap(10.0)
+                    .child(col().px(4.0).gap(1.0).child(text(name).font(TextStyle::new(20.0, 700.0).lh(26.0)).color(ink())).child(text(what).font(soft()).color(dim()).w(w - 8.0).wrap()))
+                    .child(lines(&groups, w, |name| Page::Group { skills, name: name.to_owned(), by: String::new() }))
             }
-            Item::Doc(id) => r.doc(id).map_or_else(el, |d| doc_row(d, w)),
             Item::Bell => bell_card(r.bell.state, w),
             Item::Space(h) => el().size(w, *h),
         };
         col().w(w).pb(8.0).child(e)
+    });
+    pages(head, content, None, w, h)
+}
+
+/// One group: what it holds, or the apps that bring it.
+fn group_view(s: &Apportd, skills: bool, name: &str, by: &str, w: f32, h: f32) -> El {
+    let r = &s.rules;
+    let head = bar(if by.is_empty() { name } else { by }, w, Vec::new(), 0.0);
+    let (apps, docs) = r.within(skills, name, by);
+    if apps.is_empty() && docs.is_empty() { return pages(head, col().child(centred(body("Nothing is in here any more", dim()), w).pt(90.0)), None, w, h); }
+    if !apps.is_empty() {
+        let page = |app: &str| Page::Group { skills, name: name.to_owned(), by: app.to_owned() };
+        return pages(head, col().key("rules_group").scroll(ScrollSpec::default()).child(col().key("rows").w(w).pb(24.0).child(lines(&apps, w, page))), None, w, h);
+    }
+    let ids: Vec<String> = docs.iter().map(|d| d.id.clone()).collect();
+    let content = long(if by.is_empty() { "rules_group" } else { "rules_by" }, w, ids.len() + 1, 86.0, move |s: &Apportd, i| {
+        ids.get(i).map_or_else(|| el().size(w, 16.0), |id| s.rules.doc(id).map_or_else(el, |d| col().w(w).pb(8.0).child(doc_row(d, w))))
     });
     pages(head, content, None, w, h)
 }
@@ -307,7 +353,8 @@ fn recent_view(s: &Apportd, w: f32, h: f32) -> El {
         col().w(w).pb(8.0).child(surface(go(format!("change:{}", c.id), c.title.clone(), Page::Review(c.id.clone())), card()).w(w).radius(20.0)
             .child(col().w(w).px(16.0).py(13.0).gap(3.0)
                 .child(static_label(c.title.clone(), ink()).w(in_w).wrap())
-                .child(text(format!("{who}, {}  ·  +{} −{}", ago(&c.at), c.plus, c.minus)).font(soft()).color(dim()).w(in_w).truncate())
+                .children((!c.says.is_empty()).then(|| text(c.says.clone()).font(soft()).color(ink().alpha(0.72)).w(in_w).wrap()))
+                .child(text(format!("{who}, {}", ago(&c.at))).font(soft()).color(dim()).w(in_w).truncate())
                 .children((c.state != "applied").then(|| text(outcome(c, &[])).font(soft()).color(if c.state == "stopped" { orange() } else { dim() }).w(in_w).wrap()))))
     });
     pages(head, content, None, w, h)
@@ -443,7 +490,7 @@ fn text_head(s: &Rules, d: &Doc, path: &str, w: f32) -> El {
     let small_go = |key: &'static str, name: String, page: Page, w: f32| surface(go(key, name.clone(), page), raised()).size(w, 44.0).radius(16.0).child(static_label(name, ink()));
     let mut c = col().w(w).pb(14.0).gap(12.0).children(stale(s, w));
     if path == d.main {
-        c = c.child(facts(d, w));
+        c = c.children((!d.says.is_empty()).then(|| text(d.says.clone()).font(TextStyle::new(18.0, 600.0).lh(25.0)).color(ink()).w(w).wrap())).child(facts(d, w));
         let history = Page::Versions { doc: d.id.clone(), path: path.to_owned() };
         c = c.child(if d.count > 1 {
             row().gap(GAP).child(small_go("rules_files", format!("{} files", d.count), Page::Files(d.id.clone()), half)).child(small_go("rules_versions", "Earlier versions".into(), history, half))
@@ -667,7 +714,8 @@ fn review_head(s: &Rules, d: &Detail, c: &Change, w: f32) -> El {
     let line = |t: String| text(t).font(soft()).color(dim()).w(w - 8.0).wrap();
     let place: Vec<String> = ["omace", "acephos"].iter().filter(|h| d.files.iter().any(|f| f.place.iter().any(|p| p == *h))).map(|h| (*h).to_owned()).collect();
     let mut e = col().w(w).px(4.0).gap(9.0).children(stale(s, w - 8.0))
-        .child(text(c.title.clone()).font(TextStyle::new(24.0, 700.0).lh(30.0)).color(ink()).w(w - 8.0).wrap());
+        .children((!c.says.is_empty()).then(|| section(c.title.clone()).w(w - 8.0).wrap()))
+        .child(text(c.gist().to_owned()).font(TextStyle::new(24.0, 700.0).lh(30.0)).color(ink()).w(w - 8.0).wrap());
     if !c.why.is_empty() { e = e.child(say(c.why.clone())); }
     if c.state == "waiting" && !c.own {
         e = e.child(line(format!("For {}  ·  {}", joined(&place), ago(&c.at))));
@@ -905,7 +953,7 @@ fn search_view(s: &Apportd, w: f32, h: f32) -> El {
     let words = r.field.text.trim().to_lowercase();
     if words.is_empty() { return pages(head, col(), None, w, h); }
     // Names are here already; the texts follow from omace.
-    let names: Vec<String> = r.docs.iter().filter(|d| d.name.to_lowercase().contains(&words) || d.about.to_lowercase().contains(&words)).map(|d| d.id.clone()).collect();
+    let names: Vec<String> = r.docs.iter().filter(|d| d.name.to_lowercase().contains(&words) || d.about.to_lowercase().contains(&words) || d.says.to_lowercase().contains(&words)).map(|d| d.id.clone()).collect();
     let hits = if r.found.is_empty() { Rc::default() } else { r.hits.clone() };
     let texts: Vec<usize> = hits.iter().enumerate().filter(|h| h.1.line > 0).map(|h| h.0).collect();
     if names.is_empty() && texts.is_empty() {
@@ -937,6 +985,7 @@ pub fn view(s: &Apportd, w: f32, h: f32, kb: f32) -> (&'static str, El) {
     let h = h - (kb - EDGE * 0.25).max(0.0);
     match s.rules.page() {
         Page::List => ("rules", list_view(s, w, h)),
+        Page::Group { skills, name, by } => (if by.is_empty() { "rules_group" } else { "rules_by" }, group_view(s, *skills, name, by, w, h)),
         Page::Recent => ("rules_recent", recent_view(s, w, h)),
         Page::Text { doc, path } => ("rules_text", text_view(s, doc, path, w, h)),
         Page::Files(doc) => ("rules_files", files_view(s, doc, w, h)),
@@ -954,6 +1003,21 @@ pub fn view(s: &Apportd, w: f32, h: f32, kb: f32) -> (&'static str, El) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rules_and_skills_come_by_what_they_are_for() {
+        let doc = |kind: &str, name: &str, purpose: Option<&str>, by: &str| super::super::doc(&json!({"id": format!("{kind}:{name}"), "kind": kind, "name": name, "for": purpose, "by": by, "edit": by == "us", "about": "About it."})).unwrap();
+        let mut r = Rules { docs: vec![doc("skill", "pdf", None, "Claude"), doc("rule", "Blood", Some("When something is built"), "us"), doc("lock", "Locks", None, "us"), doc("rule", "Tides", Some("At sea"), "us"), doc("rule", "Answers", Some("How agents answer you"), "us")], ..Rules::default() };
+        let names = |r: &Rules, skills| r.groups(skills).iter().map(|g| g.0.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&r, false), ["How agents answer you", "When something is built", "Limits for agents", "At sea"]);
+        assert_eq!((names(&r, true), r.docs[0].gist()), (vec![ELSEWHERE.to_owned()], "About it."));
+        // Many from several apps open by app first.
+        assert_eq!((r.within(true, ELSEWHERE, "").0.len(), r.within(true, ELSEWHERE, "").1.len()), (0, 1));
+        for i in 0..20 { r.docs.push(doc("skill", &format!("s{i}"), None, if i < 15 { "pstack" } else { "Codex" })); }
+        let (apps, docs) = r.within(true, ELSEWHERE, "");
+        assert_eq!((apps.iter().map(|a| (a.0.as_str(), a.1.len())).collect::<Vec<_>>(), docs.len()), (vec![("pstack", 15), ("Codex", 5), ("Claude", 1)], 0));
+        assert_eq!(r.within(true, ELSEWHERE, "Codex").1.len(), 5);
+    }
 
     #[test]
     fn a_heading_is_found_by_its_link() { assert_eq!((anchor("Go on, `then` stop"), anchor("click_ui")), ("go-on-then-stop".into(), "click_ui".into())); }

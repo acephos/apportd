@@ -60,7 +60,7 @@ top = {top!r}
 if os.path.exists(top + "/rules.dead"): sys.exit(1)
 assert sys.argv[1] == "app"
 print(json.dumps({{"docs": json.load(open(top + "/docs"))}}))
-def changes(k): print(json.dumps({{"changes": [{{"id": f"c{{k}}", "version": "v1", "state": "waiting", "title": "T", "why": "secret"}}, {{"id": "c0", "state": "applied"}}]}}))
+def changes(k): print(json.dumps({{"changes": [{{"id": f"c{{k}}", "version": "v1", "state": "waiting", "title": "t", "says": "T", "why": "secret"}}, {{"id": "c0", "state": "applied"}}]}}))
 changes(1); k = 0
 for l in sys.stdin:
     r = json.loads(l); k += 1; open(top + "/rules.log", "a").write(l)
@@ -316,7 +316,7 @@ def gaming_walls_leave_the_normal_one_alone():
 def what_happened_goes_to_whoever_asks_for_it():
     now = int(time.time()); old = Phone(hello="N"); n = Phone(hello="N 2"); n.hears("N "); assert n.hears("F ") == "F []"
     notice(now - 30, "3", title="an install"); notice(now - 60, "1", tell=True, at=1, computer="omace", title="A new key \x1b was added", text="line\n" * 200); notice(now - 9 * 86400, "2", tell=True, title="old"); f = json.loads(n.hears("F ")[2:])
-    assert len(f) == 1 and f[0]["title"].startswith("omace: A new key") and f[0]["id"] == f"guard-{now - 60}-1" and len(f[0]["text"]) == 401, f
+    assert len(f) == 1 and f[0]["title"].startswith("A new key") and f[0]["id"] == f"guard-{now - 60}-1" and len(f[0]["text"]) == 401, f
     p = Phone(); p.say("M c-1 go", "M c-2 home"); f = json.loads(n.hears("F ")[2:]); assert f[0]["text"] == 'Windows did not "start"' and f[1]["id"].startswith("guard-"), f
     old.silent("F "); assert json.loads(Phone(hello="N 2").hears("F ")[2:]) == f, "a late one hears something else"; p.say("M c-3 go"); f = json.loads(n.hears("F ")[2:]); assert len(f) == 1, f; p.say("M c-4 cancel")
     os.remove(f"{guard}/{now - 60}-1.json"); assert n.hears("F ") == "F []"

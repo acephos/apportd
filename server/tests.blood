@@ -239,7 +239,7 @@ test "a notice's name says when it was" {
 
 test "a notice's words are cut and quoted" {
     let long = "x".repeat(90)
-    assert guard_note("5-1.json", 5, "{\"tell\":true,\"computer\":\"omace\",\"title\":\"$long\",\"text\":\"a\\nb\"}").contains("\"omace: ${long[0..80]}…\"")
+    assert guard_note("5-1.json", 5, "{\"tell\":true,\"computer\":\"omace\",\"title\":\"$long\",\"text\":\"a\\nb\"}").contains("\"${long[0..80]}…\"")
     assert guard_note("5-1.json", 5, "{\"tell\":true,\"text\":\"a\"}") == ""
     assert guard_note("5-1.json", 5, "{\"title\":\"a\"}") == ""
     assert guard_note("5-1.json", 5, "[") == ""

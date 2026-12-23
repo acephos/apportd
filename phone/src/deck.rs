@@ -278,8 +278,9 @@ pub fn home_view(s: &Apportd, w: f32, h: f32) -> El {
         ));
 
     let go = |route: Route| move |s: &mut Apportd, tx: &mut Tx| { s.route = route; tx.instant(); };
+    let needs = s.deck.sys.snap.as_ref().is_some_and(|snap| machines::needs(&snap.machines).0 > 0);
     let more = row().w(w).h(pad_h).gap(pad_gap)
-        .child(deck_pad("pad_machines", "Machines", system::pad_words(s, Route::Machines), &system::IC_MACHINES, card(), ink(), pad_w, pad_h, go(Route::Machines)))
+        .child(deck_pad("pad_machines", "Machines", system::pad_words(s, Route::Machines), &system::IC_MACHINES, if needs { orange() } else { card() }, if needs { black() } else { ink() }, pad_w, pad_h, go(Route::Machines)))
         .child(deck_pad("pad_controls", "Controls", system::pad_words(s, Route::Controls), &system::IC_CONTROLS, card(), ink(), pad_w, pad_h, go(Route::Controls)));
     let last = row().w(w).h(pad_h).gap(pad_gap)
         .child(deck_pad("pad_jobs", "Jobs", system::pad_words(s, Route::Jobs), &system::IC_JOBS, card(), ink(), pad_w, pad_h, go(Route::Jobs)))
