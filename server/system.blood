@@ -46,7 +46,7 @@ struct System {
 fn control(who: str, what: str, value: str) -> Option<Wish> {
     if who != "omace" && who != "acephos" && who != "both" { return .None }
     let on_off = value == "on" || value == "off"
-    let n = if value.len() <= 3 { number(value) ?? 999 } else { 999 }
+    let n = if value.len() <= 3 { lane.number(value) ?? 999 } else { 999 }
     let fits = if what == "volume" || what == "fans" { n <= 100 }
         else if what == "brightness" { n >= 1 && n <= 100 }
         else if what == "mute" || what == "screen" { on_off }
@@ -121,7 +121,7 @@ fn is_name(id: str) -> bool {
     let b: [u8] = id
     for i in 0..b.len() {
         let c = b[i]
-        if !(digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_' || c == '.') { return false }
+        if !(lane.digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_' || c == '.') { return false }
     }
     b.len() > 0 && b[0] != '-'
 }
@@ -199,7 +199,7 @@ fn put_machine(mut out: std.bytes.Bytes, m: std.json.Cursor, changes: Vec<Change
                 let asked = ""
                 for c in changes {
                     if !c.failed && (c.at >= began || c.waiting > 0) && (c.set.who == "both" || c.set.who == name) && s.key_eq(c.set.what) {
-                        asked = if number(c.set.value) is .Some(_) { c.set.value.clone() } else { quoted(c.set.value) }
+                        asked = if lane.number(c.set.value) is .Some(_) { c.set.value.clone() } else { lane.quoted(c.set.value) }
                     }
                 }
                 if asked.is_empty() { out.push_bytes(s.value.raw()?) } else { out.push_str(asked) }
@@ -224,7 +224,7 @@ fn put_jobs(mut out: std.bytes.Bytes, list: std.json.Cursor, skip: u64) fails { 
         while job.next_field()? is .Some(f) {
             if f.key_eq("project") { continue }
             put_key(mut out, f)
-            if f.key_eq("cmd") && f.value.kind()? is .Str { quote(mut out, short(f.value.as_str()?, 160)) } else { out.push_bytes(f.value.raw()?) }
+            if f.key_eq("cmd") && f.value.kind()? is .Str { lane.quote(mut out, short(f.value.as_str()?, 160)) } else { out.push_bytes(f.value.raw()?) }
         }
         out.push_byte('}')
     }
@@ -263,7 +263,7 @@ fn tail(all: [u8]) -> str {
     if !clean.is_empty() && clean.view_of()[clean.len() - 1] != '\n' { clean.push_byte('\n') }
     let lines: Vec<std.bytes.Bytes> = []
     let at: u64 = 0
-    while next_line(clean, mut at) is .Some(l) {
+    while lane.next_line(clean, mut at) is .Some(l) {
         let end = l.len()
         while end > 0 && l[end - 1] == '\r' { end -= 1 }
         let from = end
@@ -286,15 +286,15 @@ fn tail(all: [u8]) -> str {
 // What the server does with it
 
 /// One line from a phone. Nothing happens when it is not a system verb.
-fn Server.system_line(mut s: Server, i: u64, line: str) needs { C } {
+fn Server.system_line(mut s: Server, i: u64, line: str) needs { lane.C } {
     let w: Vec<str> = []
     for one in line.split(" ") { if !one.is_empty() { w.push(one.clone()) } }
     if w.len() == 2 && w[0] == "W" {
-        if w[1] == "0" { s.conns[i].system = 0; return }
+        if w[1] == "0" { s.port.conns[i].more.system = 0; return }
         if w[1] != "1" && w[1] != "2" { return }
         // What was last read shows at once; a fresh state is on its way.
-        if s.conns[i].system == 0 && s.last_state(LAST) is .Some(state) { s.conns[i].say("D $state", s.now) }
-        s.conns[i].system = if w[1] == "2" { 2 } else { 1 }
+        if s.port.conns[i].more.system == 0 && s.last_state(LAST) is .Some(state) { s.port.conns[i].say("D $state", s.now) }
+        s.port.conns[i].more.system = if w[1] == "2" { 2 } else { 1 }
         s.system.fresh = true
         s.open_controls()
     } else if w.len() == 4 && w[0] == "C" {
@@ -302,19 +302,19 @@ fn Server.system_line(mut s: Server, i: u64, line: str) needs { C } {
     } else if w.len() == 2 && w[0] == "X" {
         if s.system.knows(w[1], true) && !s.system.stops.contains(w[1]) { s.system.stops.push(w[1].clone()) }
     } else if w.len() == 2 && w[0] == "G" && s.system.knows(w[1], false) {
-        let conn = s.conns[i].id
+        let conn = s.port.conns[i].id
         s.system.logs.retain { l => l.conn != conn }
         s.system.logs.push(Wanted { conn, id: w[1].clone() })
     }
 }
 
 /// Hands a change to `duo controls` at once.
-fn Server.change(mut s: Server, set: Wish) needs { C } {
+fn Server.change(mut s: Server, set: Wish) needs { lane.C } {
     let line = "${set.who} ${set.what} ${set.value}\n"
     let lost: Vec<Wish> = []
     for again in 0..2u64 {
         s.open_controls()
-        if s.tell(s.system.controls, line) { s.system.note(set, s.now); break }
+        if s.kids.tell(s.system.controls, line) { s.system.note(set, s.now); break }
         for l in s.system.give_up(s.now) { lost.push(l.clone()) }
         s.close_controls()
         if again == 1 { lost.push(set.clone()) }
@@ -322,28 +322,28 @@ fn Server.change(mut s: Server, set: Wish) needs { C } {
     s.failed(lost)
 }
 
-fn Server.failed(mut s: Server, lost: Vec<Wish>) needs { C } {
+fn Server.failed(mut s: Server, lost: Vec<Wish>) needs { lane.C } {
     for l in lost { s.say_watchers("R ${l.who} ${l.what} no") }
     if !lost.is_empty() { s.system.fresh = true }
 }
 
-fn Server.open_controls(mut s: Server) needs { C } {
+fn Server.open_controls(mut s: Server) needs { lane.C } {
     if s.system.controls != 0 { return }
-    s.system.controls = s.run(["duo", "controls"], .Controls, NEVER)
+    s.system.controls = s.run(["duo", "controls"], .Controls, lane.NEVER)
     s.system.opened = s.now
 }
 
 /// `duo controls` stops when its input closes.
-fn Server.close_controls(mut s: Server) needs { C } {
-    s.leave(s.system.controls)
+fn Server.close_controls(mut s: Server) needs { lane.C } {
+    s.kids.leave(s.system.controls, s.now)
     s.system.controls = 0
 }
 
 /// It ended by itself. What it still had to do is asked once more of a new one, except a media press, which may have
 /// been made: a second one would undo it. One that ends at once is broken.
-fn Server.controls_ended(mut s: Server) needs { C } {
+fn Server.controls_ended(mut s: Server) needs { lane.C } {
     s.system.controls = 0
-    let works = s.now - s.system.opened > 2 * SECOND
+    let works = s.now - s.system.opened > 2 * lane.SECOND
     if works && s.watched() > 0 { s.open_controls() }
     let again: Vec<Wish> = []
     let lost: Vec<Wish> = []
@@ -353,7 +353,7 @@ fn Server.controls_ended(mut s: Server) needs { C } {
 }
 
 /// `WHO WHAT ok|no` from `duo controls`.
-fn Server.controls_said(mut s: Server, line: str) needs { C } {
+fn Server.controls_said(mut s: Server, line: str) needs { lane.C } {
     let w = line.split(" ")
     if w.len() < 3 { return }
     let ok = w[2] == "ok"
@@ -363,15 +363,16 @@ fn Server.controls_said(mut s: Server, line: str) needs { C } {
     }
 }
 
-/// 0 while nobody has a system page open, 2 when somebody wants every reading.
+/// 0 while nobody looks at a system page, 2 when somebody wants every reading. A page may stay open in an app that has
+/// left the screen; the state comes again as soon as that is back.
 fn Server.watched(s: Server) -> u8 {
     let most: u8 = 0
-    for c in s.conns { if !c.over && c.system > most { most = c.system } }
+    for c in s.port.conns { if !c.over && c.more.system > most && c.lane.looked_at(s.now) { most = c.more.system } }
     most
 }
 
-fn Server.say_watchers(mut s: Server, line: str) needs { C } {
-    for c in mut s.conns { if c.system > 0 { c.say(line, s.now) } }
+fn Server.say_watchers(mut s: Server, line: str) needs { lane.C } {
+    for c in mut s.port.conns { if c.more.system > 0 { c.say(line, s.now) } }
 }
 
 /// The last state if it is young enough, with the changes made since.
@@ -382,24 +383,24 @@ fn Server.last_state(s: Server, age: i64) -> Option<str> {
 }
 
 /// Starts what is next when nothing runs. Gives when to look again.
-fn Server.tend_system(mut s: Server) -> i64 needs { C } {
-    if s.system.busy { return NEVER }
+fn Server.tend_system(mut s: Server) -> i64 needs { lane.C } {
+    if s.system.busy { return lane.NEVER }
     if !s.system.stops.is_empty() {
         let id = s.system.stops.pop() ?? ""
         s.system.busy = true
-        s.run_for(["duo", "stop", id.clone()], .Stop, 15 * SECOND, id, 0, false)
-        return NEVER
+        s.run_for(["duo", "stop", id.clone()], About { job: .Stop, id }, 15 * lane.SECOND)
+        return lane.NEVER
     }
     if !s.system.logs.is_empty() {
         let l = s.system.logs.pop() ?? Wanted { conn: 0, id: "" }
         s.system.busy = true
-        s.run_for(["duo", "log", l.id.clone()], .Log, 8 * SECOND, l.id, l.conn, false)
-        return NEVER
+        s.run_for(["duo", "log", l.id.clone()], About { job: .Log, id: l.id, conn: l.conn }, 8 * lane.SECOND)
+        return lane.NEVER
     }
     let watched = s.watched()
     let warm = s.system.warm
     s.system.warm = false
-    if watched == 0 && warm { s.read_state(true); return NEVER }
+    if watched == 0 && warm { s.read_state(true); return lane.NEVER }
     if watched > 0 {
         s.system.seen = s.now
         let due = s.system.asked + if watched == 2 { EVERY_FULL } else { EVERY }
@@ -407,43 +408,42 @@ fn Server.tend_system(mut s: Server) -> i64 needs { C } {
         if due > s.now { return due }
         s.system.fresh = false
         s.read_state(watched == 2)
-        return NEVER
+        return lane.NEVER
     }
     if s.system.controls != 0 {
         let until = s.system.seen + LINGER
         if until > s.now { return until }
         s.close_controls()
     }
-    NEVER
+    lane.NEVER
 }
 
-fn Server.read_state(mut s: Server, full: bool) needs { C } {
+fn Server.read_state(mut s: Server, full: bool) needs { lane.C } {
     s.system.asked = s.now
     s.system.busy = true
     s.ask_state(full)
 }
 
-fn Server.ask_state(mut s: Server, full: bool) needs { C } {
+fn Server.ask_state(mut s: Server, full: bool) needs { lane.C } {
     let words: Vec<str> = ["duo", "status", "--json"]
     if full { words.push("--full") }
-    s.run_for(words, .State, 20 * SECOND, "", 0, full)
+    s.run_for(words, About { job: .State, full }, 20 * lane.SECOND)
     ()
 }
 
-fn Server.state_read(mut s: Server, k: Kid, ok: bool) needs { C } {
-    let state = if ok { k.got.to_str() ?? "" } else { "" }
+fn Server.state_read(mut s: Server, full: bool, state: str) needs { lane.C } {
     let line = try {
         let jobs = job_ids(state)?
         s.system.forget(s.system.asked, s.now)
-        let line = shown(state, k.full, s.system.changes, s.system.asked)?
+        let line = shown(state, full, s.system.changes, s.system.asked)?
         s.system.jobs = jobs
         line
     } catch { _ => "" }
     if line.is_empty() {
-        if k.full { s.ask_state(false); return } // an older duo doesn't know `--full`
+        if full { s.ask_state(false); return } // an older duo doesn't know `--full`
         s.say_watchers("E duo didn't answer")
     } else {
-        s.say_watchers("D $line")
+        for c in mut s.port.conns { if c.more.system > 0 && c.lane.looked_at(s.now) { c.say("D $line", s.now) } }
         s.system.last = line
         s.system.last_at = s.system.asked
     }

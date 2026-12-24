@@ -1,5 +1,5 @@
 //! What the Rules pages say and hear: a line of their own to `apportd-server`, so a long text
-//! holds up nothing else. `daemon/src/rules.rs` has the other end.
+//! holds up nothing else. `server/rules.blood` has the other end.
 
 use lane::{Event, Plan};
 use rune::Waker;

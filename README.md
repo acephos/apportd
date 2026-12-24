@@ -21,7 +21,6 @@ It is one native app built with [Rune](https://github.com/acephos/rune). Each mi
 ```
 phone/    the Android app (apportd-phone)
 server/   apportd-server, which runs on the computer, in Blood
-daemon/   the same server in Rust, the one before it, kept to fall back on
 ```
 
 `apportd-server` listens on the computer's Tailscale address and on loopback, port 7668. The phone keeps one line to it, over TCP and UDP, that a lost packet doesn't stall (`lane` in the doomscroller repo): `L <look>` switches the wall, and the server answers with the current look and `V <versionCode>` of the APK it serves. `GET /apportd.apk` downloads that APK, from an offset with `Range: bytes=N-`, and `GET /apportd.json` gives its versionCode, size and SHA-256.
@@ -32,7 +31,7 @@ The system pages add fixed verbs; anything else is ignored:
 
 | Phone sends | Server does | Server answers |
 | --- | --- | --- |
-| `W 1` / `W 2` / `W 0` | starts reporting while a page is open, with every reading, or stops | the last `D <json>` at once, then a new one every 2 s (3 s with every reading), or `E <why>` |
+| `W 1` / `W 2` / `W 0` | starts reporting while a page is open, with every reading, or stops | the last `D <json>` at once, then a new one every 2 s (3 s with every reading) while the app is on the screen, or `E <why>` |
 | `C <who> <what> <value>` | A change, made at once through an open `duo controls`: who is `omace`, `acephos` or `both`; what is `volume` or `fans` 0-100, `brightness` 1-100, `mute` or `screen` on/off, `laptop-screen` on/off (acephos only), or `media` play-pause/next/previous | `R <who> <what> ok\|no`, for the newest value of a control |
 | `X <id>` | `duo stop` on a running or waiting job | `K <id> ok\|no` |
 | `G <id>` | `duo log`, without colours, last 80 lines | `O {"id","log"}` |
@@ -77,7 +76,7 @@ git clone -b doom https://github.com/acephos/rune rune-doom
 
 The doomscroller repo's `deploy/rune.sh` checks Rune out at the commit Doom is built with.
 
-- **Server:** `cd server && ./build.sh` tests and builds it with [Blood](https://github.com/anomalyco/blood) (with `duo`: `duo run -m 2 --get apportd-server -- ./build.sh`), then run `./apportd-server`; `daemon/apportd.service` is a systemd user unit for it. `APPORTD_BIND` overrides the address it listens on. `server/try.py` tries it, or the Rust one, in a private network with a made-up `duo`, Tailscale, rules and gaming programs and wall; `server/try.py ./apportd-server bench` times it.
+- **Server:** `server/build.sh` tests and builds it with [Blood](https://github.com/anomalyco/blood) (with `duo`: `duo run -m 2 --get server/apportd-server -- server/build.sh`), then run `server/apportd-server`; `server/apportd.service` is a systemd user unit for it. Connections, the line to the phone and the programs it runs are the parts it shares with Doomscroller's server, `lane/blood/` in the doomscroller repo. `APPORTD_BIND` overrides the address it listens on. `server/try.py` tries it in a private network with a made-up `duo`, Tailscale, rules and gaming programs and wall; `server/try.py ./apportd-server bench` times it.
 - **Phone:** `phone/build.sh` builds the APK, signs it, and puts it where the server serves it. With `duo` installed the Rust library compiles through `duo run` and comes back to `phone/out/`; packaging and signing stay on the computer that has the key. `APPORTD_SERVE=folder` puts the APK somewhere else, for tests. Without `duo` it compiles locally, and `PREBUILT_SO=path` skips the compile.
 
 ## Adding a mini-app

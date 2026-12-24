@@ -26,7 +26,7 @@ struct Rules {
     kid: u64 = 0
     start_at: i64 = 0
     began: i64 = 0
-    wait: i64 = SECOND
+    wait: i64 = lane.SECOND
     n: u64 = 0
     asked: Vec<Asked> = []
     decided: Vec<Decided> = []
@@ -103,13 +103,13 @@ fn among(status: str, ip: str) -> bool {
 
 /// Whether this is the owner's own program `name`, whatever way leads to it. Their home comes from the system's
 /// list of users: a test may say it is elsewhere.
-fn is_real(program: str, home: str, name: str) -> bool needs { C } {
-    let it = real(program)
-    if it.is_empty() || it == real("$home/.local/bin/$name") { return true }
-    let me = "${C.uid()}"
-    for line in (slurp("/etc/passwd") ?? "").split("\n") {
+fn is_real(program: str, home: str, name: str) -> bool needs { lane.C } {
+    let it = lane.real(program)
+    if it.is_empty() || it == lane.real("$home/.local/bin/$name") { return true }
+    let me = "${lane.C.uid()}"
+    for line in (lane.slurp("/etc/passwd") ?? "").split("\n") {
         let u = line.split(":")
-        if u.len() > 5 && u[2] == me && it == real("${u[5]}/.local/bin/$name") { return true }
+        if u.len() > 5 && u[2] == me && it == lane.real("${u[5]}/.local/bin/$name") { return true }
     }
     false
 }
@@ -117,55 +117,53 @@ fn is_real(program: str, home: str, name: str) -> bool needs { C } {
 // What the server does with it
 
 /// Keeps `rules app` open for as long as the server runs. Gives when to look again.
-fn Server.tend_rules(mut s: Server) -> i64 needs { C } {
-    if s.rules.kid != 0 { return NEVER }
+fn Server.tend_rules(mut s: Server) -> i64 needs { lane.C } {
+    if s.rules.kid != 0 { return lane.NEVER }
     if s.rules.start_at > s.now { return s.rules.start_at }
     s.rules.began = s.now
-    s.rules.kid = s.run([s.rules.program.clone(), "app"], .Rules, NEVER)
+    s.rules.kid = s.run([s.rules.program.clone(), "app"], .Rules, lane.NEVER)
     if s.rules.kid == 0 {
-        log("${s.rules.program} did not start")
+        lane.log("${s.rules.program} did not start")
         s.rules_ended()
         return s.rules.start_at
     }
-    NEVER
+    lane.NEVER
 }
 
-fn Server.rules_ended(mut s: Server) needs { C } {
+fn Server.rules_ended(mut s: Server) needs { lane.C } {
     s.rules.kid = 0
     let lost = std.mem.take(mut s.rules.asked)
     for a in lost { s.answer(a, refusal(STOPPED)) }
-    for c in mut s.conns { if c.reads { c.say("E $MISSING", s.now) } }
-    s.rules.wait = if s.now - s.rules.began > 60 * SECOND { SECOND } else { std.num.min(s.rules.wait * 2, 60 * SECOND) }
+    for c in mut s.port.conns { if c.more.reads { c.say("E $MISSING", s.now) } }
+    s.rules.wait = if s.now - s.rules.began > 60 * lane.SECOND { lane.SECOND } else { std.num.min(s.rules.wait * 2, 60 * lane.SECOND) }
     s.rules.start_at = s.now + s.rules.wait
 }
 
 /// A phone opened its line for the Rules pages. `has` names the list it kept.
-fn Server.join_rules(mut s: Server, i: u64, has: str) needs { C } {
+fn Server.join_rules(mut s: Server, i: u64, has: str) needs { lane.C } {
     if !s.rules.hash.is_empty() {
-        s.conns[i].say(if s.rules.hash == has { "D $has" } else { "D ${s.rules.hash} ${s.rules.docs}" }, s.now)
+        s.port.conns[i].say(if s.rules.hash == has { "D $has" } else { "D ${s.rules.hash} ${s.rules.docs}" }, s.now)
     }
-    if !s.rules.changes.is_empty() { s.conns[i].say("C ${s.rules.changes}", s.now) }
-    if s.rules.kid == 0 { s.conns[i].say("E $MISSING", s.now) }
-    s.conns[i].reads = true
+    if !s.rules.changes.is_empty() { s.port.conns[i].say("C ${s.rules.changes}", s.now) }
+    if s.rules.kid == 0 { s.port.conns[i].say("E $MISSING", s.now) }
+    s.port.conns[i].more.reads = true
 }
 
 /// Tells a phone what waits for the owner, now and on every change.
-fn Server.await_news(mut s: Server, i: u64) needs { C } {
-    if !s.rules.changes.is_empty() { s.conns[i].say("N ${s.rules.waiting}", s.now) }
-    s.conns[i].waits = true
+fn Server.await_news(mut s: Server, i: u64) needs { lane.C } {
+    if !s.rules.changes.is_empty() { s.port.conns[i].say("N ${s.rules.waiting}", s.now) }
+    s.port.conns[i].more.waits = true
 }
 
 /// `ID {request}` from a phone.
-fn Server.ask_rules(mut s: Server, i: u64, words: str) needs { C } {
-    let .Some((id, request)) = split(words, " ") else { return }
+fn Server.ask_rules(mut s: Server, i: u64, words: str) needs { lane.C } {
+    let .Some((id, request)) = lane.split(words, " ") else { return }
     let .Some(only) = reads_only(request) else { return }
-    let conn = s.conns[i].id
+    let conn = s.port.conns[i].id
     if only || s.rules.pretend { s.pass(conn, id, request, !only); return }
-    if (s.conns[i].from & 255) == 127 { s.say_to(conn, "A $id ${refusal(NOT_YOU)}"); return }
+    if (s.port.conns[i].from & 255) == 127 { s.say_to(conn, "A $id ${refusal(NOT_YOU)}"); return }
     // Tailscale is asked who this is; everything else goes on meanwhile.
-    let kid = s.run_for(["tailscale", "status", "--json"], .Knowing, 3 * SECOND, id, conn, false)
-    if kid == 0 { s.say_to(conn, "A $id ${refusal(UNSURE)}"); return }
-    for k in mut s.kids { if k.number == kid { k.words = request.clone() } }
+    if s.run_for(["tailscale", "status", "--json"], About { job: .Knowing, id: id.clone(), conn, words: request }, 3 * lane.SECOND) == 0 { s.say_to(conn, "A $id ${refusal(UNSURE)}") }
 }
 
 fn is_object(s: str) -> bool { try { std.json.Value.parse(s)?.is_object() } catch { _ => false } }
@@ -173,10 +171,9 @@ fn is_object(s: str) -> bool { try { std.json.Value.parse(s)?.is_object() } catc
 @derive(Copy, Eq) enum Who { Owner, Other, Unsure, Gone }
 
 /// Tailscale has said who is there.
-fn Server.known(mut s: Server, k: Kid, ok: bool) needs { C } {
+fn Server.known(mut s: Server, k: About, status: str) needs { lane.C } {
     let from: u32 = 0
-    for c in s.conns { if c.id == k.conn { from = c.from } }
-    let status = if ok { k.got.to_str() ?? "" } else { "" }
+    for c in s.port.conns { if c.id == k.conn { from = c.from } }
     let who = if from == 0 { Who.Gone } // it asks again when it is back
         else if !is_object(status) { Who.Unsure }
         else if among(status, dotted(from)) { Who.Owner } else { Who.Other }
@@ -190,7 +187,7 @@ fn Server.known(mut s: Server, k: Kid, ok: bool) needs { C } {
 }
 
 /// Hands a request on. One asked again after a drop is not done again.
-fn Server.pass(mut s: Server, conn: u64, id: str, request: str, decides: bool) needs { C } {
+fn Server.pass(mut s: Server, conn: u64, id: str, request: str, decides: bool) needs { lane.C } {
     for a in mut s.rules.asked { if a.id == id { a.conn = conn; return } }
     let before: Option<str> = .None
     for d in s.rules.decided { if d.id == id { before = d.answer.clone() } }
@@ -198,7 +195,7 @@ fn Server.pass(mut s: Server, conn: u64, id: str, request: str, decides: bool) n
     if s.rules.kid == 0 { s.say_to(conn, "A $id ${refusal(MISSING)}"); return }
     let hangs = false
     for a in s.rules.asked { if s.now - a.at > HUNG { hangs = true } }
-    if hangs { s.stop(s.rules.kid) }
+    if hangs { s.kids.stop(s.rules.kid) }
     if decides {
         s.rules.decided.retain { d => d.id != id }
         s.rules.decided.push(Decided { id: id.clone() })
@@ -206,17 +203,17 @@ fn Server.pass(mut s: Server, conn: u64, id: str, request: str, decides: bool) n
     }
     s.rules.n += 1
     s.rules.asked.push(Asked { n: s.rules.n, id: id.clone(), conn, at: s.now })
-    s.tell(s.rules.kid, with_number(request, s.rules.n)) // when it has ended, that is seen soon, and answered
+    s.kids.tell(s.rules.kid, with_number(request, s.rules.n)) // when it has ended, that is seen soon, and answered
     ()
 }
 
-fn Server.answer(mut s: Server, to: Asked, words: str) needs { C } {
+fn Server.answer(mut s: Server, to: Asked, words: str) needs { lane.C } {
     for d in mut s.rules.decided { if d.id == to.id { d.answer = .Some(words.clone()) } }
     s.say_to(to.conn, "A ${to.id} $words")
 }
 
 /// One line from `rules app`.
-fn Server.rules_said(mut s: Server, line: str) needs { C } {
+fn Server.rules_said(mut s: Server, line: str) needs { lane.C } {
     try {
         let said = std.json.Cursor.new(line)
         if !(said.kind()? is .Object) { return }
@@ -237,7 +234,7 @@ fn Server.rules_said(mut s: Server, line: str) needs { C } {
                 let new = hash != s.rules.hash
                 if new { s.rules.docs = std.text.from_utf8_slice(words)?; s.rules.hash = hash.clone() }
                 let tells = if new { "D $hash ${s.rules.docs}" } else { "D $hash" } // the short one also says that the program is back
-                for c in mut s.conns { if c.reads { c.say(tells, s.now) } }
+                for c in mut s.port.conns { if c.more.reads { c.say(tells, s.now) } }
             }
         }
         if said.get_field("changes")? is .Some(changes) {
@@ -245,9 +242,9 @@ fn Server.rules_said(mut s: Server, line: str) needs { C } {
                 let first = s.rules.changes.is_empty()
                 s.rules.changes = std.text.from_utf8_slice(changes.raw()?)?
                 let now = waiting(changes)?
-                for c in mut s.conns { if c.reads { c.say("C ${s.rules.changes}", s.now) } }
+                for c in mut s.port.conns { if c.more.reads { c.say("C ${s.rules.changes}", s.now) } }
                 if first || now != s.rules.waiting {
-                    for c in mut s.conns { if c.waits { c.say("N $now", s.now) } }
+                    for c in mut s.port.conns { if c.more.waits { c.say("N $now", s.now) } }
                     s.rules.waiting = now
                 }
             }

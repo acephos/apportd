@@ -21,23 +21,9 @@ struct Notes {
 /// The unix second a notice's name begins with: `<seconds>-<id>.json`.
 fn noted_at(name: str) -> Option<u64> {
     if !name.ends_with(".json") || name.len() > 80 { return .None }
-    let .Some((at, id)) = split(name[0..name.len() - 5], "-") else { return .None }
+    let .Some((at, id)) = lane.split(name[0..name.len() - 5], "-") else { return .None }
     if !is_name(id) { return .None }
-    number(at)
-}
-
-/// The names in what getdents64 wrote.
-fn names(b: [u8]) -> Vec<str> {
-    let out: Vec<str> = []
-    let at: u64 = 0
-    while at + 19 < b.len() {
-        let size = b[at + 16].to_u64() + b[at + 17].to_u64() * 256
-        if size < 20 || at + size > b.len() { break }
-        let end = std.bytes.find_byte(b, at + 19, at + size, 0)
-        out.push(std.text.from_utf8_slice(b[at + 19..end]) ?? "")
-        at += size
-    }
-    out
+    lane.number(at)
 }
 
 /// One notice of the guard. Its words come from outside: they are cut, and only ever shown as plain text.
@@ -47,61 +33,54 @@ fn guard_note(name: str, at: u64, words: str) -> str {
     let tell = c.bool_or("tell", false) catch { _ => false }
     let title = short(word(c, "title"), 80)
     if !tell || title.is_empty() { return "" }
-    "{\"id\":${quoted("guard-${name[0..name.len() - 5]}")},\"kind\":\"guard\",\"title\":${quoted(title)},\"text\":${quoted(short(word(c, "text"), 400))},\"at\":$at}"
+    "{\"id\":${lane.quoted("guard-${name[0..name.len() - 5]}")},\"kind\":\"guard\",\"title\":${lane.quoted(title)},\"text\":${lane.quoted(short(word(c, "text"), 400))},\"at\":$at}"
 }
 
 fn game_note(g: Game) -> str {
     if g.why.is_empty() { return "" }
-    "{\"id\":\"game-${g.since}-${name_of(g.why)}\",\"kind\":\"game\",\"title\":\"Gaming on acephos\",\"text\":${quoted(short(g.why, 400))},\"at\":${g.since}}"
+    "{\"id\":\"game-${g.since}-${name_of(g.why)}\",\"kind\":\"game\",\"title\":\"Gaming on acephos\",\"text\":${lane.quoted(short(g.why, 400))},\"at\":${g.since}}"
 }
 
 // What the server does with it
 
 /// Keeps an ear on the guard's folder. Gives when to look again.
-fn Server.tend_notes(mut s: Server) -> i64 needs { C } {
-    if s.notes.ear >= 0 { return NEVER }
+fn Server.tend_notes(mut s: Server) -> i64 needs { lane.C } {
+    if s.notes.ear >= 0 { return lane.NEVER }
     if s.notes.try_at > s.now { return s.notes.try_at }
-    let ear = C.ear(APART)
-    if C.listen_at(ear, z(s.notes.folder), 0x288) < 0 { // CLOSE_WRITE | MOVED_TO | DELETE
-        C.close(ear)
-        s.notes.try_at = s.now + 600 * SECOND // not there yet
+    let ear = lane.C.ear(lane.APART)
+    if lane.C.listen_at(ear, lane.z(s.notes.folder), 0x288) < 0 { // CLOSE_WRITE | MOVED_TO | DELETE
+        lane.C.close(ear)
+        s.notes.try_at = s.now + 600 * lane.SECOND // not there yet
         return s.notes.try_at
     }
-    C.watch(s.ep, 1, ear, Event { what: IN, fd: ear })
+    lane.C.watch(s.ep, 1, ear, lane.Event { what: lane.IN, fd: ear })
     s.notes.ear = ear
     s.read_guard()
-    NEVER
+    lane.NEVER
 }
 
-fn Server.on_ear(mut s: Server) needs { C } {
+fn Server.on_ear(mut s: Server) needs { lane.C } {
     let buf: [u8; 4096] = [0; 4096]
-    let n = C.read(s.notes.ear, mut buf)
-    while n > 0 { n = C.read(s.notes.ear, mut buf) }
+    let n = lane.C.read(s.notes.ear, mut buf)
+    while n > 0 { n = lane.C.read(s.notes.ear, mut buf) }
     s.read_guard()
     // The folder itself may have been made anew; then the ear hears nothing more.
-    if real(s.notes.folder).is_empty() { C.close(s.notes.ear); s.notes.ear = -1; s.notes.try_at = s.now + SECOND }
+    if lane.real(s.notes.folder).is_empty() { lane.C.close(s.notes.ear); s.notes.ear = -1; s.notes.try_at = s.now + lane.SECOND }
 }
 
-fn Server.read_guard(mut s: Server) needs { C } {
-    let now = unix()
-    let fd = C.open(z(s.notes.folder), READ, 0)
-    if fd < 0 { return }
+fn Server.read_guard(mut s: Server) needs { lane.C } {
+    let now = lane.unix()
+    if lane.real(s.notes.folder).is_empty() { return }
     let found: Vec<Note> = []
-    let buf: [u8; 32768] = [0; 32768]
-    let n = C.list(fd, mut buf)
-    while n > 0 {
-        for name in names(buf[0..n.to_u64()]) {
-            let .Some(at) = noted_at(name) else { continue }
-            if at + RECENTLY < now { continue }
-            let known = false
-            for o in s.notes.guard { if o.name == name { found.push(Note { name: o.name.clone(), at: o.at, words: o.words.clone() }); known = true } }
-            if known { continue }
-            let words = guard_note(name, at, slurp("${s.notes.folder}/$name") ?? "")
-            if !words.is_empty() { found.push(Note { name: name.clone(), at, words }) }
-        }
-        n = C.list(fd, mut buf)
+    for name in lane.names_in(s.notes.folder) {
+        let .Some(at) = noted_at(name) else { continue }
+        if at + RECENTLY < now { continue }
+        let known = false
+        for o in s.notes.guard { if o.name == name { found.push(Note { name: o.name.clone(), at: o.at, words: o.words.clone() }); known = true } }
+        if known { continue }
+        let words = guard_note(name, at, lane.slurp("${s.notes.folder}/$name") ?? "")
+        if !words.is_empty() { found.push(Note { name: name.clone(), at, words }) }
     }
-    C.close(fd)
     found.sort_by { a, b => b.at.cmp(a.at) }
     found.truncate(NOTES)
     s.notes.guard = found
@@ -109,8 +88,8 @@ fn Server.read_guard(mut s: Server) needs { C } {
 }
 
 /// Everything recent goes to whoever waits for it, when it is not what they have.
-fn Server.tell_notes(mut s: Server) needs { C } {
-    let now = unix()
+fn Server.tell_notes(mut s: Server) needs { lane.C } {
+    let now = lane.unix()
     let all = "["
     let add = game_note(s.game)
     if !add.is_empty() { all.push(add) }
@@ -122,5 +101,5 @@ fn Server.tell_notes(mut s: Server) needs { C } {
     all.push("]")
     if all == s.notes.told { return }
     s.notes.told = all
-    for c in mut s.conns { if c.notes { c.say("F ${s.notes.told}", s.now) } }
+    for c in mut s.port.conns { if c.more.notes { c.say("F ${s.notes.told}", s.now) } }
 }

@@ -4,3 +4,4 @@ out/
 .blood/
 server/apportd-server
 __pycache__/
+.work/

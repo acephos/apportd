@@ -213,6 +213,7 @@ def a_line_goes_on_where_it_was():
 @test
 def what_a_phone_does_not_get_comes_again():
     s = random.randrange(1 << 40); u = socket.socket(2, 2); u.bind((PHONE, 0)); u.settimeout(.1)
+    Phone().hears("M ")  # gaming's first word would go out with it
     p = Phone(hello=None); p.say(f"lane {s:x}.1"); p.line(); u.sendto(f"{s:x}.1 0 ?\n".encode(), (OMACE, 7668)); u.recv(4000)
     p.say("#1 P"); seen = []; end = time.monotonic() + .7
     while time.monotonic() < end:
@@ -236,6 +237,15 @@ def the_state_while_a_page_is_open():
     q = Phone(); t = time.monotonic(); q.say("W 2"); q.hears("D "); took = time.monotonic() - t; assert took < .05, took
     until(lambda: json.loads(q.hears("D ")[2:])["full"] is True, 6); p.say("W 0"); q.say("W 0"); time.sleep(.5)
     n = len(lines_of("duo.log")); time.sleep(3.5); assert len(lines_of("duo.log")) == n, "it asks although nobody looks"
+@test
+def an_app_that_left_the_screen_gets_no_state_until_it_is_back():
+    s = random.randrange(1 << 40); u = socket.socket(2, 2); u.bind((PHONE, 0)); here = lambda: u.sendto(f"{s:x}.1 0 ?\n".encode(), (OMACE, 7668))
+    p = Phone(hello=None); p.say(f"lane {s:x}.1"); p.line(); here(); p.say("#1 W 1"); state = lambda wait: next((l for l in iter(lambda: p.line(wait), None) if l.split(" ", 1)[1].startswith("D ")), None)
+    for _ in range(3): here(); assert state(3)
+    time.sleep(8)
+    while p.line(.1): pass
+    n = len(lines_of("duo.log")); assert state(3) is None; assert len(lines_of("duo.log")) == n, "it asks although nobody looks"
+    here(); t = time.monotonic(); assert state(1); took = time.monotonic() - t; assert took < .5, took
 @test
 def controls_are_made_at_once_and_the_state_agrees():
     p = Phone(); p.say("W 1"); p.hears("D "); time.sleep(.3)
@@ -338,8 +348,9 @@ def nonsense_harms_nobody():
     good.say("P"); good.hears("P"); assert run.poll() is None
 @test
 def many_phones():
-    ps = [Phone() for _ in range(60)]; [p.hears("V ") for p in ps]; ps[0].say("L prism"); [p.hears("L prism") for p in ps]; [p.t.close() for p in ps]; time.sleep(.2)
-    assert sum(os.readlink(f"/proc/{run.pid}/fd/{f}").startswith("socket") for f in os.listdir(f"/proc/{run.pid}/fd")) < 25
+    held = lambda: len(os.listdir(f"/proc/{run.pid}/fd")); before = held()
+    ps = [Phone() for _ in range(60)]; [p.hears("V ") for p in ps]; ps[0].say("L prism"); [p.hears("L prism") for p in ps]; assert held() >= 60
+    [p.t.close() for p in ps]; until(lambda: held() <= before + 3)
 @test
 def no_child_is_left_behind():
     time.sleep(1); z = [l for l in subprocess.run(["ps", "--ppid", str(run.pid), "-o", "stat=,args="], capture_output=True, text=True).stdout.splitlines() if l.startswith("Z")]; assert not z, z

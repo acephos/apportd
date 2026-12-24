@@ -18,7 +18,7 @@ struct Game {
     kid: u64 = 0
     start_at: i64 = 0
     began: i64 = 0
-    wait: i64 = SECOND
+    wait: i64 = lane.SECOND
     n: u64 = 0
     asked: Vec<Asked> = []
     decided: Vec<Decided> = []
@@ -49,7 +49,7 @@ fn Game.read(mut g: Game, line: str) -> bool {
         g.walls = walls
         g.home = state == "home"
         g.why = if g.home { word(all, "why") } else { "" }
-        g.since = number(raw(all, "since")) ?? 0
+        g.since = lane.number(raw(all, "since")) ?? 0
         g.state = line.clone()
         true
     } catch { _ => false }
@@ -58,65 +58,63 @@ fn Game.read(mut g: Game, line: str) -> bool {
 // What the server does with it
 
 /// Keeps `game app` open for as long as the server runs. Gives when to look again.
-fn Server.tend_game(mut s: Server) -> i64 needs { C } {
+fn Server.tend_game(mut s: Server) -> i64 needs { lane.C } {
     if s.game.kid != 0 {
-        let next = NEVER
+        let next = lane.NEVER
         for a in s.game.asked { next = std.num.min(next, a.at + UNHEARD) }
         if next > s.now { return next }
-        s.stop(s.game.kid)
-        return NEVER // its end is seen soon, and answers for it
+        s.kids.stop(s.game.kid)
+        return lane.NEVER // its end is seen soon, and answers for it
     }
     if s.game.start_at > s.now { return s.game.start_at }
     s.game.began = s.now
-    if s.has_game() { s.game.kid = s.run([s.game.program.clone(), "app"], .Game, NEVER) }
+    if s.has_game() { s.game.kid = s.run([s.game.program.clone(), "app"], .Game, lane.NEVER) }
     if s.game.kid == 0 { s.game_ended(); return s.game.start_at }
-    NEVER
+    lane.NEVER
 }
 
-fn Server.has_game(s: Server) -> bool needs { C } { !real(s.game.program).is_empty() }
+fn Server.has_game(s: Server) -> bool needs { lane.C } { !lane.real(s.game.program).is_empty() }
 
-fn Server.game_ended(mut s: Server) needs { C } {
+fn Server.game_ended(mut s: Server) needs { lane.C } {
     s.game.kid = 0
     let lost = std.mem.take(mut s.game.asked)
     for a in lost { s.answer_wish(a, refusal(GAME_STOPPED)) }
-    s.game.wait = if s.now - s.game.began > 60 * SECOND { SECOND } else { std.num.min(s.game.wait * 2, 60 * SECOND) }
+    s.game.wait = if s.now - s.game.began > 60 * lane.SECOND { lane.SECOND } else { std.num.min(s.game.wait * 2, 60 * lane.SECOND) }
     s.game.start_at = s.now + s.game.wait
     // One that is back within seconds was never away.
-    if s.game.wait == 4 * SECOND && s.has_game() { for c in mut s.conns { if c.looks { c.say("M ${unix()} null", s.now) } } }
+    if s.game.wait == 4 * lane.SECOND && s.has_game() { for c in mut s.port.conns { if c.more.looks { c.say("M ${lane.unix()} null", s.now) } } }
 }
 
-fn Server.greet_game(mut s: Server, i: u64) needs { C } {
-    if s.game.kid == 0 && s.game.wait >= 4 * SECOND {
-        if s.has_game() { s.conns[i].say("M ${unix()} null", s.now) }
-    } else if !s.game.state.is_empty() { s.conns[i].say("M ${unix()} ${s.game.state}", s.now) }
+fn Server.greet_game(mut s: Server, i: u64) needs { lane.C } {
+    if s.game.kid == 0 && s.game.wait >= 4 * lane.SECOND {
+        if s.has_game() { s.port.conns[i].say("M ${lane.unix()} null", s.now) }
+    } else if !s.game.state.is_empty() { s.port.conns[i].say("M ${lane.unix()} ${s.game.state}", s.now) }
 }
 
 /// `ID WISH` from a phone.
-fn Server.wish(mut s: Server, i: u64, words: str) needs { C } {
-    let .Some((id, wish)) = split(words, " ") else { return }
+fn Server.wish(mut s: Server, i: u64, words: str) needs { lane.C } {
+    let .Some((id, wish)) = lane.split(words, " ") else { return }
     if !is_wish(wish) || !is_name(id) || id.len() > 48 { return }
-    let conn = s.conns[i].id
-    if s.game.pretend || s.conns[i].owners { s.pass_wish(conn, id, wish); return }
-    if (s.conns[i].from & 255) == 127 { s.say_to(conn, "Y $id ${refusal(GAME_NOT_YOU)}"); return }
+    let conn = s.port.conns[i].id
+    if s.game.pretend || s.port.conns[i].more.owners { s.pass_wish(conn, id, wish); return }
+    if (s.port.conns[i].from & 255) == 127 { s.say_to(conn, "Y $id ${refusal(GAME_NOT_YOU)}"); return }
     // Those that come while it is asked who this is wait their turn: a cancel must not overtake its go.
-    for k in mut s.kids { if k.job == .Knowing && k.full && k.conn == conn { k.words.push("\n$id $wish"); return } }
-    let kid = s.run_for(["tailscale", "status", "--json"], .Knowing, 3 * SECOND, id, conn, true)
-    if kid == 0 { s.say_to(conn, "Y $id ${refusal(UNSURE)}"); return }
-    for k in mut s.kids { if k.number == kid { k.words = "$id $wish" } }
+    for k in mut s.kids.all { if k.job.job == .Knowing && k.job.full && k.job.conn == conn { k.job.words.push("\n$id $wish"); return } }
+    if s.run_for(["tailscale", "status", "--json"], About { job: .Knowing, id: id.clone(), conn, full: true, words: "$id $wish" }, 3 * lane.SECOND) == 0 { s.say_to(conn, "Y $id ${refusal(UNSURE)}") }
 }
 
 /// Tailscale has said who wishes.
-fn Server.known_wish(mut s: Server, k: Kid, who: Who) needs { C } {
+fn Server.known_wish(mut s: Server, k: About, who: Who) needs { lane.C } {
     if who == .Gone { return }
-    if who == .Owner { for c in mut s.conns { if c.id == k.conn { c.owners = true } } }
+    if who == .Owner { for c in mut s.port.conns { if c.id == k.conn { c.more.owners = true } } }
     for l in k.words.split("\n") {
-        let .Some((id, wish)) = split(l, " ") else { continue }
+        let .Some((id, wish)) = lane.split(l, " ") else { continue }
         if who == .Owner { s.pass_wish(k.conn, id, wish) }
         else { s.say_to(k.conn, "Y $id ${refusal(if who == .Unsure { UNSURE } else { GAME_NOT_YOU })}") }
     }
 }
 
-fn Server.pass_wish(mut s: Server, conn: u64, id: str, wish: str) needs { C } {
+fn Server.pass_wish(mut s: Server, conn: u64, id: str, wish: str) needs { lane.C } {
     for a in mut s.game.asked { if a.id == id { a.conn = conn; return } }
     let before: Option<str> = .None
     for d in s.game.decided { if d.id == id { before = d.answer.clone() } }
@@ -126,18 +124,18 @@ fn Server.pass_wish(mut s: Server, conn: u64, id: str, wish: str) needs { C } {
     if s.game.decided.len() > DECISIONS { s.game.decided.remove(0) catch { _ => return } }
     s.game.n += 1
     s.game.asked.push(Asked { n: s.game.n, id: id.clone(), conn, at: s.now })
-    s.tell(s.game.kid, "{\"id\":${s.game.n},\"do\":\"$wish\"}\n") // when it has ended, that is seen soon, and answered
+    s.kids.tell(s.game.kid, "{\"id\":${s.game.n},\"do\":\"$wish\"}\n") // when it has ended, that is seen soon, and answered
     ()
 }
 
-fn Server.answer_wish(mut s: Server, to: Asked, words: str) needs { C } {
+fn Server.answer_wish(mut s: Server, to: Asked, words: str) needs { lane.C } {
     for d in mut s.game.decided { if d.id == to.id { d.answer = .Some(words.clone()) } }
     s.say_to(to.conn, "Y ${to.id} $words")
 }
 
 /// One line from `game app`: an answer has our number, anything else is its state.
-fn Server.game_said(mut s: Server, line: str) needs { C } {
-    let id = number(raw(std.json.Cursor.new(line), "id"))
+fn Server.game_said(mut s: Server, line: str) needs { lane.C } {
+    let id = lane.number(raw(std.json.Cursor.new(line), "id"))
     if id is .Some(n) {
         for i in 0..s.game.asked.len() {
             if s.game.asked[i].n != n { continue }
@@ -147,9 +145,9 @@ fn Server.game_said(mut s: Server, line: str) needs { C } {
         }
         return
     }
-    if line == s.game.state && s.game.wait < 4 * SECOND { return }
+    if line == s.game.state && s.game.wait < 4 * lane.SECOND { return }
     if !s.game.read(line) { return }
-    s.game.wait = SECOND
-    for c in mut s.conns { if c.looks { c.say("M ${unix()} $line", s.now) } }
+    s.game.wait = lane.SECOND
+    for c in mut s.port.conns { if c.more.looks { c.say("M ${lane.unix()} $line", s.now) } }
     s.tell_notes()
 }
