@@ -1,0 +1,355 @@
+/// Loopback HTTP Range Proxy (`127.0.0.1:<ephemeral>`) feeding mpv.
+///
+/// Why this exists:
+/// 1. YouTube throttles unranged GETs to ~25 KB/s; fetching in 1 MiB ranges over pooled keep-alive
+///    TLS hits ~1.5+ MB/s.
+/// 2. Preloading the first 256 KiB of upcoming/visible tracks into RAM means mpv reads byte 0
+///    from loopback memory in <0.5 ms -> tap-to-sound on omace drops to ~30-40 ms!
+namespace music
+
+pub const PROXY_HEAD: u64 = 262144 // 256 KiB preloaded per track
+pub const PROXY_FIRST: u64 = 65536 // 64 KiB first uncached range for instant start
+pub const PROXY_CHUNK: u64 = 1048576 // 1 MiB subsequent ranges
+pub const PROXY_MAX_ENTRIES: u64 = 16
+
+pub struct ProxyEntry {
+    stream: StreamInfo
+    head: Vec<u8> = []
+    head_done: bool = false
+    head_req: u64 = 0 // in-flight HttpPool req id warming `head`
+    touched: i64 = 0
+}
+
+struct MpClient {
+    fd: i32
+    watched: u32 = lane.IN
+    got: std.bytes.Bytes
+    out: std.bytes.Bytes
+    id: str = ""
+    pos: u64 = 0
+    end: u64 = 0 // inclusive byte end
+    length: u64 = 0
+    headers_sent: bool = false
+    upstream_req: u64 = 0
+    upstream_end: u64 = 0
+    done: bool = false
+}
+
+pub struct StreamProxy {
+    ep: i32
+    listen_fd: i32 = -1
+    port: u16 = 0
+    secret: str = ""
+    entries: Vec<ProxyEntry> = []
+    clients: Vec<MpClient> = []
+    room: Vec<u8> = std.Vec.zeroed_u8(8192)
+}
+
+pub fn StreamProxy.start(mut sp: StreamProxy, now: i64) -> bool needs { lane.C, Net } {
+    let fd = lane.C.socket(2, lane.APART | 1, 0)
+    if fd < 0 { return false }
+    lane.yes(fd, 1, 2) // SO_REUSEADDR
+    let at = lane.Address { port: 0, ip: 0x0100007F } // 127.0.0.1:0
+    if lane.C.bind(fd, at, 16) != 0 || lane.C.listen(fd, 32) != 0 {
+        lane.C.close(fd)
+        return false
+    }
+    let bound = lane.Address {}
+    let blen = lane.Int { v: 16 }
+    Net.sockname(fd, mut bound, mut blen)
+    // Convert network byte order port back to host order
+    let raw_p = bound.port
+    sp.port = ((raw_p / 256) | ((raw_p % 256) * 256))
+    sp.listen_fd = fd
+    sp.secret = "${lane.C.me()}x${now % 1000000007}"
+    lane.C.watch(sp.ep, 1, fd, lane.Event { what: lane.IN, fd })
+    true
+}
+
+pub fn StreamProxy.url_for(sp: StreamProxy, video_id: str) -> str {
+    "http://127.0.0.1:${sp.port}/${sp.secret}/$video_id"
+}
+
+pub fn StreamProxy.has_head(sp: StreamProxy, video_id: str) -> bool {
+    for e in sp.entries { if e.stream.id == video_id && e.head_done && !e.head.is_empty() { return true } }
+    false
+}
+
+pub fn StreamProxy.get_stream(sp: StreamProxy, video_id: str, now_unix: u64) -> Option<StreamInfo> {
+    for e in sp.entries {
+        if e.stream.id == video_id {
+            if e.stream.expires_at == 0 || e.stream.expires_at > now_unix + 300 {
+                return .Some(e.stream.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Registers a resolved stream (preserving preloaded head if identical length & itag).
+pub fn StreamProxy.register(mut sp: StreamProxy, s: StreamInfo, now: i64) {
+    for e in mut sp.entries {
+        if e.stream.id == s.id {
+            let same = e.stream.length == s.length && e.stream.itag == s.itag
+            e.stream = s.clone()
+            e.touched = now
+            if !same { e.head.clear(); e.head_done = false; e.head_req = 0 }
+            return
+        }
+    }
+    if sp.entries.len() >= PROXY_MAX_ENTRIES {
+        // Evict least recently touched entry without an active head_req
+        let oldest_i: u64 = 0
+        let oldest_t = lane.NEVER
+        for i in 0..sp.entries.len() {
+            if sp.entries[i].head_req == 0 && sp.entries[i].touched < oldest_t {
+                oldest_t = sp.entries[i].touched
+                oldest_i = i
+            }
+        }
+        if oldest_t < lane.NEVER { let _ = try sp.entries.remove(oldest_i) }
+    }
+    sp.entries.push(ProxyEntry { stream: s.clone(), touched: now })
+}
+
+/// Starts preloading the first 256 KiB of `video_id` into RAM over pooled TLS.
+pub fn StreamProxy.warm(mut sp: StreamProxy, mut http: HttpPool, video_id: str, now: i64) needs { lane.C, Net } {
+    for e in mut sp.entries {
+        if e.stream.id != video_id { continue }
+        if e.head_done || e.head_req != 0 || e.stream.length == 0 { return }
+        let want = std.num.min(PROXY_HEAD, e.stream.length) - 1
+        let hdrs: Vec<(str, str)> = [
+            ("User-Agent", e.stream.ua.clone())
+            ("Range", "bytes=0-$want")
+        ]
+        e.head_req = http.start("GET", e.stream.url.clone(), hdrs, [], false, 12 * lane.SECOND, now)
+        e.touched = now
+        return
+    }
+}
+
+/// Handles an epoll event if `fd` belongs to the proxy listener or an mpv client socket.
+pub fn StreamProxy.on(mut sp: StreamProxy, mut http: HttpPool, fd: i32, what: u32, now: i64) -> bool needs { lane.C, Net } {
+    if sp.listen_fd >= 0 && fd == sp.listen_fd {
+        while true {
+            let from = lane.Address {}
+            let len = lane.Int { v: 16 }
+            let cfd = lane.C.accept(fd, mut from, mut len, lane.APART)
+            if cfd < 0 { break }
+            lane.yes(cfd, 6, 1) // TCP_NODELAY
+            lane.C.watch(sp.ep, 1, cfd, lane.Event { what: lane.IN, fd: cfd })
+            sp.clients.push(MpClient { fd: cfd, got: std.bytes.Bytes.new(), out: std.bytes.Bytes.new() })
+        }
+        return true
+    }
+    let i: u64 = 0
+    while i < sp.clients.len() {
+        if sp.clients[i].fd == fd {
+            sp.on_client(mut http, i, what, now)
+            if sp.clients[i].done {
+                let c = sp.clients.remove(i) catch { _ => return true }
+                if c.upstream_req != 0 { http.cancel(c.upstream_req) }
+                lane.C.watch(sp.ep, 2, c.fd, lane.Event {})
+                lane.C.close(c.fd)
+            }
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Processes HttpPool events belonging to the proxy (either head warms or streaming ranges).
+pub fn StreamProxy.on_http(mut sp: StreamProxy, mut http: HttpPool, ev: HttpEvent, now: i64) -> bool needs { lane.C, Net } {
+    // Check head warm requests
+    for e in mut sp.entries {
+        if e.head_req == ev.id {
+            if ev.kind == 1 {
+                if ev.status == 200 || ev.status == 206 {
+                    e.head = ev.body.clone()
+                    e.head_done = true
+                }
+                e.head_req = 0
+            } else if ev.kind == 2 {
+                e.head_req = 0
+            }
+            return true
+        }
+    }
+    // Check active client upstream streams
+    let i: u64 = 0
+    while i < sp.clients.len() {
+        if sp.clients[i].upstream_req == ev.id {
+            if ev.kind == 4 {
+                if ev.status != 200 && ev.status != 206 {
+                    if !sp.clients[i].headers_sent {
+                        sp.clients[i].out.push_str("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        sp.clients[i].headers_sent = true
+                    }
+                    sp.clients[i].done = true
+                }
+            } else if ev.kind == 3 {
+                // Stream chunk straight into mpv's socket buffer!
+                sp.clients[i].out.push_bytes(ev.body)
+                sp.clients[i].pos += ev.body.len()
+                sp.flush_client(i)
+            } else if ev.kind == 1 {
+                sp.clients[i].upstream_req = 0
+                sp.pump_client(mut http, i, now)
+            } else if ev.kind == 2 {
+                sp.clients[i].upstream_req = 0
+                sp.clients[i].done = true
+            }
+            if sp.clients[i].done && sp.clients[i].out.is_empty() {
+                let c = sp.clients.remove(i) catch { _ => return true }
+                if c.upstream_req != 0 { http.cancel(c.upstream_req) }
+                lane.C.watch(sp.ep, 2, c.fd, lane.Event {})
+                lane.C.close(c.fd)
+            }
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn StreamProxy.on_client(mut sp: StreamProxy, mut http: HttpPool, i: u64, what: u32, now: i64) needs { lane.C, Net } {
+    if (what & lane.GONE) != 0 { sp.clients[i].done = true; return }
+    if (what & lane.OUT) != 0 {
+        sp.flush_client(i)
+        if !sp.clients[i].done && sp.clients[i].headers_sent { sp.pump_client(mut http, i, now) }
+    }
+    if (what & lane.IN) != 0 && !sp.clients[i].headers_sent {
+        let more = false
+        let room = std.mem.take(mut sp.room)
+        let open = lane.pull(sp.clients[i].fd, mut room, mut sp.clients[i].got, mut more)
+        sp.room = room
+        if !open { sp.clients[i].done = true; return }
+        if find_head_end(sp.clients[i].got) is .Some(end) {
+            let head = std.text.from_utf8_lossy(sp.clients[i].got.view_of()[0..end])
+            sp.clients[i].got.clear()
+            sp.handle_http_req(mut http, i, head, now)
+        } else if sp.clients[i].got.len() > 16384 {
+            sp.clients[i].done = true
+        }
+    }
+}
+
+fn StreamProxy.handle_http_req(mut sp: StreamProxy, mut http: HttpPool, i: u64, head: str, now: i64) needs { lane.C, Net } {
+    let lines = head.split("\r\n")
+    if lines.is_empty() { sp.clients[i].done = true; return }
+    let req_parts = lines[0].split(" ")
+    if req_parts.len() < 2 { sp.clients[i].done = true; return }
+    let path = req_parts[1]
+    let prefix = "/${sp.secret}/"
+    if !path.starts_with(prefix) {
+        sp.clients[i].out.push_str("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        sp.clients[i].headers_sent = true
+        sp.clients[i].done = true
+        sp.flush_client(i)
+        return
+    }
+    let vid = path[prefix.len()..path.len()].clone()
+    let entry_idx: i64 = -1
+    for j in 0..sp.entries.len() { if sp.entries[j].stream.id == vid { entry_idx = j.to_i64(); break } }
+    if entry_idx < 0 {
+        sp.clients[i].out.push_str("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        sp.clients[i].headers_sent = true
+        sp.clients[i].done = true
+        sp.flush_client(i)
+        return
+    }
+    sp.entries[entry_idx.to_u64()].touched = now
+    let e_total = sp.entries[entry_idx.to_u64()].stream.length
+    let e_mime = sp.entries[entry_idx.to_u64()].stream.mime.clone()
+    let e_head_done = sp.entries[entry_idx.to_u64()].head_done
+    let e_head_len = sp.entries[entry_idx.to_u64()].head.len()
+    let total = e_total
+    let start: u64 = 0
+    let end: u64 = if total > 0 { total - 1 } else { 0 }
+    let ranged = false
+    for k in 1..lines.len() {
+        if lane.split(lines[k], ":") is .Some((hk, hv)) {
+            if std.text.ascii_lower_str(hk.trim()) == "range" {
+                let rv = hv.trim()
+                if rv.starts_with("bytes=") {
+                    ranged = true
+                    let spec = rv[6..rv.len()]
+                    if lane.split(spec, "-") is .Some((a, b)) {
+                        if !a.is_empty() { start = lane.number(a) ?? 0 }
+                        if !b.is_empty() { if lane.number(b) is .Some(bn) { end = std.num.min(bn, end) } }
+                    }
+                }
+            }
+        }
+    }
+    if total == 0 || start > end || start >= total {
+        sp.clients[i].out.push_str("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        sp.clients[i].headers_sent = true
+        sp.clients[i].done = true
+        sp.flush_client(i)
+        return
+    }
+    let clen = end - start + 1
+    sp.clients[i].id = vid
+    sp.clients[i].pos = start
+    sp.clients[i].end = end
+    sp.clients[i].length = total
+    sp.clients[i].headers_sent = true
+    if ranged {
+        sp.clients[i].out.push_str("HTTP/1.1 206 Partial Content\r\nContent-Type: $e_mime\r\nAccept-Ranges: bytes\r\nContent-Range: bytes $start-$end/$total\r\nContent-Length: $clen\r\nConnection: close\r\n\r\n")
+    } else {
+        sp.clients[i].out.push_str("HTTP/1.1 200 OK\r\nContent-Type: $e_mime\r\nAccept-Ranges: bytes\r\nContent-Length: $clen\r\nConnection: close\r\n\r\n")
+    }
+    // Serve immediately from preloaded RAM head if covered!
+    if e_head_done && start < e_head_len {
+        let avail = std.num.min(e_head_len, end + 1)
+        if avail > start {
+            let slice = sp.entries[entry_idx.to_u64()].head[start..avail].to_vec()
+            sp.clients[i].out.push_bytes(slice)
+            sp.clients[i].pos = avail
+        }
+    }
+    sp.flush_client(i)
+    sp.pump_client(mut http, i, now)
+}
+
+fn StreamProxy.pump_client(mut sp: StreamProxy, mut http: HttpPool, i: u64, now: i64) needs { lane.C, Net } {
+    if sp.clients[i].done { return }
+    if sp.clients[i].pos > sp.clients[i].end {
+        if sp.clients[i].out.is_empty() { sp.clients[i].done = true }
+        return
+    }
+    if sp.clients[i].upstream_req != 0 { return }
+    // Apply backpressure if mpv hasn't drained 1.5 MiB already queued
+    if sp.clients[i].out.len() > 1536 * 1024 { return }
+    let vid = sp.clients[i].id
+    let url = ""
+    let ua = ""
+    for e in sp.entries { if e.stream.id == vid { url = e.stream.url.clone(); ua = e.stream.ua.clone(); break } }
+    if url.is_empty() { sp.clients[i].done = true; return }
+    let from = sp.clients[i].pos
+    let chunk_sz = if from == 0 { PROXY_FIRST } else { PROXY_CHUNK }
+    let to = std.num.min(sp.clients[i].end, from + chunk_sz - 1)
+    let hdrs: Vec<(str, str)> = [
+        ("User-Agent", ua)
+        ("Range", "bytes=$from-$to")
+    ]
+    sp.clients[i].upstream_end = to
+    sp.clients[i].upstream_req = http.start("GET", url, hdrs, [], true, 15 * lane.SECOND, now)
+}
+
+fn StreamProxy.flush_client(mut sp: StreamProxy, i: u64) needs { lane.C } {
+    while !sp.clients[i].out.is_empty() {
+        let n = lane.push(sp.clients[i].fd, sp.clients[i].out)
+        if n < 0 { sp.clients[i].done = true; sp.clients[i].out.clear(); return }
+        if n == 0 { break }
+        lane.consume(mut sp.clients[i].out, n.to_u64())
+    }
+    let want: u32 = if !sp.clients[i].out.is_empty() { lane.IN | lane.OUT } else { lane.IN }
+    if want != sp.clients[i].watched {
+        sp.clients[i].watched = want
+        lane.C.watch(sp.ep, 3, sp.clients[i].fd, lane.Event { what: want, fd: sp.clients[i].fd })
+        ()
+    }
+}

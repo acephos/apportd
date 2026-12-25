@@ -3,5 +3,6 @@ target/
 out/
 .blood/
 server/apportd-server
+music/apportd-music
 __pycache__/
 .work/

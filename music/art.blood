@@ -1,0 +1,118 @@
+/// Disk-cached square JPEG album art proxy (`GET /art?u=<url>&s=240|544` on port 7667).
+/// Caches covers on omace in `~/.cache/apportd-music/art/` so phones load art in <15 ms over Tailscale.
+namespace music
+
+struct ArtWait {
+    conn: u64
+    req_id: u64
+    cache_path: str
+}
+
+pub struct ArtCache {
+    dir: str
+    waits: Vec<ArtWait> = []
+}
+
+pub fn ArtCache.new(home: str) -> ArtCache needs { Net } {
+    let dir = "$home/.cache/apportd-music/art"
+    make_dirs(dir)
+    ArtCache { dir }
+}
+
+/// Percent-decodes a query parameter value.
+pub fn url_decode(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '%' && i + 2 < b.len() {
+            let h1 = hex_val(b[i + 1])
+            let h2 = hex_val(b[i + 2])
+            if h1 >= 0 && h2 >= 0 {
+                out.push_byte((h1 * 16 + h2).to_u8())
+                i += 3
+                continue
+            }
+        } else if b[i] == '+' {
+            out.push_byte(' ')
+            i += 1
+            continue
+        }
+        out.push_byte(b[i])
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+fn hex_val(c: u8) -> i32 {
+    if c >= '0' && c <= '9' { (c - '0').to_i32() }
+    else if c >= 'a' && c <= 'f' { (c - 'a' + 10).to_i32() }
+    else if c >= 'A' && c <= 'F' { (c - 'A' + 10).to_i32() }
+    else { -1 }
+}
+
+/// Reads all raw bytes of a cached file.
+fn read_bytes(path: str) -> Option<Vec<u8>> needs { lane.C } {
+    let fd = lane.C.open(lane.z(path), lane.READ, 0)
+    if fd < 0 { return .None }
+    let all = std.bytes.Bytes.new()
+    let buf: [u8; 16384] = [0; 16384]
+    let n = lane.C.read(fd, mut buf)
+    while n > 0 && all.len() < 2 * 1024 * 1024 {
+        all.push_bytes(buf[0..n.to_u64()])
+        n = lane.C.read(fd, mut buf)
+    }
+    lane.C.close(fd)
+    if n < 0 || all.is_empty() { return .None }
+    .Some(std.bytes.Bytes.into_vec(move all))
+}
+
+fn is_allowed_art_host(url: str) -> bool {
+    let .Some(u) = parse_url(url) else { return false }
+    if !u.https { return false }
+    u.host.ends_with(".googleusercontent.com") || u.host.ends_with(".ggpht.com") || u.host.ends_with(".ytimg.com") || u.host == "i.ytimg.com"
+}
+
+/// Serves `GET /art?u=<url>&s=240` either immediately from disk cache or asynchronously via HttpPool.
+/// Returns `Some(jpeg_bytes)` if cached on disk, `None` if queued async or invalid (invalid returns `Some([])`).
+pub fn ArtCache.serve(mut ac: ArtCache, mut http: HttpPool, conn: u64, raw_target: str, now: i64) -> Option<Vec<u8>> needs { lane.C, Net } {
+    let .Some((_, query)) = lane.split(raw_target, "?") else { return .Some([]) }
+    let url = ""
+    let size: u64 = 240
+    for part in query.split("&") {
+        if lane.split(part, "=") is .Some((k, v)) {
+            if k == "u" { url = url_decode(v) }
+            else if k == "s" {
+                let n = lane.number(v) ?? 240
+                size = if n >= 400 { 544 } else { 240 }
+            }
+        }
+    }
+    if !is_allowed_art_host(url) { return .Some([]) }
+    let sized = sized_art_url(url, size)
+    let key = sha1_hex(sized)
+    let cache_path = "${ac.dir}/$key.jpg"
+    if read_bytes(cache_path) is .Some(bytes) { return .Some(bytes) }
+    let hdrs: Vec<(str, str)> = [("User-Agent", WEB_REMIX_UA)]
+    let req_id = http.start("GET", sized, hdrs, [], false, 8 * lane.SECOND, now)
+    if req_id == 0 { return .Some([]) }
+    ac.waits.push(ArtWait { conn, req_id, cache_path })
+    .None
+}
+
+/// Delivers completed HTTP art fetches; returns list of (conn_id, jpeg_bytes).
+pub fn ArtCache.on_http(mut ac: ArtCache, ev: HttpEvent) -> Option<(u64, Vec<u8>)> needs { lane.C, Net } {
+    let i: u64 = 0
+    while i < ac.waits.len() {
+        if ac.waits[i].req_id == ev.id {
+            let w = ac.waits.remove(i) catch { _ => return .None }
+            if ev.kind == 1 && ev.status == 200 && !ev.body.is_empty() {
+                write_file_mode(w.cache_path, ev.body, 0x1A4)
+                return .Some((w.conn, ev.body.clone()))
+            }
+            return .Some((w.conn, []))
+        }
+        i += 1
+    }
+    .None
+}

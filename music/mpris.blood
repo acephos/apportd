@@ -1,0 +1,500 @@
+/// Pure 0-unsafe Blood D-Bus MPRIS2 server (`org.mpris.MediaPlayer2.apportd_music`).
+///
+/// Exposes PlaybackStatus, Metadata (title, artist, album, url with `?v=<11-char-id>`, artUrl, length),
+/// Position, and Player methods (Play, Pause, PlayPause, Stop, Next, Previous, Seek, SetPosition),
+/// and emits `PropertiesChanged` & `Seeked` so `wall` and `duo controls` work automatically!
+namespace music
+
+pub const MPRIS_BUS: str = "org.mpris.MediaPlayer2.apportd_music"
+const MPRIS_PATH: str = "/org/mpris/MediaPlayer2"
+const MPRIS_ROOT: str = "org.mpris.MediaPlayer2"
+const MPRIS_PLAYER: str = "org.mpris.MediaPlayer2.Player"
+const DBUS_PROPS: str = "org.freedesktop.DBus.Properties"
+
+pub struct MprisCmd {
+    what: str // "play", "pause", "toggle", "stop", "next", "prev", "seek", "setpos"
+    arg: i64 = 0 // microseconds
+}
+
+pub struct MprisState {
+    playing: bool = false
+    stopped: bool = true
+    id: str = ""
+    title: str = ""
+    artist: str = ""
+    album: str = ""
+    art: str = ""
+    dur_us: i64 = 0
+    pos_us: i64 = 0
+    vol: f64 = 0.5
+    can_next: bool = false
+    can_prev: bool = false
+}
+
+pub struct Mpris {
+    ep: i32
+    enabled: bool = true
+    bus_path: str = ""
+    fd: i32 = -1
+    authed: bool = false
+    watched: u32 = 0
+    serial: u32 = 1
+    retry_at: i64 = 0
+    got: std.bytes.Bytes
+    out: std.bytes.Bytes
+    room: Vec<u8> = std.Vec.zeroed_u8(16384)
+    state: MprisState
+    cmds: Vec<MprisCmd> = []
+}
+
+pub fn Mpris.new(ep: i32, enabled: bool) -> Mpris needs { std.sys.Env } {
+    let run = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/run/user/1000"
+    Mpris {
+        ep, enabled, bus_path: "$run/bus",
+        got: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(),
+        state: MprisState {},
+    }
+}
+
+// ---------------------------------------------------------------- D-Bus wire encoding
+
+fn db_align(mut b: std.bytes.Bytes, to: u64) { while b.len() % to != 0 { b.push_byte(0) } }
+fn db_u32(mut b: std.bytes.Bytes, n: u32) { db_align(mut b, 4); b.push_u32_le(n) }
+fn db_i64(mut b: std.bytes.Bytes, n: i64) { db_align(mut b, 8); b.push_u64_le(n.to_u64()) }
+fn db_f64(mut b: std.bytes.Bytes, f: f64) { db_align(mut b, 8); b.push_u64_le(std.f64.to_bits(f)) }
+fn db_bool(mut b: std.bytes.Bytes, v: bool) { db_u32(mut b, if v { 1 } else { 0 }) }
+fn db_str(mut b: std.bytes.Bytes, s: str) { db_u32(mut b, s.len().to_u32()); b.push_str(s); b.push_byte(0) }
+fn db_sig(mut b: std.bytes.Bytes, s: str) { b.push_byte(s.len().to_u8()); b.push_str(s); b.push_byte(0) }
+fn db_mark(mut b: std.bytes.Bytes, elem_align: u64) -> (u64, u64) { db_u32(mut b, 0); let at = b.len() - 4; db_align(mut b, elem_align); (at, b.len()) }
+fn db_end(mut b: std.bytes.Bytes, m: (u64, u64)) { b.put_u32_le(m.0, (b.len() - m.1).to_u32()) }
+
+fn db_hdr_str(mut b: std.bytes.Bytes, code: u8, sig: str, val: str) {
+    db_align(mut b, 8)
+    b.push_byte(code)
+    db_sig(mut b, sig)
+    db_str(mut b, val)
+}
+fn db_hdr_u32(mut b: std.bytes.Bytes, code: u8, val: u32) {
+    db_align(mut b, 8)
+    b.push_byte(code)
+    db_sig(mut b, "u")
+    db_u32(mut b, val)
+}
+fn db_hdr_sig(mut b: std.bytes.Bytes, sig: str) {
+    db_align(mut b, 8)
+    b.push_byte(8)
+    db_sig(mut b, "g")
+    db_sig(mut b, sig)
+}
+
+fn db_dict_str(mut b: std.bytes.Bytes, k: str, v: str) {
+    db_align(mut b, 8); db_str(mut b, k); db_sig(mut b, "s"); db_str(mut b, v)
+}
+fn db_dict_obj(mut b: std.bytes.Bytes, k: str, v: str) {
+    db_align(mut b, 8); db_str(mut b, k); db_sig(mut b, "o"); db_str(mut b, v)
+}
+fn db_dict_bool(mut b: std.bytes.Bytes, k: str, v: bool) {
+    db_align(mut b, 8); db_str(mut b, k); db_sig(mut b, "b"); db_bool(mut b, v)
+}
+fn db_dict_i64(mut b: std.bytes.Bytes, k: str, v: i64) {
+    db_align(mut b, 8); db_str(mut b, k); db_sig(mut b, "x"); db_i64(mut b, v)
+}
+fn db_dict_f64(mut b: std.bytes.Bytes, k: str, v: f64) {
+    db_align(mut b, 8); db_str(mut b, k); db_sig(mut b, "d"); db_f64(mut b, v)
+}
+fn db_dict_as(mut b: std.bytes.Bytes, k: str, items: Vec<str>) {
+    db_align(mut b, 8); db_str(mut b, k); db_sig(mut b, "as")
+    let m = db_mark(mut b, 4)
+    for it in items { db_str(mut b, it) }
+    db_end(mut b, m)
+}
+
+fn encode_metadata(mut b: std.bytes.Bytes, st: MprisState) {
+    let m = db_mark(mut b, 8)
+    if !st.id.is_empty() {
+        db_dict_obj(mut b, "mpris:trackid", "/dev/acephos/apportd/track/${clean_obj_id(st.id)}")
+        db_dict_str(mut b, "xesam:title", st.title)
+        db_dict_as(mut b, "xesam:artist", if st.artist.is_empty() { [] } else { [st.artist.clone()] })
+        db_dict_str(mut b, "xesam:album", st.album)
+        db_dict_str(mut b, "xesam:url", "https://music.youtube.com/watch?v=${st.id}")
+        if !st.art.is_empty() { db_dict_str(mut b, "mpris:artUrl", st.art) }
+        if st.dur_us > 0 { db_dict_i64(mut b, "mpris:length", st.dur_us) }
+    }
+    db_end(mut b, m)
+}
+
+fn clean_obj_id(id: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(id.len())
+    let b: [u8] = id
+    for i in 0..b.len() {
+        let c = b[i]
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { out.push_byte(c) } else { out.push_byte('_') }
+    }
+    let s = out.to_str() ?? "t"
+    if s.is_empty() { "t".clone() } else { s }
+}
+
+fn playback_status(st: MprisState) -> str {
+    if st.stopped { "Stopped".clone() } else if st.playing { "Playing".clone() } else { "Paused".clone() }
+}
+
+fn encode_player_props(mut b: std.bytes.Bytes, st: MprisState) {
+    let m = db_mark(mut b, 8)
+    db_dict_str(mut b, "PlaybackStatus", playback_status(st))
+    db_dict_str(mut b, "LoopStatus", "None")
+    db_dict_f64(mut b, "Rate", 1.0)
+    db_dict_f64(mut b, "MinimumRate", 1.0)
+    db_dict_f64(mut b, "MaximumRate", 1.0)
+    db_dict_f64(mut b, "Volume", st.vol)
+    db_dict_i64(mut b, "Position", st.pos_us)
+    db_align(mut b, 8); db_str(mut b, "Metadata"); db_sig(mut b, "a{sv}")
+    encode_metadata(mut b, st)
+    db_dict_bool(mut b, "CanGoNext", st.can_next)
+    db_dict_bool(mut b, "CanGoPrevious", st.can_prev)
+    db_dict_bool(mut b, "CanPlay", true)
+    db_dict_bool(mut b, "CanPause", true)
+    db_dict_bool(mut b, "CanSeek", st.dur_us > 0)
+    db_dict_bool(mut b, "CanControl", true)
+    db_end(mut b, m)
+}
+
+fn encode_root_props(mut b: std.bytes.Bytes) {
+    let m = db_mark(mut b, 8)
+    db_dict_bool(mut b, "CanQuit", false)
+    db_dict_bool(mut b, "CanRaise", false)
+    db_dict_bool(mut b, "HasTrackList", false)
+    db_dict_str(mut b, "Identity", "apportd Music")
+    db_dict_str(mut b, "DesktopEntry", "apportd")
+    db_dict_as(mut b, "SupportedUriSchemes", ["https"])
+    db_dict_as(mut b, "SupportedMimeTypes", ["audio/webm", "audio/mp4", "audio/ogg"])
+    db_end(mut b, m)
+}
+
+// ---------------------------------------------------------------- D-Bus message framing
+
+fn Mpris.next_serial(mut m: Mpris) -> u32 { let s = m.serial; m.serial += 1; s }
+
+fn Mpris.send_call(mut m: Mpris, dest: str, path: str, iface: str, member: str, sig: str, body: std.bytes.Bytes) needs { lane.C } {
+    let ser = m.next_serial()
+    let out = std.bytes.Bytes.with_capacity(200 + body.len())
+    out.push_byte('l'); out.push_byte(1); out.push_byte(0); out.push_byte(1)
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(ser)
+    let hm = db_mark(mut out, 8)
+    db_hdr_str(mut out, 1, "o", path)
+    db_hdr_str(mut out, 2, "s", iface)
+    db_hdr_str(mut out, 3, "s", member)
+    db_hdr_str(mut out, 6, "s", dest)
+    if !sig.is_empty() { db_hdr_sig(mut out, sig) }
+    db_end(mut out, hm)
+    db_align(mut out, 8)
+    out.push_bytes(body)
+    m.out.push_bytes(out)
+    m.flush()
+}
+
+fn Mpris.send_reply(mut m: Mpris, dest: str, reply_serial: u32, sig: str, body: std.bytes.Bytes) needs { lane.C } {
+    let ser = m.next_serial()
+    let out = std.bytes.Bytes.with_capacity(160 + body.len())
+    out.push_byte('l'); out.push_byte(2); out.push_byte(1); out.push_byte(1)
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(ser)
+    let hm = db_mark(mut out, 8)
+    db_hdr_u32(mut out, 5, reply_serial)
+    if !dest.is_empty() { db_hdr_str(mut out, 6, "s", dest) }
+    if !sig.is_empty() { db_hdr_sig(mut out, sig) }
+    db_end(mut out, hm)
+    db_align(mut out, 8)
+    out.push_bytes(body)
+    m.out.push_bytes(out)
+    m.flush()
+}
+
+fn Mpris.send_error(mut m: Mpris, dest: str, reply_serial: u32, err_name: str, msg: str) needs { lane.C } {
+    let ser = m.next_serial()
+    let body = std.bytes.Bytes.new()
+    db_str(mut body, msg)
+    let out = std.bytes.Bytes.with_capacity(180 + body.len())
+    out.push_byte('l'); out.push_byte(3); out.push_byte(1); out.push_byte(1)
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(ser)
+    let hm = db_mark(mut out, 8)
+    db_hdr_str(mut out, 4, "s", err_name)
+    db_hdr_u32(mut out, 5, reply_serial)
+    if !dest.is_empty() { db_hdr_str(mut out, 6, "s", dest) }
+    db_hdr_sig(mut out, "s")
+    db_end(mut out, hm)
+    db_align(mut out, 8)
+    out.push_bytes(body)
+    m.out.push_bytes(out)
+    m.flush()
+}
+
+fn Mpris.send_signal(mut m: Mpris, path: str, iface: str, member: str, sig: str, body: std.bytes.Bytes) needs { lane.C } {
+    if m.fd < 0 || !m.authed { return }
+    let ser = m.next_serial()
+    let out = std.bytes.Bytes.with_capacity(180 + body.len())
+    out.push_byte('l'); out.push_byte(4); out.push_byte(1); out.push_byte(1)
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(ser)
+    let hm = db_mark(mut out, 8)
+    db_hdr_str(mut out, 1, "o", path)
+    db_hdr_str(mut out, 2, "s", iface)
+    db_hdr_str(mut out, 3, "s", member)
+    if !sig.is_empty() { db_hdr_sig(mut out, sig) }
+    db_end(mut out, hm)
+    db_align(mut out, 8)
+    out.push_bytes(body)
+    m.out.push_bytes(out)
+    m.flush()
+}
+
+/// Emits `PropertiesChanged` with updated PlaybackStatus + Metadata + CanGoNext/Prev.
+pub fn Mpris.publish(mut m: Mpris, st: MprisState) needs { lane.C } {
+    let changed = st.playing != m.state.playing || st.stopped != m.state.stopped || st.id != m.state.id || st.title != m.state.title || st.artist != m.state.artist || st.art != m.state.art || st.dur_us != m.state.dur_us || st.can_next != m.state.can_next || st.can_prev != m.state.can_prev
+    m.state = st.clone()
+    if !changed || !m.authed { return }
+    let body = std.bytes.Bytes.with_capacity(512)
+    db_str(mut body, MPRIS_PLAYER)
+    let dm = db_mark(mut body, 8)
+    db_dict_str(mut body, "PlaybackStatus", playback_status(m.state))
+    db_align(mut body, 8); db_str(mut body, "Metadata"); db_sig(mut body, "a{sv}")
+    encode_metadata(mut body, m.state)
+    db_dict_bool(mut body, "CanGoNext", m.state.can_next)
+    db_dict_bool(mut body, "CanGoPrevious", m.state.can_prev)
+    db_dict_bool(mut body, "CanSeek", m.state.dur_us > 0)
+    db_end(mut body, dm)
+    // invalidated_properties: empty array of strings
+    let inv = db_mark(mut body, 4)
+    db_end(mut body, inv)
+    m.send_signal(MPRIS_PATH, DBUS_PROPS, "PropertiesChanged", "sa{sv}as", body)
+}
+
+/// Emits `Seeked(x)` signal when the track position jumps.
+pub fn Mpris.emit_seeked(mut m: Mpris, pos_us: i64) needs { lane.C } {
+    m.state.pos_us = pos_us
+    if !m.authed { return }
+    let body = std.bytes.Bytes.with_capacity(8)
+    db_i64(mut body, pos_us)
+    m.send_signal(MPRIS_PATH, MPRIS_PLAYER, "Seeked", "x", body)
+}
+
+// ---------------------------------------------------------------- Connection & message parsing
+
+pub fn Mpris.tend(mut m: Mpris, now: i64) -> i64 needs { lane.C } {
+    if !m.enabled || m.fd >= 0 { return lane.NEVER }
+    if m.retry_at > now { return m.retry_at }
+    let fd = lane.reach(m.bus_path)
+    if fd < 0 {
+        m.retry_at = now + 5 * lane.SECOND
+        return m.retry_at
+    }
+    m.fd = fd
+    m.authed = false
+    m.watched = 0
+    m.got.clear()
+    m.out.clear()
+    let uid = "${lane.C.uid()}"
+    let hex = ""
+    let digits: [u8] = uid
+    for i in 0..digits.len() { hex.push("3${digits[i] - '0'}") }
+    m.out.push_byte(0)
+    m.out.push_str("AUTH EXTERNAL $hex\r\n")
+    m.flush()
+    lane.NEVER
+}
+
+fn Mpris.close(mut m: Mpris, now: i64) needs { lane.C } {
+    if m.fd >= 0 {
+        lane.C.watch(m.ep, 2, m.fd, lane.Event {})
+        lane.C.close(m.fd)
+        m.fd = -1
+    }
+    m.authed = false
+    m.watched = 0
+    m.got.clear()
+    m.out.clear()
+    m.retry_at = now + 3 * lane.SECOND
+}
+
+fn Mpris.flush(mut m: Mpris) needs { lane.C } {
+    if m.fd < 0 { return }
+    while !m.out.is_empty() {
+        let n = lane.push(m.fd, m.out)
+        if n < 0 { return }
+        if n == 0 { break }
+        lane.consume(mut m.out, n.to_u64())
+    }
+    let want: u32 = if !m.out.is_empty() { lane.IN | lane.OUT } else { lane.IN }
+    if want != m.watched {
+        let op = if m.watched == 0 { 1 } else { 3 }
+        m.watched = want
+        lane.C.watch(m.ep, op, m.fd, lane.Event { what: want, fd: m.fd })
+        ()
+    }
+}
+
+pub fn Mpris.on(mut m: Mpris, fd: i32, what: u32, now: i64) -> bool needs { lane.C } {
+    if m.fd < 0 || fd != m.fd { return false }
+    if (what & lane.OUT) != 0 { m.flush() }
+    if (what & (lane.IN | lane.GONE)) != 0 {
+        let more = true
+        let open = true
+        while more && open {
+            let room = std.mem.take(mut m.room)
+            open = lane.pull(m.fd, mut room, mut m.got, mut more)
+            m.room = room
+        }
+        if !m.authed {
+            let at: u64 = 0
+            if lane.next_line(m.got, mut at) is .Some(l) {
+                let s = std.text.from_utf8_lossy(l)
+                lane.consume(mut m.got, at)
+                if s.starts_with("OK ") {
+                    m.authed = true
+                    m.out.push_str("BEGIN\r\n")
+                    m.send_call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", "", std.bytes.Bytes.new())
+                    let req = std.bytes.Bytes.new()
+                    db_str(mut req, MPRIS_BUS)
+                    db_u32(mut req, 4) // DBUS_NAME_FLAG_DO_NOT_QUEUE
+                    m.send_call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", "su", req)
+                } else {
+                    m.close(now)
+                    return true
+                }
+            }
+        }
+        if m.authed { m.parse_messages() }
+        if !open { m.close(now) }
+    }
+    true
+}
+
+fn rd_u32(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+fn rd_u64(b: [u8], at: u64) -> u64 {
+    rd_u32(b, at).to_u64() | (rd_u32(b, at + 4).to_u64() << 32)
+}
+
+@overflow(wrap) fn u64_to_i64(n: u64) -> i64 { if n < 0x8000000000000000 { n.to_i64() } else { -((~n).to_i64()) - 1 } }
+
+fn Mpris.parse_messages(mut m: Mpris) needs { lane.C } {
+    while m.got.len() >= 16 {
+        let b = m.got.view_of()
+        if b[0] != 'l' { m.got.clear(); return }
+        let msg_type = b[1]
+        let body_len = rd_u32(b, 4).to_u64()
+        let serial = rd_u32(b, 8)
+        let hdr_len = rd_u32(b, 12).to_u64()
+        let body_start = 16 + ((hdr_len + 7) / 8) * 8
+        let total = body_start + body_len
+        if total > 4 * 1024 * 1024 { m.got.clear(); return }
+        if m.got.len() < total { return }
+        let msg = b[0..total].to_vec()
+        lane.consume(mut m.got, total)
+        if msg_type == 1 { m.handle_method_call(msg, serial, hdr_len, body_start, body_len) }
+    }
+}
+
+fn skip_align(at: u64, to: u64) -> u64 { (at + to - 1) / to * to }
+
+fn read_dbus_str(b: [u8], mut at: u64) -> str {
+    at = skip_align(at, 4)
+    if at + 4 > b.len() { at = b.len(); return "" }
+    let n = rd_u32(b, at).to_u64()
+    at += 4
+    if at + n + 1 > b.len() { at = b.len(); return "" }
+    let s = std.text.from_utf8_slice(b[at..at + n]) ?? ""
+    at += n + 1
+    s
+}
+
+fn Mpris.handle_method_call(mut m: Mpris, msg: [u8], serial: u32, hdr_len: u64, body_start: u64, body_len: u64) needs { lane.C } {
+    let iface = ""
+    let member = ""
+    let sender = ""
+    let at: u64 = 16
+    let hdr_end = 16 + hdr_len
+    while at < hdr_end && at < msg.len() {
+        at = skip_align(at, 8)
+        if at + 3 > hdr_end { break }
+        let code = msg[at]
+        at += 1
+        let sig_len = msg[at].to_u64()
+        at += 1
+        let sig = if at + sig_len < msg.len() { std.text.from_utf8_slice(msg[at..at + sig_len]) ?? "" } else { "" }
+        at += sig_len + 1
+        if sig == "s" || sig == "o" {
+            let val = read_dbus_str(msg, mut at)
+            if code == 2 { iface = val }
+            else if code == 3 { member = val }
+            else if code == 7 { sender = val }
+        } else if sig == "g" {
+            if at < msg.len() { let gl = msg[at].to_u64(); at += 1 + gl + 1 }
+        } else if sig == "u" {
+            at = skip_align(at, 4) + 4
+        } else { break }
+    }
+
+    let body = msg[body_start..body_start + body_len]
+    if iface == DBUS_PROPS {
+        let bat: u64 = 0
+        let target_iface = read_dbus_str(body, mut bat)
+        if member == "GetAll" {
+            let rep = std.bytes.Bytes.with_capacity(512)
+            if target_iface == MPRIS_ROOT { encode_root_props(mut rep) }
+            else { encode_player_props(mut rep, m.state) }
+            m.send_reply(sender, serial, "a{sv}", rep)
+            return
+        }
+        if member == "Get" {
+            let prop = read_dbus_str(body, mut bat)
+            let rep = std.bytes.Bytes.with_capacity(256)
+            if target_iface == MPRIS_ROOT {
+                if prop == "Identity" { db_sig(mut rep, "s"); db_str(mut rep, "apportd Music") }
+                else if prop == "DesktopEntry" { db_sig(mut rep, "s"); db_str(mut rep, "apportd") }
+                else if prop == "CanQuit" || prop == "CanRaise" || prop == "HasTrackList" { db_sig(mut rep, "b"); db_bool(mut rep, false) }
+                else { m.send_error(sender, serial, "org.freedesktop.DBus.Error.InvalidArgs", "unknown prop"); return }
+            } else {
+                if prop == "PlaybackStatus" { db_sig(mut rep, "s"); db_str(mut rep, playback_status(m.state)) }
+                else if prop == "Position" { db_sig(mut rep, "x"); db_i64(mut rep, m.state.pos_us) }
+                else if prop == "Metadata" { db_sig(mut rep, "a{sv}"); encode_metadata(mut rep, m.state) }
+                else if prop == "Volume" { db_sig(mut rep, "d"); db_f64(mut rep, m.state.vol) }
+                else if prop == "Rate" || prop == "MinimumRate" || prop == "MaximumRate" { db_sig(mut rep, "d"); db_f64(mut rep, 1.0) }
+                else if prop == "CanGoNext" { db_sig(mut rep, "b"); db_bool(mut rep, m.state.can_next) }
+                else if prop == "CanGoPrevious" { db_sig(mut rep, "b"); db_bool(mut rep, m.state.can_prev) }
+                else if prop == "CanPlay" || prop == "CanPause" || prop == "CanControl" { db_sig(mut rep, "b"); db_bool(mut rep, true) }
+                else if prop == "CanSeek" { db_sig(mut rep, "b"); db_bool(mut rep, m.state.dur_us > 0) }
+                else if prop == "LoopStatus" { db_sig(mut rep, "s"); db_str(mut rep, "None") }
+                else { m.send_error(sender, serial, "org.freedesktop.DBus.Error.InvalidArgs", "unknown prop"); return }
+            }
+            m.send_reply(sender, serial, "v", rep)
+            return
+        }
+        m.send_reply(sender, serial, "", std.bytes.Bytes.new())
+        return
+    }
+    if iface == MPRIS_PLAYER {
+        if member == "Play" { m.cmds.push(MprisCmd { what: "play" }) }
+        else if member == "Pause" { m.cmds.push(MprisCmd { what: "pause" }) }
+        else if member == "PlayPause" { m.cmds.push(MprisCmd { what: "toggle" }) }
+        else if member == "Stop" { m.cmds.push(MprisCmd { what: "stop" }) }
+        else if member == "Next" { m.cmds.push(MprisCmd { what: "next" }) }
+        else if member == "Previous" { m.cmds.push(MprisCmd { what: "prev" }) }
+        else if member == "Seek" && body.len() >= 8 {
+            m.cmds.push(MprisCmd { what: "seek", arg: u64_to_i64(rd_u64(body, 0)) })
+        } else if member == "SetPosition" {
+            let bat: u64 = 0
+            read_dbus_str(body, mut bat)
+            bat = skip_align(bat, 8)
+            if bat + 8 <= body.len() { m.cmds.push(MprisCmd { what: "setpos", arg: u64_to_i64(rd_u64(body, bat)) }) }
+        }
+        m.send_reply(sender, serial, "", std.bytes.Bytes.new())
+        return
+    }
+    m.send_reply(sender, serial, "", std.bytes.Bytes.new())
+}
+
+pub fn Mpris.drain(mut m: Mpris) -> Vec<MprisCmd> { std.mem.take(mut m.cmds) }

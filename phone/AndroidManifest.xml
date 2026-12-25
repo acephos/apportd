@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="dev.acephos.apportd"
-    android:versionCode="16"
-    android:versionName="0.1.15">
+    android:versionCode="17"
+    android:versionName="0.1.16">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
     <uses-permission android:name="android.permission.INTERNET" />
@@ -14,6 +14,7 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <!-- apportd updates itself: see android/Updater.kt. -->
@@ -40,8 +41,8 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-            <!-- A reel or post shared from Instagram or X, for Doom. -->
-            <intent-filter android:label="Play in Doom">
+            <!-- Shared links: YouTube Music plays on omace; Instagram and X open in Doom. -->
+            <intent-filter android:label="Play on omace">
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="text/plain" />
@@ -56,6 +57,9 @@
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Waits on the owner's own computer for changes that need their answer" />
         </service>
+        <service android:name="dev.acephos.apportd.MusicSession" android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
+        <receiver android:name="dev.acephos.apportd.MusicAction" android:exported="false" />
         <receiver android:name="dev.acephos.apportd.Started" android:process=":watch" android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />

@@ -12,6 +12,7 @@ The server is written in [Blood](https://github.com/anomalyco/blood), the app in
 </div>
 
 - **Wall** switches the living picture on both monitors, drawn by [wall](https://github.com/acephos/wall).
+- **Music** plays from your YouTube Music account out of omace's speaker over Tailscale, with search, your playlists, liked songs, editable queue, synced lyrics, lock-screen controls, hardware volume buttons, and `Share → apportd`.
 - **Doom** is the remote for [Doomscroller](https://github.com/acephos/doomscroller). Share a reel or a post from Instagram or X to apportd and it plays on the monitor.
 - **Machines** says first whether something needs you, and what to do about it. Then how busy, how warm and how full each computer is.
 - **Controls** sets volume, screens, brightness, fans and media, on one computer or both.
@@ -57,6 +58,7 @@ git clone -b doom https://github.com/acephos/rune rune-doom
 The doomscroller repo's `deploy/rune.sh` checks Rune out at the commit Doom is built with.
 
 - **Server:** `server/build.sh` tests and builds it with [Blood](https://github.com/anomalyco/blood) (with `duo`: `duo run -m 2 --get server/apportd-server -- server/build.sh`), then run `server/apportd-server`; `server/apportd.service` is a systemd user unit for it. Connections, the line to the phone and the programs it runs are the parts it shares with Doomscroller's server, `lane/blood/` in the doomscroller repo. `APPORTD_BIND` overrides the address it listens on. `server/try.py` tries it in a private network with a made-up `duo`, Tailscale, rules and gaming programs and wall; `server/try.py ./apportd-server bench` times it.
+- **Music server:** `music/build.sh` tests and builds `apportd-music` in pure 0-unsafe Blood (`duo run -m 2 --get music/apportd-music -- music/build.sh`), listening on port 7670 (Tailscale + loopback); `music/apportd-music.service` is its systemd user unit and `music/try.py` runs silent MPRIS, reliability and latency checks.
 - **Phone:** `phone/build.sh` builds the APK, signs it, and puts it where the server serves it. With `duo` installed the Rust library compiles through `duo run` and comes back to `phone/out/`; packaging and signing stay on the computer that has the key. `APPORTD_SERVE=folder` puts the APK somewhere else, for tests. Without `duo` it compiles locally, and `PREBUILT_SO=path` skips the compile.
 
 [How it works](docs/how-it-works.md) has the words the phone and the server exchange, who may decide what, and how to add a mini-app. Machines, Controls, Jobs, Rules and Gaming are faces of

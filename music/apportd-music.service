@@ -1,0 +1,14 @@
+[Unit]
+Description=apportd YouTube Music server (Tailscale only)
+After=network-online.target pipewire-pulse.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/apportd-music
+Restart=always
+RestartSec=1
+CPUWeight=1000
+MemorySwapMax=0
+
+[Install]
+WantedBy=default.target

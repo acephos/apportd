@@ -8,7 +8,8 @@ The first screen asks for the computer's Tailscale address. apportd keeps it, an
 
 ```
 phone/    the Android app (apportd-phone)
-server/   apportd-server, which runs on the computer, in Blood
+server/   apportd-server, which runs on the computer, in Blood (port 7668)
+music/    apportd-music, YouTube Music server on the computer, in Blood (port 7670)
 ```
 
 `apportd-server` listens on the computer's Tailscale address and on loopback, port 7668. The phone keeps one line to it, over TCP and UDP, that a lost packet doesn't stall (`lane` in the doomscroller repo): `L <look>` switches the wall, and the server answers with the current look and `V <versionCode>` of the APK it serves. `GET /apportd.apk` downloads that APK, from an offset with `Range: bytes=N-`, and `GET /apportd.json` gives its versionCode, size and SHA-256.

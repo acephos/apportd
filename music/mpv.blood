@@ -1,0 +1,227 @@
+/// Persistent `mpv --idle` audio backend over Unix JSON IPC socket inside epoll.
+/// Zero cold-start delay once running, gapless append support, and `--ao=null` for silent tests.
+namespace music
+
+pub struct MpvEvent {
+    kind: u8 // 1 = pos, 2 = dur, 3 = pause, 4 = idle, 5 = eof, 6 = end_file, 7 = start_file, 8 = connected
+    num: i64 = 0 // ms for pos/dur, reason code for end_file
+    flag: bool = false
+}
+
+pub struct Mpv {
+    ep: i32
+    sock_path: str
+    null_audio: bool = false
+    fd: i32 = -1
+    watched: u32 = 0
+    connect_at: i64 = 0
+    ready: bool = false
+    got: std.bytes.Bytes
+    out: std.bytes.Bytes
+    pending_cmds: Vec<str> = []
+    events: Vec<MpvEvent> = []
+    room: Vec<u8> = std.Vec.zeroed_u8(8192)
+    req_id: u64 = 10
+}
+
+pub fn Mpv.new(ep: i32, sock_path: str, null_audio: bool) -> Mpv {
+    Mpv { ep, sock_path: sock_path.clone(), null_audio, got: std.bytes.Bytes.new(), out: std.bytes.Bytes.new() }
+}
+
+/// Command line arguments to spawn persistent mpv.
+pub fn Mpv.argv(m: Mpv) -> Vec<str> {
+    let args: Vec<str> = [
+        "mpv"
+        "--idle=yes"
+        "--no-video"
+        "--audio-display=no"
+        "--gapless-audio=yes"
+        "--cache=yes"
+        "--demuxer-max-bytes=16MiB"
+        "--demuxer-max-back-bytes=4MiB"
+        "--terminal=no"
+        "--no-config"
+        "--ytdl=no"
+        "--input-ipc-server=${m.sock_path}"
+    ]
+    if m.null_audio {
+        args.push("--ao=null")
+    } else {
+        args.push("--pipewire-buffer=45")
+    }
+    args
+}
+
+pub fn Mpv.close(mut m: Mpv) needs { lane.C } {
+    if m.fd >= 0 {
+        lane.C.watch(m.ep, 2, m.fd, lane.Event {})
+        lane.C.close(m.fd)
+        m.fd = -1
+    }
+    m.ready = false
+    m.watched = 0
+    m.got.clear()
+    m.out.clear()
+}
+
+pub fn Mpv.try_connect(mut m: Mpv, now: i64) -> bool needs { lane.C } {
+    if m.fd >= 0 { return true }
+    let fd = lane.reach(m.sock_path)
+    if fd < 0 {
+        m.connect_at = now + 50 * lane.MS
+        return false
+    }
+    m.fd = fd
+    m.ready = true
+    m.watched = lane.IN
+    lane.C.watch(m.ep, 1, fd, lane.Event { what: lane.IN, fd })
+    // Observe properties once on connect: purely event-driven, no polling!
+    m.send_raw("{\"command\":[\"observe_property\",1,\"pause\"]}\n")
+    m.send_raw("{\"command\":[\"observe_property\",2,\"time-pos\"]}\n")
+    m.send_raw("{\"command\":[\"observe_property\",3,\"duration\"]}\n")
+    m.send_raw("{\"command\":[\"observe_property\",4,\"idle-active\"]}\n")
+    m.send_raw("{\"command\":[\"observe_property\",5,\"eof-reached\"]}\n")
+    let queued = std.mem.take(mut m.pending_cmds)
+    for c in queued { m.send_raw(c) }
+    m.events.push(MpvEvent { kind: 8 })
+    true
+}
+
+fn Mpv.send_raw(mut m: Mpv, line: str) needs { lane.C } {
+    if m.fd < 0 {
+        if m.pending_cmds.len() > 8 { let _ = try m.pending_cmds.remove(0) }
+        m.pending_cmds.push(line.clone())
+        return
+    }
+    m.out.push_str(line)
+    m.flush()
+}
+
+fn Mpv.flush(mut m: Mpv) needs { lane.C } {
+    if m.fd < 0 { return }
+    while !m.out.is_empty() {
+        let n = lane.push(m.fd, m.out)
+        if n < 0 { m.close(); return }
+        if n == 0 { break }
+        lane.consume(mut m.out, n.to_u64())
+    }
+    let want: u32 = if !m.out.is_empty() { lane.IN | lane.OUT } else { lane.IN }
+    if want != m.watched {
+        m.watched = want
+        lane.C.watch(m.ep, 3, m.fd, lane.Event { what: want, fd: m.fd })
+        ()
+    }
+}
+
+pub fn Mpv.load_replace(mut m: Mpv, url: str) needs { lane.C } {
+    let out = std.bytes.Bytes.with_capacity(url.len() + 64)
+    out.push_str("{\"command\":[\"loadfile\",")
+    lane.quote(mut out, url)
+    out.push_str(",\"replace\"]}\n")
+    m.send_raw(out.to_str() ?? "")
+    m.set_pause(false)
+}
+
+pub fn Mpv.load_append(mut m: Mpv, url: str) needs { lane.C } {
+    let out = std.bytes.Bytes.with_capacity(url.len() + 64)
+    out.push_str("{\"command\":[\"loadfile\",")
+    lane.quote(mut out, url)
+    out.push_str(",\"append\"]}\n")
+    m.send_raw(out.to_str() ?? "")
+}
+
+pub fn Mpv.clear_playlist(mut m: Mpv) needs { lane.C } {
+    m.send_raw("{\"command\":[\"playlist-clear\"]}\n")
+}
+
+pub fn Mpv.set_pause(mut m: Mpv, paused: bool) needs { lane.C } {
+    m.send_raw("{\"command\":[\"set_property\",\"pause\",${if paused { "true" } else { "false" }}]}\n")
+}
+
+pub fn Mpv.stop(mut m: Mpv) needs { lane.C } {
+    m.send_raw("{\"command\":[\"stop\"]}\n")
+}
+
+pub fn Mpv.seek_ms(mut m: Mpv, ms: i64) needs { lane.C } {
+    let secs = ms / 1000
+    let rem = std.num.max(ms % 1000, 0)
+    let pad = if rem < 10 { "00$rem" } else if rem < 100 { "0$rem" } else { "$rem" }
+    m.send_raw("{\"command\":[\"seek\",$secs.$pad,\"absolute\"]}\n")
+}
+
+pub fn Mpv.on(mut m: Mpv, fd: i32, what: u32) -> bool needs { lane.C } {
+    if m.fd < 0 || fd != m.fd { return false }
+    if (what & lane.OUT) != 0 { m.flush() }
+    if m.fd < 0 { return true }
+    if (what & (lane.IN | lane.GONE)) != 0 {
+        let more = true
+        let open = true
+        while more && open {
+            let room = std.mem.take(mut m.room)
+            open = lane.pull(m.fd, mut room, mut m.got, mut more)
+            m.room = room
+        }
+        let got = std.mem.replace(mut m.got, move std.bytes.Bytes.new())
+        let at: u64 = 0
+        while lane.next_line(got, mut at) is .Some(l) {
+            m.parse_line(std.text.from_utf8_lossy(l))
+        }
+        lane.consume(mut got, at)
+        m.got = got
+        if !open { m.close() }
+    }
+    true
+}
+
+fn parse_float_ms(v: [u8]) -> i64 {
+    if v.len() == 0 || v[0] == 'n' { return -1 } // null
+    let neg = false
+    let i: u64 = 0
+    if v[0] == '-' { neg = true; i = 1 }
+    let whole: i64 = 0
+    while i < v.len() && lane.digit(v[i]) { whole = whole * 10 + (v[i] - '0').to_i64(); i += 1 }
+    let frac: i64 = 0
+    let mul: i64 = 100
+    if i < v.len() && v[i] == '.' {
+        i += 1
+        while i < v.len() && lane.digit(v[i]) && mul > 0 {
+            frac += (v[i] - '0').to_i64() * mul
+            mul /= 10
+            i += 1
+        }
+    }
+    let ms = whole * 1000 + frac
+    if neg { -ms } else { ms }
+}
+
+fn Mpv.parse_line(mut m: Mpv, line: str) {
+    let b: [u8] = line
+    if !lane.is_object(b) { return }
+    let ev = lane.inside(lane.field(b, "event"))
+    let ev_s = std.text.from_utf8_slice(ev) ?? ""
+    if ev_s == "property-change" {
+        let id = lane.count(lane.field(b, "id"))
+        let data = lane.field(b, "data")
+        if id == 1 { // pause
+            m.events.push(MpvEvent { kind: 3, flag: lane.is_true(data) })
+        } else if id == 2 { // time-pos
+            let ms = parse_float_ms(data)
+            if ms >= 0 { m.events.push(MpvEvent { kind: 1, num: ms }) }
+        } else if id == 3 { // duration
+            let ms = parse_float_ms(data)
+            if ms > 0 { m.events.push(MpvEvent { kind: 2, num: ms }) }
+        } else if id == 4 { // idle-active
+            m.events.push(MpvEvent { kind: 4, flag: lane.is_true(data) })
+        } else if id == 5 { // eof-reached
+            if lane.is_true(data) { m.events.push(MpvEvent { kind: 5, flag: true }) }
+        }
+    } else if ev_s == "end-file" {
+        let reason = std.text.from_utf8_slice(lane.inside(lane.field(b, "reason"))) ?? ""
+        let code: i64 = if reason == "eof" { 1 } else if reason == "error" { 2 } else { 0 }
+        m.events.push(MpvEvent { kind: 6, num: code })
+    } else if ev_s == "start-file" {
+        m.events.push(MpvEvent { kind: 7 })
+    }
+}
+
+pub fn Mpv.drain(mut m: Mpv) -> Vec<MpvEvent> { std.mem.take(mut m.events) }

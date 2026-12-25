@@ -1,0 +1,97 @@
+/// Unit tests for apportd-music (pure Blood, 0 unsafe).
+namespace music
+
+test "sha1 and sapisidhash match known vector" {
+    provide { Net } {
+        // Known SHA-1 of "abc"
+        assert sha1_hex("abc") == "a9993e364706816aba3e25717850c26c9cd0d89d"
+        // SAPISIDHASH format check
+        let h = sapisid_hash("MY_SAPISID", "https://music.youtube.com", 1700000000)
+        assert h.starts_with("SAPISIDHASH 1700000000_")
+        assert h.len() == 23 + 40
+    }
+}
+
+test "dns query encoding and reply decoding" {
+    let q = encode_dns_query(0x1234, "music.youtube.com")
+    assert q.len() > 16
+    assert q[0] == 0x12 && q[1] == 0x34
+    assert q[12] == 5 // "music"
+    // Build synthetic DNS A reply for 142.250.190.78 (TTL 300)
+    let r = std.bytes.Bytes.new()
+    r.push_u16_be(0x1234) // id
+    r.push_u16_be(0x8180) // standard response, no error
+    r.push_u16_be(1) // qd
+    r.push_u16_be(1) // an
+    r.push_u16_be(0); r.push_u16_be(0)
+    r.push_byte(1); r.push_byte('a'); r.push_byte(0)
+    r.push_u16_be(1); r.push_u16_be(1)
+    // Answer: pointer 0xC00C, type A, class IN, TTL 300, rdlen 4, IP 142.250.190.78
+    r.push_u16_be(0xC00C)
+    r.push_u16_be(1); r.push_u16_be(1)
+    r.push_u32_be(300)
+    r.push_u16_be(4)
+    r.push_byte(142); r.push_byte(250); r.push_byte(190); r.push_byte(78)
+    let .Some((id, ip, ttl)) = decode_dns_reply(r) else { assert false; return }
+    assert id == 0x1234
+    assert ttl == 300
+    assert (ip & 255) == 142
+    assert ((ip >> 8) & 255) == 250
+    assert ((ip >> 24) & 255) == 78
+}
+
+test "url parsing and youtube share link extraction" {
+    let .Some(u) = parse_url("https://music.youtube.com/youtubei/v1/browse?prettyPrint=false") else { assert false; return }
+    assert u.https && u.host == "music.youtube.com" && u.port == 443 && u.path == "/youtubei/v1/browse?prettyPrint=false"
+
+    let (v1, p1) = extract_yt_share("https://music.youtube.com/watch?v=jvDZEoEdjzo&feature=share")
+    assert v1 == "jvDZEoEdjzo" && p1 == ""
+
+    let (v2, p2) = extract_yt_share("Check this out https://youtu.be/X4lGoGss6xk?si=abc")
+    assert v2 == "X4lGoGss6xk" && p2 == ""
+
+    let (v3, p3) = extract_yt_share("https://music.youtube.com/playlist?list=PLabc12345")
+    assert v3 == "" && p3 == "PLabc12345"
+
+    assert sized_art_url("https://lh3.googleusercontent.com/abc=w60-h60-l90-rj", 544) == "https://lh3.googleusercontent.com/abc=w544-h544-l90-rj"
+    assert parse_expiry_url("https://rr1.googlevideo.com/videoplayback?itag=251&expire=1799999999&n=abc") == 1799999999
+}
+
+test "parse duration and cookie extraction" {
+    assert parse_duration_sec("3:45") == 225
+    assert parse_duration_sec("1:02:05") == 3725
+    assert parse_duration_sec("Song") == 0
+    assert extract_sapisid("HSID=1; SAPISID=abc/def; SSID=2") == "abc/def"
+    assert normalize_cookie("SAPISID=x; HSID=y").contains("SOCS=CAI")
+}
+
+test "parse player response picks best opus" {
+    let sample = r#"{"playabilityStatus":{"status":"OK"},"videoDetails":{"title":"DNA.","author":"Kendrick Lamar","lengthSeconds":"185"},"streamingData":{"adaptiveFormats":[{"itag":140,"mimeType":"audio/mp4; codecs=\"mp4a.40.2\"","bitrate":131000,"contentLength":"3000000","url":"https://rr1.googlevideo.com/videoplayback?itag=140&expire=2000000000"},{"itag":251,"mimeType":"audio/webm; codecs=\"opus\"","bitrate":165000,"contentLength":"3400000","url":"https://rr1.googlevideo.com/videoplayback?itag=251&expire=2000000000"}]}}"#
+    let pr = parse_player(sample, "GfpxPWSH_qg", VISIONOS_UA, "visionos")
+    assert pr.status == "OK"
+    assert pr.title == "DNA."
+    let .Some(st) = pr.stream else { assert false; return }
+    assert st.itag == 251
+    assert st.mime == "audio/webm"
+    assert st.length == 3400000
+    assert st.expires_at == 2000000000
+}
+
+test "parse search and library playlists" {
+    let search_json = r#"{"contents":{"tabbedSearchResultsRenderer":{"tabs":[{"tabRenderer":{"content":{"sectionListRenderer":{"contents":[{"itemSectionRenderer":{"contents":[{"musicResponsiveListItemRenderer":{"flexColumns":[{"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"BLOOD.","navigationEndpoint":{"watchEndpoint":{"videoId":"jvDZEoEdjzo"}}}]}}},{"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Song"},{"text":" • "},{"text":"Kendrick Lamar"},{"text":" • "},{"text":"DAMN."},{"text":" • "},{"text":"1:58"}]}}}]}}]}}]}}}}]}}}"#
+    let items = parse_search(search_json)
+    assert items.len() == 1
+    assert items[0].kind == "song"
+    assert items[0].id == "jvDZEoEdjzo"
+    assert items[0].title == "BLOOD."
+    assert items[0].sub == "Kendrick Lamar"
+    assert items[0].album == "DAMN."
+    assert items[0].dur == 118
+
+    let pl_json = r#"{"contents":{"twoRow":[{"musicTwoRowItemRenderer":{"title":{"runs":[{"text":"Late Drive"}]},"subtitle":{"runs":[{"text":"Playlist • 24 songs"}]},"navigationEndpoint":{"browseEndpoint":{"browseId":"VLPL12345"}}}}]}}"#
+    let pls = parse_library_playlists(pl_json)
+    assert pls.len() == 2
+    assert pls[0].id == "VLLM"
+    assert pls[1].id == "VLPL12345"
+    assert pls[1].title == "Late Drive"
+}

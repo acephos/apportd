@@ -156,6 +156,7 @@ object Updater : Application.ActivityLifecycleCallbacks {
         top = activity
         Radio.awake(true)
         Bell.look()
+        MusicSession.ensure(app)
         back()
     }
     override fun onActivityPaused(activity: Activity) = Radio.awake(false)

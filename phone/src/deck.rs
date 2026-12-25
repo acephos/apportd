@@ -245,8 +245,10 @@ pub fn home_view(s: &Apportd, w: f32, h: f32) -> El {
 
     let pad_gap = 12.0;
     let pad_w = (w - pad_gap) / 2.0;
-    let pad_h = 158.0;
+    let pad_h = 132.0;
+    let go = |route: Route| move |s: &mut Apportd, tx: &mut Tx| { s.route = route; tx.instant(); };
 
+    let music_playing = s.music.online && s.music.state.playing && !s.music.state.stopped;
     let pads = row().w(w).h(pad_h).gap(pad_gap)
         .child(deck_pad(
             "pad_wall",
@@ -257,38 +259,39 @@ pub fn home_view(s: &Apportd, w: f32, h: f32) -> El {
             on_fill_color(wall_acc),
             pad_w,
             pad_h,
-            |s, tx| {
-                s.route = Route::Wall;
-                tx.instant();
-            },
+            go(Route::Wall),
         ))
         .child(deck_pad(
-            "pad_doom",
-            "Doom",
-            doom_sub,
-            &IC_DOOM,
-            doom_bg,
+            "pad_music",
+            "Music",
+            music::pad_words(s),
+            &music::IC_MUSIC,
+            if music_playing { red() } else { card() },
             ink(),
             pad_w,
             pad_h,
-            |s, tx| {
-                s.route = Route::Doom;
-                tx.instant();
-            },
+            go(Route::Music),
         ));
 
-    let go = |route: Route| move |s: &mut Apportd, tx: &mut Tx| { s.route = route; tx.instant(); };
     let needs = s.deck.sys.snap.as_ref().is_some_and(|snap| machines::needs(&snap.machines).0 > 0);
-    let more = row().w(w).h(pad_h).gap(pad_gap)
-        .child(deck_pad("pad_machines", "Machines", system::pad_words(s, Route::Machines), &system::IC_MACHINES, if needs { orange() } else { card() }, if needs { black() } else { ink() }, pad_w, pad_h, go(Route::Machines)))
-        .child(deck_pad("pad_controls", "Controls", system::pad_words(s, Route::Controls), &system::IC_CONTROLS, card(), ink(), pad_w, pad_h, go(Route::Controls)));
-    let last = row().w(w).h(pad_h).gap(pad_gap)
-        .child(deck_pad("pad_jobs", "Jobs", system::pad_words(s, Route::Jobs), &system::IC_JOBS, card(), ink(), pad_w, pad_h, go(Route::Jobs)))
-        .child(deck_pad("pad_rules", "Rules", rules::pad_words(s), &rules::IC_RULES, if s.rules.told.is_some_and(|n| n > 0) { ink() } else { card() }, if s.rules.told.is_some_and(|n| n > 0) { black() } else { ink() }, pad_w, pad_h, go(Route::Rules)));
+    let row2 = row().w(w).h(pad_h).gap(pad_gap)
+        .child(deck_pad("pad_doom", "Doom", doom_sub, &IC_DOOM, doom_bg, ink(), pad_w, pad_h, go(Route::Doom)))
+        .child(deck_pad("pad_machines", "Machines", system::pad_words(s, Route::Machines), &system::IC_MACHINES, if needs { orange() } else { card() }, if needs { black() } else { ink() }, pad_w, pad_h, go(Route::Machines)));
+    let row3 = row().w(w).h(pad_h).gap(pad_gap)
+        .child(deck_pad("pad_controls", "Controls", system::pad_words(s, Route::Controls), &system::IC_CONTROLS, card(), ink(), pad_w, pad_h, go(Route::Controls)))
+        .child(deck_pad("pad_jobs", "Jobs", system::pad_words(s, Route::Jobs), &system::IC_JOBS, card(), ink(), pad_w, pad_h, go(Route::Jobs)));
+    let rules_pad = deck_pad("pad_rules", "Rules", rules::pad_words(s), &rules::IC_RULES, if s.rules.told.is_some_and(|n| n > 0) { ink() } else { card() }, if s.rules.told.is_some_and(|n| n > 0) { black() } else { ink() }, pad_w, pad_h, go(Route::Rules));
 
-    col().w(w).h(h).gap(22.0)
+    col().w(w).h(h).gap(18.0)
         .child(header)
-        .child(col().w(w).gap(pad_gap).child(pads).child(more).child(last).children(game::pad(&s.game, w)))
+        .child(
+            col().w(w).gap(pad_gap)
+                .child(pads)
+                .child(row2)
+                .child(row3)
+                .child(row().w(w).h(pad_h).gap(pad_gap).child(rules_pad))
+                .children(game::pad(&s.game, w)),
+        )
 }
 
 /// One 4-across squircle wall pad — matches Doom's `Like | Repost | Following | Send` row.
@@ -520,8 +523,16 @@ pub fn host_sheet(s: &Apportd, w: f32, h: f32) -> El {
         "Offline".into()
     };
 
+    let music_status = if s.music.online {
+        "Connected".into()
+    } else {
+        "Offline".into()
+    };
+
     let status_card = col().w(w).radius(22.0).continuous_corners().fill(card()).py(4.0)
         .child(info_row("Wall", wall_status, w))
+        .child(el().w(w - 36.0).h(1.0).ml(18.0).fill(Color::srgb(0x232329)))
+        .child(info_row("Music", music_status, w))
         .child(el().w(w - 36.0).h(1.0).ml(18.0).fill(Color::srgb(0x232329)))
         .child(info_row("Doom", doom_status, w))
         .child(el().w(w - 36.0).h(1.0).ml(18.0).fill(Color::srgb(0x232329)))
