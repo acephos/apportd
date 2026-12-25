@@ -2080,9 +2080,7 @@ fn Server.tend(mut s: Server) -> i64 needs { lane.C, Net } {
 
     // Keep warm persistent solver.js alive (for 295 kbps Premium Opus in ~250 ms cold / <8 ms preloaded!)
     if !s.solver_path.is_empty() && s.solver_kid == 0 && s.solver_start_at <= s.now {
-        let allow_r = "--allow-read=/usr/lib,${s.home}"
-        let allow_w = "--allow-write=${s.home}/.cache/apportd-music"
-        s.solver_kid = s.kids.run(["deno", "run", allow_r, allow_w, s.solver_path.clone()], KidAbout { kind: .Solver }, true, true, s.now, lane.NEVER)
+        s.solver_kid = s.kids.run(["/usr/bin/bun", s.solver_path.clone()], KidAbout { kind: .Solver }, true, true, s.now, lane.NEVER)
         s.solver_start_at = s.now + 5 * lane.SECOND
     }
     if !s.solver_path.is_empty() && s.solver_kid == 0 { next = std.num.min(next, s.solver_start_at) }
