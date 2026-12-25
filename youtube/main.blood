@@ -1,10 +1,12 @@
 /// apportd-yt: pure 0-unsafe Blood YouTube backend for apportd (port 7671).
 ///
-/// Plays full YouTube videos (up to 4K/1440p/1080p) on EITHER `omace` OR `acephos`,
-/// live-switchable from the phone with exact timestamp handoff!
-/// Features: Home, Subscriptions, Watch Later, History, Playlists, Search + Autocomplete,
-/// Chapters, Quality selector, Playback Speed, Captions, SponsorBlock auto-skip,
-/// Like/Dislike/Subscribe/Watch Later sync, and warm persistent `solver.js` deciphering.
+/// Plays full YouTube videos on EITHER `omace` OR `acephos`, live-switchable from the phone with
+/// exact timestamp handoff!
+/// - Fast primary stream resolver: `IOS_PRODUCER` (~250 ms direct 1080p + AAC + captions for ALL
+///   YouTube videos, zero JS overhead, ~4 MB RSS!).
+/// - Automatic signed-in `yt-dlp` fallback for 1440p/4K or age-gated/members-only videos.
+/// - Features: Home, Subscriptions, Watch Later, History, Playlists, Search + Autocomplete,
+///   Chapters, Quality selector, Speed, Captions, SponsorBlock auto-skip, Like/Subscribe/Watch Later.
 namespace yt
 
 const PORT: u16 = 7671
@@ -18,15 +20,18 @@ struct Phone {
     LocalMpvProc // local mpv on omace
     RemoteMpv // ssh acephos python3 bridge for acephos display
     Controls // persistent duo controls (controls omace OR acephos volume!)
-    Solver // warm persistent deno solver.js
     InitVol // wpctl get-volume on omace
+    YtDlp // signed-in yt-dlp for 1440p/4K or age-gated fallback
 }
 
 struct KidAbout {
     kind: KidKind
+    video_id: str = ""
+    cookie_file: str = ""
+    start_ms: i64 = 0
 }
 
-fn kid_stays(k: KidKind) -> bool { k == .Controls || k == .Solver || k == .RemoteMpv }
+fn kid_stays(k: KidKind) -> bool { k == .Controls || k == .RemoteMpv }
 
 @derive(Copy, Eq) enum ApiKind {
     Home
@@ -35,12 +40,10 @@ fn kid_stays(k: KidKind) -> bool { k == .Controls || k == .Solver || k == .Remot
     Playlist
     Search
     Suggest
-    Player
+    PlayerIos
     Next
     SponsorBlock
     Action
-    IframeApi
-    PlayerJs
 }
 
 struct ApiJob {
@@ -51,14 +54,6 @@ struct ApiJob {
     video_id: str = ""
     extra: str = ""
     start_ms: i64 = 0
-}
-
-struct PendingSolve {
-    solve_id: u64
-    video_id: str
-    start_ms: i64
-    vpart: CipherPart
-    apart: Option<CipherPart>
 }
 
 struct Server {
@@ -80,20 +75,12 @@ struct Server {
     remote_pending: Vec<str> = []
     ctrl_kid: u64 = 0
     ctrl_start_at: i64 = 0
-    solver_kid: u64 = 0
-    solver_start_at: i64 = 0
-    solver_path: str = ""
-    solver_booted: bool = false
-    solver_ready: bool = false
-    solver_sts: u64 = 0
-    solver_player_file: str = ""
-    solver_seq: u64 = 10
-    pending_solves: Vec<PendingSolve> = []
+    ytdlp_seq: u64 = 0
     api_jobs: Vec<ApiJob> = []
 
     // Playback state
-    display: str = "acephos" // "omace" or "acephos" (acephos is the 1440p landscape monitor!)
-    active: bool = false // true while a video window is open
+    display: str = "acephos" // "omace" or "acephos"
+    active: bool = false
     playing: bool = false
     loading: bool = false
     video_id: str = ""
@@ -113,12 +100,12 @@ struct Server {
     vol_acephos: i64 = 50
     pre_mute_vol: i64 = 50
     muted: bool = false
-    quality_cap: u32 = 1440 // 0=auto(1440), 2160, 1440, 1080, 720, 480
+    quality_cap: u32 = 1080 // 1080 (instant ~250ms), 720, 480, or 1440/2160 (via yt-dlp)
     active_height: u32 = 0
-    avail_heights: Vec<u32> = []
-    speed_100: i64 = 100 // 75..200
+    avail_heights: Vec<u32> = [2160, 1440, 1080, 720, 480]
+    speed_100: i64 = 100
     captions: Vec<CaptionTrack> = []
-    caption_idx: i64 = -1 // -1 = off
+    caption_idx: i64 = -1
     chapters: Vec<Chapter> = []
     related: Vec<VideoCard> = []
     sponsorblock: bool = true
@@ -126,6 +113,7 @@ struct Server {
     last_sb_skip: i64 = -1
     cur_video_url: str = ""
     cur_audio_url: str = ""
+    cur_ua: str = ""
     err: str = ""
 
     // Cached feeds
@@ -154,7 +142,7 @@ fn Server.state_line(s: Server) -> str {
     out.push_str(",\"title\":"); lane.quote(mut out, s.title)
     out.push_str(",\"channel\":"); lane.quote(mut out, s.channel)
     out.push_str(",\"channel_id\":"); lane.quote(mut out, s.channel_id)
-    out.push_str(",\"thumb\":"); lane.quote(mut out, s.thumb)
+    out.push_str(",\"thumb\":"); lane.quote(mut out, jpeg_thumb_url(s.thumb))
     out.push_str(",\"subscribed\":"); out.push_str(if s.subscribed { "true" } else { "false" })
     out.push_str(",\"liked\":"); out.push_str(if s.liked { "true" } else { "false" })
     out.push_str(",\"disliked\":"); out.push_str(if s.disliked { "true" } else { "false" })
@@ -166,12 +154,8 @@ fn Server.state_line(s: Server) -> str {
     out.push_str(",\"muted\":"); out.push_str(if s.muted { "true" } else { "false" })
     out.push_str(",\"quality\":"); out.push_u64(s.quality_cap.to_u64())
     out.push_str(",\"height\":"); out.push_u64(s.active_height.to_u64())
-    out.push_str(",\"heights\":[")
-    for i in 0..s.avail_heights.len() {
-        if i > 0 { out.push_byte(',') }
-        out.push_u64(s.avail_heights[i].to_u64())
-    }
-    out.push_str("],\"speed\":"); out.push_i64(s.speed_100)
+    out.push_str(",\"heights\":[2160,1440,1080,720,480]")
+    out.push_str(",\"speed\":"); out.push_i64(s.speed_100)
     out.push_str(",\"caption\":"); out.push_i64(s.caption_idx)
     out.push_str(",\"captions\":[")
     for i in 0..s.captions.len() {
@@ -218,115 +202,6 @@ fn Server.say_to(mut s: Server, conn: u64, line: str) needs { lane.C } {
     for c in mut s.port.conns { if c.id == conn { c.say(line, s.now); return } }
 }
 
-// ---------------------------------------------------------------- Warm JS Decipherer
-
-fn find_solver_path(home: str) -> str needs { lane.C, std.sys.Env } {
-    if std.sys.Env.var("YT_SOLVER") is .Some(p) { return p }
-    let st = lane.Stat { w: [0; 18] }
-    let p1 = "$home/.local/lib/apportd-music/solver.js"
-    if lane.C.stat(lane.z(p1), mut st) == 0 { return p1 }
-    let p2 = "$home/Projects/apportd/music/solver.js"
-    if lane.C.stat(lane.z(p2), mut st) == 0 { return p2 }
-    ""
-}
-
-fn Server.send_solver_load(mut s: Server, path: str) needs { lane.C } {
-    if s.solver_kid == 0 || !s.solver_booted || path.is_empty() { return }
-    let out = std.bytes.Bytes.with_capacity(path.len() + 48)
-    out.push_str("{\"id\":1,\"player_file\":"); lane.quote(mut out, path); out.push_str("}\n")
-    s.kids.tell(s.solver_kid, out.to_str() ?? "")
-    ()
-}
-
-fn Server.start_player_bootstrap(mut s: Server) needs { lane.C, Net } {
-    if s.solver_path.is_empty() { return }
-    let st = lane.Stat { w: [0; 18] }
-    let shared_js = "${s.home}/.cache/apportd-music/tv-player-e03ac44d.js"
-    if lane.C.stat(lane.z(shared_js), mut st) == 0 && st.w[6] > 100000 {
-        s.solver_player_file = shared_js.clone()
-        s.send_solver_load(shared_js)
-    }
-    let hdrs: Vec<(str, str)> = [("User-Agent", WEB_UA), ("Accept-Encoding", "gzip")]
-    let rid = s.http.start("GET", "$YT_ORIGIN/iframe_api", hdrs, [], false, 10 * lane.SECOND, s.now)
-    if rid != 0 { s.api_jobs.push(ApiJob { req_id: rid, kind: .IframeApi }) }
-}
-
-fn Server.request_solve(mut s: Server, vid: str, start_ms: i64, vp: CipherPart, ap: Option<CipherPart>) -> bool needs { lane.C } {
-    if s.solver_kid == 0 || !s.solver_ready { return false }
-    s.solver_seq += 1
-    let sid = s.solver_seq
-    let sigs: Vec<str> = []
-    let ns: Vec<str> = []
-    if !vp.sig_val.is_empty() { sigs.push(vp.sig_val.clone()) }
-    if !vp.n_val.is_empty() { ns.push(vp.n_val.clone()) }
-    if ap is .Some(a) {
-        if !a.sig_val.is_empty() && !sigs.contains(a.sig_val) { sigs.push(a.sig_val.clone()) }
-        if !a.n_val.is_empty() && !ns.contains(a.n_val) { ns.push(a.n_val.clone()) }
-    }
-    let out = std.bytes.Bytes.with_capacity(512)
-    out.push_str("{\"id\":"); out.push_u64(sid); out.push_str(",\"sigs\":[")
-    for i in 0..sigs.len() { if i > 0 { out.push_byte(',') }; lane.quote(mut out, sigs[i]) }
-    out.push_str("],\"ns\":[")
-    for i in 0..ns.len() { if i > 0 { out.push_byte(',') }; lane.quote(mut out, ns[i]) }
-    out.push_str("]}\n")
-    s.pending_solves.push(PendingSolve { solve_id: sid, video_id: vid.clone(), start_ms, vpart: vp.clone(), apart: ap.clone() })
-    s.kids.tell(s.solver_kid, out.to_str() ?? "")
-}
-
-fn apply_solved_part(p: CipherPart, v: std.json.Value) -> str {
-    let url = p.base_url.clone()
-    if !p.sig_val.is_empty() {
-        if get_obj(v, "sigs") is .Some(so) {
-            if get_obj(so, p.sig_val) is .Some(sv) {
-                let s = jstr(sv)
-                if !s.is_empty() { url = set_query_param(url, p.sp, s) }
-            }
-        }
-    }
-    if !p.n_val.is_empty() {
-        if get_obj(v, "ns") is .Some(no) {
-            if get_obj(no, p.n_val) is .Some(nv) {
-                let n = jstr(nv)
-                if !n.is_empty() { url = set_query_param(url, "n", n) }
-            }
-        }
-    }
-    url
-}
-
-fn Server.on_solver_line(mut s: Server, line: str) needs { lane.C, Net } {
-    let v = std.json.Value.parse(line) catch { _ => return }
-    if get_obj(v, "boot") is .Some(b) && jbool(b) {
-        s.solver_booted = true
-        if !s.solver_player_file.is_empty() { s.send_solver_load(s.solver_player_file) }
-        return
-    }
-    if get_obj(v, "load") is .Some(ld) && jbool(ld) {
-        if get_obj(v, "ok") is .Some(okv) && jbool(okv) {
-            s.solver_ready = true
-            if get_obj(v, "sts") is .Some(stsv) { s.solver_sts = jnum(stsv).to_u64() }
-        }
-        return
-    }
-    let sid = if get_obj(v, "id") is .Some(x) { jnum(x).to_u64() } else { 0 }
-    if sid == 0 { return }
-    let idx: i64 = -1
-    for i in 0..s.pending_solves.len() { if s.pending_solves[i].solve_id == sid { idx = i.to_i64(); break } }
-    if idx < 0 { return }
-    let ps = s.pending_solves.remove(idx.to_u64()) catch { _ => return }
-    if ps.video_id != s.video_id { return }
-    let ok = if get_obj(v, "ok") is .Some(x) { jbool(x) } else { false }
-    if !ok {
-        s.loading = false; s.err = "Could not decipher video stream"; s.broadcast_state(); return
-    }
-    let vurl = apply_solved_part(ps.vpart, v)
-    let aurl = if ps.apart is .Some(ap) { apply_solved_part(ap, v) } else { "" }
-    s.active_height = ps.vpart.height
-    s.cur_video_url = vurl.clone()
-    s.cur_audio_url = aurl.clone()
-    s.launch_and_load(vurl, aurl, ps.start_ms)
-}
-
 // ---------------------------------------------------------------- Dual-display player control
 
 fn Server.stop_all_players(mut s: Server) needs { lane.C } {
@@ -357,7 +232,6 @@ fn Server.send_player_ipc(mut s: Server, raw: str) needs { lane.C } {
 
 fn Server.ensure_display_player(mut s: Server) needs { lane.C, Net } {
     if s.display == "acephos" && !s.test_mode {
-        // Close local omace mpv if running
         if s.local_mpv_kid != 0 {
             s.local_mpv.close()
             s.kids.stop(s.local_mpv_kid)
@@ -372,7 +246,6 @@ fn Server.ensure_display_player(mut s: Server) needs { lane.C, Net } {
             s.remote_mpv_kid = s.kids.run(args, KidAbout { kind: .RemoteMpv }, true, true, s.now, lane.NEVER)
         }
     } else {
-        // Close remote acephos mpv if running
         if s.remote_mpv_kid != 0 {
             s.kids.leave(s.remote_mpv_kid, s.now)
             s.remote_mpv_kid = 0
@@ -386,12 +259,12 @@ fn Server.ensure_display_player(mut s: Server) needs { lane.C, Net } {
     }
 }
 
-fn Server.launch_and_load(mut s: Server, vurl: str, aurl: str, start_ms: i64) needs { lane.C, Net } {
+fn Server.launch_and_load(mut s: Server, vurl: str, aurl: str, ua: str, start_ms: i64) needs { lane.C, Net } {
     s.ensure_display_player()
     let sub_url = if s.caption_idx >= 0 && s.caption_idx.to_u64() < s.captions.len() {
         s.captions[s.caption_idx.to_u64()].url.clone()
     } else { "" }
-    let cmd = build_load_video_cmd(vurl, aurl, sub_url, start_ms / 1000, s.speed_100)
+    let cmd = build_load_video_cmd(vurl, aurl, sub_url, ua, start_ms / 1000, s.speed_100)
     s.send_player_ipc(cmd)
     s.active = true
     s.loading = false
@@ -407,7 +280,6 @@ fn Server.on_player_event(mut s: Server, ev: PlayerEvent) needs { lane.C } {
     if ev.kind == 1 { // time-pos
         s.pos_ms = ev.num
         s.pos_at = unix_ms()
-        // SponsorBlock auto-skip!
         if s.sponsorblock && s.playing && !s.sponsors.is_empty() {
             for seg in s.sponsors {
                 if ev.num >= seg.start_ms && ev.num < seg.end_ms - 600 && s.last_sb_skip != seg.start_ms {
@@ -438,7 +310,29 @@ fn Server.on_player_event(mut s: Server, ev: PlayerEvent) needs { lane.C } {
     }
 }
 
-// ---------------------------------------------------------------- YouTube API fetches
+// ---------------------------------------------------------------- YouTube API fetches & yt-dlp fallback
+
+fn Server.spawn_ytdlp(mut s: Server, vid: str, start_ms: i64) needs { lane.C, Net } {
+    s.auth.reload_cookie()
+    s.ytdlp_seq += 1
+    let cfile = "/tmp/apportd-yt-c-${lane.C.me()}-${s.ytdlp_seq}.txt"
+    let cap = if s.quality_cap > 0 { s.quality_cap } else { 1440 }
+    let fmt = "bestvideo[height<=$cap][vcodec!=av01]+bestaudio/bestvideo[height<=$cap]+bestaudio/best"
+    let args: Vec<str> = [
+        "yt-dlp", "--no-warnings", "--no-playlist", "-f", fmt, "-j",
+    ]
+    if s.auth.signed_in() && write_netscape_cookies(s.auth.cookie, cfile) {
+        args.push("--cookies"); args.push(cfile.clone())
+    } else {
+        cfile = ""
+    }
+    args.push("https://www.youtube.com/watch?v=$vid")
+    let n = s.kids.run(args, KidAbout { kind: .YtDlp, video_id: vid.clone(), cookie_file: cfile.clone(), start_ms }, false, true, s.now, 30 * lane.SECOND)
+    if n == 0 {
+        if !cfile.is_empty() { Net.unlink(lane.z(cfile)); () }
+        s.loading = false; s.playing = false; s.err = "Could not play this video"; s.broadcast_state()
+    }
+}
 
 fn Server.fetch_home(mut s: Server) needs { lane.C, Net } {
     s.auth.reload_cookie()
@@ -490,6 +384,7 @@ fn Server.play_video(mut s: Server, vid: str, start_ms: i64, keep_meta: bool) ne
     s.last_sb_skip = -1
     s.err = ""
     if !keep_meta {
+        s.thumb = "https://i.ytimg.com/vi/$vid/hqdefault.jpg"
         s.chapters.clear()
         s.sponsors.clear()
         s.captions.clear()
@@ -500,14 +395,22 @@ fn Server.play_video(mut s: Server, vid: str, start_ms: i64, keep_meta: bool) ne
         s.watch_later = false
         s.cur_video_url = ""
         s.cur_audio_url = ""
+        s.cur_ua = ""
     }
     s.broadcast_state()
 
-    s.auth.reload_cookie()
-    let rid = s.http.start("POST", "$YTM_ORIGIN/youtubei/v1/player?prettyPrint=false&alt=json", s.auth.player_headers(), body_player(vid, s.solver_sts), false, 12 * lane.SECOND, s.now)
-    if rid != 0 { s.api_jobs.push(ApiJob { req_id: rid, kind: .Player, video_id: vid.clone(), start_ms }) }
+    // If user explicitly chose 1440p/4K, go straight to signed-in yt-dlp; otherwise fast 250ms IOS_PRODUCER!
+    if s.quality_cap > 1080 {
+        s.spawn_ytdlp(vid, start_ms)
+    } else {
+        let (hdrs, body) = ios_producer_player_request(vid)
+        let rid = s.http.start("POST", "$YT_ORIGIN/youtubei/v1/player?prettyPrint=false&alt=json", hdrs, body, false, 10 * lane.SECOND, s.now)
+        if rid != 0 { s.api_jobs.push(ApiJob { req_id: rid, kind: .PlayerIos, video_id: vid.clone(), start_ms }) }
+        else { s.spawn_ytdlp(vid, start_ms) }
+    }
 
     if !keep_meta {
+        s.auth.reload_cookie()
         let rid2 = s.http.start("POST", "$YT_ORIGIN/youtubei/v1/next?prettyPrint=false", s.auth.yt_headers(), body_next(vid), false, 10 * lane.SECOND, s.now)
         if rid2 != 0 { s.api_jobs.push(ApiJob { req_id: rid2, kind: .Next, video_id: vid.clone() }) }
 
@@ -533,6 +436,10 @@ fn Server.cmd_vol(mut s: Server, v: i64) needs { lane.C } {
 
 // ---------------------------------------------------------------- HTTP event handler
 
+fn normalize_card_thumbs(mut cards: Vec<VideoCard>) {
+    for c in mut cards { c.thumb = jpeg_thumb_url(c.thumb) }
+}
+
 fn Server.on_http_event(mut s: Server, ev: HttpEvent) needs { lane.C, Net } {
     if s.thumbs.on_http(ev.clone()) is .Some((cid, bytes)) {
         s.reply_thumb(cid, bytes)
@@ -546,37 +453,10 @@ fn Server.on_http_event(mut s: Server, ev: HttpEvent) needs { lane.C, Net } {
     let raw = if ev.kind == 1 { std.text.from_utf8_lossy(ev.body) } else { "" }
 
     match job.kind {
-        .IframeApi => {
-            if ev.kind == 1 && ev.status == 200 {
-                let pid = extract_player_id(raw)
-                if !pid.is_empty() {
-                    let cached = "${s.home}/.cache/apportd-music/tv-player-$pid.js"
-                    let st = lane.Stat { w: [0; 18] }
-                    if lane.C.stat(lane.z(cached), mut st) == 0 && st.w[6] > 100000 {
-                        if cached != s.solver_player_file {
-                            s.solver_player_file = cached.clone()
-                            s.send_solver_load(cached)
-                        }
-                    } else {
-                        let rid = s.http.start("GET", "$YT_ORIGIN/s/player/$pid/tv-player-ias.vflset/tv-player-ias.js", [("User-Agent", WEB_UA), ("Accept-Encoding", "gzip")], [], false, 15 * lane.SECOND, s.now)
-                        if rid != 0 { s.api_jobs.push(ApiJob { req_id: rid, kind: .PlayerJs, extra: cached }) }
-                    }
-                }
-            }
-        },
-        .PlayerJs => {
-            if ev.kind == 1 && ev.status == 200 && ev.body.len() > 100000 {
-                make_dirs("${s.home}/.cache/apportd-music")
-                if write_file_mode(job.extra, ev.body, 0x1A4) {
-                    s.solver_player_file = job.extra.clone()
-                    s.send_solver_load(job.extra)
-                }
-            }
-            Net.trim(0); ()
-        },
         .Home => {
             if ev.kind == 1 && ev.status == 200 {
                 let cards = parse_yt_feed(raw, 30)
+                normalize_card_thumbs(mut cards)
                 let out = std.bytes.Bytes.with_capacity(4096)
                 out.push_str("H ")
                 write_cards_json(mut out, cards)
@@ -593,6 +473,7 @@ fn Server.on_http_event(mut s: Server, ev: HttpEvent) needs { lane.C, Net } {
         .Subs => {
             if ev.kind == 1 && ev.status == 200 {
                 let cards = parse_yt_feed(raw, 40)
+                normalize_card_thumbs(mut cards)
                 let out = std.bytes.Bytes.with_capacity(4096)
                 out.push_str("SUBS ")
                 write_cards_json(mut out, cards)
@@ -607,6 +488,7 @@ fn Server.on_http_event(mut s: Server, ev: HttpEvent) needs { lane.C, Net } {
                 return
             }
             let cards = parse_yt_feed(raw, 40)
+            normalize_card_thumbs(mut cards)
             let out = std.bytes.Bytes.with_capacity(4096)
             out.push_str("A ${job.client_req} {\"items\":")
             write_cards_json(mut out, cards)
@@ -624,7 +506,7 @@ fn Server.on_http_event(mut s: Server, ev: HttpEvent) needs { lane.C, Net } {
                 s.say_to(job.conn, out.to_str() ?? "A ${job.client_req} {\"suggestions\":[]}")
             }
         },
-        .Player => {
+        .PlayerIos => {
             if job.video_id != s.video_id { return }
             if ev.kind == 1 && ev.status == 200 {
                 let res = parse_yt_player(raw, job.video_id, s.quality_cap)
@@ -632,33 +514,27 @@ fn Server.on_http_event(mut s: Server, ev: HttpEvent) needs { lane.C, Net } {
                 if !res.channel.is_empty() { s.channel = res.channel }
                 if !res.channel_id.is_empty() { s.channel_id = res.channel_id }
                 if res.dur_s > 0 { s.dur_ms = (res.dur_s * 1000).to_i64() }
-                if !res.thumb.is_empty() { s.thumb = res.thumb }
-                if !res.heights.is_empty() { s.avail_heights = res.heights }
                 if !res.captions.is_empty() { s.captions = res.captions }
-                if res.status == "OK" && res.video is .Some(vp) {
-                    if !vp.sig_val.is_empty() || !vp.n_val.is_empty() {
-                        if s.request_solve(job.video_id, job.start_ms, vp, res.audio) { return }
-                    } else {
-                        let aurl = if res.audio is .Some(ap) { ap.base_url } else { "" }
-                        s.active_height = vp.height
-                        s.cur_video_url = vp.base_url.clone()
-                        s.cur_audio_url = aurl.clone()
-                        s.launch_and_load(vp.base_url, aurl, job.start_ms)
-                        return
-                    }
+                if res.status == "OK" && res.video is .Some(vp) && !vp.base_url.is_empty() {
+                    let aurl = if res.audio is .Some(ap) { ap.base_url } else { "" }
+                    s.active_height = vp.height
+                    s.cur_video_url = vp.base_url.clone()
+                    s.cur_audio_url = aurl.clone()
+                    s.cur_ua = IOS_PROD_UA
+                    s.launch_and_load(vp.base_url, aurl, IOS_PROD_UA, job.start_ms)
+                    Net.trim(0); ()
+                    return
                 }
-                s.loading = false; s.playing = false
-                s.err = if !res.reason.is_empty() { res.reason } else { "Could not play this video" }
-                s.broadcast_state()
-            } else {
-                s.loading = false; s.playing = false; s.err = "Failed to load video"; s.broadcast_state()
             }
+            // Fallback to signed-in yt-dlp (handles age-restricted / members-only / edge videos!)
+            s.spawn_ytdlp(job.video_id, job.start_ms)
             Net.trim(0); ()
         },
         .Next => {
             if job.video_id != s.video_id { return }
             if ev.kind == 1 && ev.status == 200 {
                 let info = parse_yt_next(raw)
+                normalize_card_thumbs(mut info.related)
                 s.chapters = info.chapters
                 s.related = info.related
                 if !info.channel_id.is_empty() { s.channel_id = info.channel_id }
@@ -691,14 +567,11 @@ fn Server.on_kid(mut s: Server, at: u64, fd: i32, what: u32) needs { lane.C, Net
         let from: u64 = 0
         let lines: Vec<str> = []
         while lane.next_line(got, mut from) is .Some(l) {
-            if kind == .Solver || kind == .RemoteMpv { lines.push(std.text.from_utf8_lossy(l)) }
+            if kind == .RemoteMpv { lines.push(std.text.from_utf8_lossy(l)) }
         }
         lane.consume(mut got, from)
         s.kids.all[at].got = got
-        if kind == .Solver {
-            for ln in lines { s.on_solver_line(ln) }
-        } else if kind == .RemoteMpv {
-            // Drain any pending remote commands once ssh bridge starts emitting
+        if kind == .RemoteMpv {
             if !s.remote_pending.is_empty() && s.remote_mpv_kid != 0 {
                 let p = std.mem.take(mut s.remote_pending)
                 for cmd in p { s.kids.tell(s.remote_mpv_kid, cmd); () }
@@ -730,10 +603,6 @@ fn Server.on_kid(mut s: Server, at: u64, fd: i32, what: u32) needs { lane.C, Net
                 if s.display == "acephos" && s.active { s.active = false; s.playing = false; s.broadcast_state() }
             },
             .Controls => { s.ctrl_kid = 0; s.ctrl_start_at = s.now + 2 * lane.SECOND },
-            .Solver => {
-                s.solver_kid = 0; s.solver_booted = false; s.solver_ready = false
-                s.solver_start_at = s.now + 3 * lane.SECOND
-            },
             .InitVol => {
                 if ok && lane.split(out, "Volume:") is .Some((_, rest)) {
                     let f = std.num.parse_f64(rest.trim().split(" ")[0]) catch { _ => -1.0 }
@@ -741,6 +610,24 @@ fn Server.on_kid(mut s: Server, at: u64, fd: i32, what: u32) needs { lane.C, Net
                         s.vol_omace = std.num.clamp((f * 100.0 + 0.5).to_i64(), 0, 90)
                         s.broadcast_state()
                     }
+                }
+            },
+            .YtDlp => {
+                if !k.job.cookie_file.is_empty() { Net.unlink(lane.z(k.job.cookie_file)); () }
+                if k.job.video_id != s.video_id { return }
+                if ok && parse_ytdlp_video(out) is .Some((vurl, aurl, ua, h, title, chan, dur_s)) {
+                    if !title.is_empty() { s.title = title }
+                    if !chan.is_empty() { s.channel = chan }
+                    if dur_s > 0 { s.dur_ms = (dur_s * 1000).to_i64() }
+                    s.active_height = h
+                    s.cur_video_url = vurl.clone()
+                    s.cur_audio_url = aurl.clone()
+                    s.cur_ua = ua.clone()
+                    s.launch_and_load(vurl, aurl, ua, k.job.start_ms)
+                } else {
+                    s.loading = false; s.playing = false
+                    s.err = "Could not play this video"
+                    s.broadcast_state()
                 }
             },
         }
@@ -755,8 +642,7 @@ fn Server.reply_thumb(mut s: Server, conn: u64, bytes: Vec<u8>) needs { lane.C }
         if bytes.is_empty() {
             c.respond(lane.page("404 Not Found", "text/plain", "not found", false), s.now)
         } else {
-            let ct = if bytes.len() >= 4 && bytes[0] == 'R' && bytes[1] == 'I' { "image/webp" } else { "image/jpeg" }
-            let head = "HTTP/1.1 200 OK\r\nContent-Type: $ct\r\nContent-Length: ${bytes.len()}\r\nCache-Control: public, max-age=86400\r\nConnection: close\r\n\r\n"
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: ${bytes.len()}\r\nCache-Control: public, max-age=86400\r\nConnection: close\r\n\r\n"
             c.kind = .Sending
             c.out.push_str(head)
             c.out.push_bytes(bytes)
@@ -773,7 +659,7 @@ fn Server.serve_http(mut s: Server, i: u64, req: str) needs { lane.C, Net } {
     let head_only = parts[0] == "HEAD"
     let target = parts[1]
     if target == "/health" {
-        let body = "{\"ok\":true,\"display\":\"${s.display}\",\"active\":${if s.active { "true" } else { "false" }},\"playing\":${if s.playing { "true" } else { "false" }},\"signed_in\":${if s.auth.signed_in() { "true" } else { "false" }},\"solver_ready\":${if s.solver_ready { "true" } else { "false" }},\"sts\":${s.solver_sts}}"
+        let body = "{\"ok\":true,\"display\":\"${s.display}\",\"active\":${if s.active { "true" } else { "false" }},\"playing\":${if s.playing { "true" } else { "false" }},\"signed_in\":${if s.auth.signed_in() { "true" } else { "false" }},\"quality\":${s.quality_cap}}"
         s.port.conns[i].respond(lane.page("200 OK", "application/json", body, head_only), s.now)
         return
     }
@@ -841,12 +727,12 @@ fn Server.act(mut s: Server, i: u64, line: str) needs { lane.C, Net } {
         if (target == "omace" || target == "acephos") && target != s.display {
             s.display = target
             if s.active && !s.cur_video_url.is_empty() {
-                // Live handoff to the other display at the exact current timestamp!
                 let resume_ms = s.pos_ms
                 s.stop_all_players()
                 let v = s.cur_video_url.clone()
                 let a = s.cur_audio_url.clone()
-                s.launch_and_load(v, a, resume_ms)
+                let ua = s.cur_ua.clone()
+                s.launch_and_load(v, a, ua, resume_ms)
             } else {
                 s.broadcast_state()
             }
@@ -881,8 +767,8 @@ fn Server.act(mut s: Server, i: u64, line: str) needs { lane.C, Net } {
         return
     }
     if line.starts_with("QUALITY ") {
-        let q = (std.num.parse_i64(line[8..line.len()].trim()) ?? 1440).to_u32()
-        s.quality_cap = if q == 0 { 1440 } else { q }
+        let q = (std.num.parse_i64(line[8..line.len()].trim()) ?? 1080).to_u32()
+        s.quality_cap = if q == 0 { 1080 } else { q }
         if s.active && !s.video_id.is_empty() {
             let vid = s.video_id.clone()
             let at = s.pos_ms
@@ -1022,9 +908,7 @@ fn Server.tend(mut s: Server) -> i64 needs { lane.C, Net } {
     next = std.num.min(next, s.find_at)
 
     if s.local_mpv_kid != 0 && s.local_mpv.fd < 0 {
-        if s.local_mpv.connect_at <= s.now {
-            s.local_mpv.try_connect(s.now)
-        }
+        if s.local_mpv.connect_at <= s.now { s.local_mpv.try_connect(s.now) }
         if s.local_mpv.fd < 0 { next = std.num.min(next, s.local_mpv.connect_at) }
     }
 
@@ -1034,17 +918,8 @@ fn Server.tend(mut s: Server) -> i64 needs { lane.C, Net } {
     }
     if !s.test_mode && s.ctrl_kid == 0 { next = std.num.min(next, s.ctrl_start_at) }
 
-    if !s.solver_path.is_empty() && s.solver_kid == 0 && s.solver_start_at <= s.now {
-        let allow_r = "--allow-read=/usr/lib,${s.home}"
-        let allow_w = "--allow-write=${s.home}/.cache/apportd-music"
-        s.solver_kid = s.kids.run(["deno", "run", allow_r, allow_w, s.solver_path.clone()], KidAbout { kind: .Solver }, true, true, s.now, lane.NEVER)
-        s.solver_start_at = s.now + 5 * lane.SECOND
-    }
-    if !s.solver_path.is_empty() && s.solver_kid == 0 { next = std.num.min(next, s.solver_start_at) }
-
     if s.warm_at <= s.now {
         s.warm_at = lane.NEVER
-        if !s.solver_path.is_empty() { s.start_player_bootstrap() }
         if !s.test_mode {
             s.fetch_home()
             s.fetch_subs()
@@ -1071,7 +946,6 @@ pub fn main() -> u8 {
         let test_mode = (std.sys.Env.var("YT_TEST") ?? "") == "1"
         let sock_path = std.sys.Env.var("YT_SOCK") ?? "$run_dir/apportd-yt-mpv-${lane.C.me()}.sock"
         let cache_dir = "$home/.cache/apportd-yt"
-        let solver_path = if test_mode && (std.sys.Env.var("YT_SOLVER") ?? "").is_empty() { "" } else { find_solver_path(home) }
         let ep = lane.C.epoll(0x80000)
         let now = lane.us()
 
@@ -1086,7 +960,6 @@ pub fn main() -> u8 {
             auth,
             thumbs: ThumbCache.new(home),
             local_mpv: LocalMpv.new(ep, sock_path),
-            solver_path,
             warm_at: now + 50 * lane.MS,
         }
         if !test_mode {

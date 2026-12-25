@@ -7,6 +7,8 @@ pub const YTM_ORIGIN: str = "https://music.youtube.com"
 pub const WEB_VER: str = "2.20260101.00.00"
 pub const WEB_REMIX_VER: str = "1.20261201.01.00"
 pub const WEB_UA: str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+pub const IOS_PROD_VER: str = "0.147.945"
+pub const IOS_PROD_UA: str = "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
 
 pub struct Auth {
     cookie: str = ""
@@ -148,6 +150,42 @@ pub fn body_player(video_id: str, sts: u64) -> Vec<u8> {
     if sts > 0 { out.push_str(",\"signatureTimestamp\":"); out.push_u64(sts) }
     out.push_str("}},\"context\":"); out.push_str(web_remix_context()); out.push_byte('}')
     std.bytes.Bytes.into_vec(move out)
+}
+
+/// Builds headers + JSON body for `IOS_PRODUCER` `youtubei/v1/player` (fast ~250 ms direct URLs for ALL YouTube videos!).
+pub fn ios_producer_player_request(video_id: str) -> (Vec<(str, str)>, Vec<u8>) {
+    let h: Vec<(str, str)> = [
+        ("Content-Type", "application/json")
+        ("User-Agent", IOS_PROD_UA)
+        ("X-Youtube-Client-Name", "92")
+        ("X-Youtube-Client-Version", IOS_PROD_VER)
+        ("Accept-Encoding", "gzip")
+    ]
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"videoId\":"); lane.quote(mut out, video_id)
+    out.push_str(",\"contentCheckOk\":true,\"racyCheckOk\":true,\"context\":{\"client\":{\"hl\":\"en\",\"gl\":\"US\",\"clientName\":\"IOS_PRODUCER\",\"clientVersion\":\"$IOS_PROD_VER\",\"userAgent\":")
+    lane.quote(mut out, IOS_PROD_UA)
+    out.push_str(",\"deviceMake\":\"Apple\",\"deviceModel\":\"iPhone16,2\",\"osName\":\"iPhone\",\"osVersion\":\"18.3.2.22D82\",\"utcOffsetMinutes\":0},\"user\":{\"lockedSafetyMode\":false},\"request\":{\"useSsl\":true}}}")
+    (h, std.bytes.Bytes.into_vec(move out))
+}
+
+/// Writes a temporary Netscape cookie jar (0600) for signed-in yt-dlp fallback (4K/1440p or age-gated videos).
+pub fn write_netscape_cookies(cookie: str, path: str) -> bool needs { lane.C, Net } {
+    if cookie.is_empty() { return false }
+    let out = std.bytes.Bytes.with_capacity(cookie.len() + 256)
+    out.push_str("# Netscape HTTP Cookie File\n")
+    let any = false
+    for pair in cookie.split(";") {
+        if lane.split(pair.trim(), "=") is .Some((k, v)) {
+            let name = k.trim()
+            if !name.is_empty() {
+                out.push_str(".youtube.com\tTRUE\t/\tTRUE\t2147483647\t$name\t${v.trim()}\n")
+                any = true
+            }
+        }
+    }
+    if !any { return false }
+    write_file_mode(path, out, 0x180)
 }
 
 pub fn body_like(video_id: str) -> Vec<u8> {

@@ -413,6 +413,39 @@ pub fn parse_yt_player(raw: str, video_id: str, max_height: u32) -> VideoResolve
     res
 }
 
+/// Parses `yt-dlp -j` output (for 1440p/4K or age-gated fallback) into (vurl, aurl, ua, height, title, channel, dur_s).
+pub fn parse_ytdlp_video(raw: str) -> Option<(str, str, str, u32, str, str, u64)> {
+    let v = std.json.Value.parse(raw) catch { _ => return .None }
+    let vurl = ""
+    let aurl = ""
+    let ua = WEB_UA
+    let height: u32 = 0
+    if get_obj(v, "requested_formats") is .Some(rf) {
+        for f in as_arr(rf) {
+            let u = if get_obj(f, "url") is .Some(x) { jstr(x) } else { "" }
+            let vc = if get_obj(f, "vcodec") is .Some(x) { jstr(x) } else { "none" }
+            let ac = if get_obj(f, "acodec") is .Some(x) { jstr(x) } else { "none" }
+            if path_get(f, ["http_headers", "User-Agent"]) is .Some(x) { let s = jstr(x); if !s.is_empty() { ua = s } }
+            if vc != "none" && !u.is_empty() {
+                vurl = u
+                if get_obj(f, "height") is .Some(h) { height = jnum(h).to_u32() }
+            } else if ac != "none" && !u.is_empty() {
+                aurl = u
+            }
+        }
+    }
+    if vurl.is_empty() {
+        if get_obj(v, "url") is .Some(x) { vurl = jstr(x) }
+        if get_obj(v, "height") is .Some(h) { height = jnum(h).to_u32() }
+        if path_get(v, ["http_headers", "User-Agent"]) is .Some(x) { let s = jstr(x); if !s.is_empty() { ua = s } }
+    }
+    if vurl.is_empty() { return .None }
+    let title = if get_obj(v, "title") is .Some(x) { jstr(x) } else { "" }
+    let channel = if get_obj(v, "uploader") is .Some(x) { jstr(x) } else { "" }
+    let dur_s = if get_obj(v, "duration") is .Some(x) { jnum(x).to_u64() } else { 0 }
+    .Some((vurl, aurl, ua, height, title, channel, dur_s))
+}
+
 // ---------------------------------------------------------------- SponsorBlock & Suggestions
 
 pub fn parse_sponsorblock(raw: str) -> Vec<SponsorSeg> {

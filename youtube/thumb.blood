@@ -1,4 +1,5 @@
-/// Disk-cached 16:9 YouTube thumbnail proxy (`GET /thumb?u=<url>` on port 7671).
+/// Disk-cached 16:9 YouTube JPEG thumbnail proxy (`GET /thumb?u=<url>` on port 7671).
+/// Always normalizes `i.ytimg.com` WebP / `sqp=` URLs to pure JPEG (`hqdefault.jpg`) so Rune decodes them reliably.
 namespace yt
 
 struct ThumbWait {
@@ -39,12 +40,41 @@ fn is_allowed_thumb_host(url: str) -> bool {
     u.host == "i.ytimg.com" || u.host.ends_with(".ytimg.com") || u.host.ends_with(".googleusercontent.com") || u.host.ends_with(".ggpht.com")
 }
 
+/// Converts any `i.ytimg.com/vi/<id>/...` or `/vi_webp/<id>/...` URL into a guaranteed JPEG URL.
+pub fn jpeg_thumb_url(url: str) -> str {
+    for mark in ["/vi_webp/", "/vi/"] {
+        let p = url.find(mark) catch { NotFound {} => url.len() }
+        if p < url.len() {
+            let at = p + mark.len()
+            if at + 11 <= url.len() {
+                let vid = url[at..at + 11].clone()
+                if is_video_id(vid) {
+                    return "https://i.ytimg.com/vi/$vid/hqdefault.jpg"
+                }
+            }
+        }
+    }
+    if url.contains("lh3.googleusercontent.com") || url.contains("yt3.ggpht.com") {
+        let b: [u8] = url
+        let cut = b.len()
+        let i = b.len()
+        while i > 0 {
+            i -= 1
+            if b[i] == '/' { break }
+            if b[i] == '=' { cut = i; break }
+        }
+        return "${url[0..cut]}=w480-h270-l90-rj"
+    }
+    url.clone()
+}
+
 pub fn ThumbCache.serve(mut tc: ThumbCache, mut http: HttpPool, conn: u64, raw_target: str, now: i64) -> Option<Vec<u8>> needs { lane.C, Net } {
     let .Some((_, query)) = lane.split(raw_target, "?") else { return .Some([]) }
-    let url = get_query_param(query, "u")
-    if !is_allowed_thumb_host(url) { return .Some([]) }
+    let raw_url = get_query_param(query, "u")
+    if !is_allowed_thumb_host(raw_url) { return .Some([]) }
+    let url = jpeg_thumb_url(raw_url)
     let key = sha1_hex(url)
-    let cache_path = "${tc.dir}/$key.img"
+    let cache_path = "${tc.dir}/$key.jpg"
     if read_bytes(cache_path) is .Some(bytes) { return .Some(bytes) }
     let hdrs: Vec<(str, str)> = [("User-Agent", WEB_UA)]
     let req_id = http.start("GET", url, hdrs, [], false, 8 * lane.SECOND, now)
@@ -58,7 +88,7 @@ pub fn ThumbCache.on_http(mut tc: ThumbCache, ev: HttpEvent) -> Option<(u64, Vec
     while i < tc.waits.len() {
         if tc.waits[i].req_id == ev.id {
             let w = tc.waits.remove(i) catch { _ => return .None }
-            if ev.kind == 1 && ev.status == 200 && !ev.body.is_empty() {
+            if ev.kind == 1 && ev.status == 200 && ev.body.len() >= 3 && ev.body[0] == 0xFF && ev.body[1] == 0xD8 {
                 write_file_mode(w.cache_path, ev.body, 0x1A4)
                 return .Some((w.conn, ev.body.clone()))
             }

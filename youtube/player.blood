@@ -69,8 +69,11 @@ pub fn local_mpv_argv(sock_path: str, test_mode: bool) -> Vec<str> {
     args
 }
 
-pub fn build_load_video_cmd(video_url: str, audio_url: str, sub_url: str, start_sec: i64, speed_hundredths: i64) -> str {
-    let out = std.bytes.Bytes.with_capacity(video_url.len() + audio_url.len() + 256)
+pub fn build_load_video_cmd(video_url: str, audio_url: str, sub_url: str, ua: str, start_sec: i64, speed_hundredths: i64) -> str {
+    let out = std.bytes.Bytes.with_capacity(video_url.len() + audio_url.len() + 320)
+    if !ua.is_empty() {
+        out.push_str("{\"command\":[\"set_property\",\"user-agent\","); lane.quote(mut out, ua); out.push_str("]}\n")
+    }
     // Load video with paired adaptive audio-file + optional subtitle + start time!
     out.push_str("{\"command\":[\"loadfile\",")
     lane.quote(mut out, video_url)

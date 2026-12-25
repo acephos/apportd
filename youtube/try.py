@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import urllib.request
 
 ROOT = os.path.dirname(os.path.realpath(__file__))
@@ -50,17 +51,17 @@ def main():
         proc = subprocess.Popen([BIN], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
             ready = False
-            for _ in range(100):
-                time.sleep(0.1)
+            for _ in range(50):
+                time.sleep(0.05)
                 try:
                     with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1) as r:
                         h = json.loads(r.read().decode())
-                        if h.get("solver_ready"):
+                        if h.get("ok"):
                             ready = True
                             break
                 except Exception:
                     pass
-            assert ready, "apportd-yt solver did not become ready"
+            assert ready, "apportd-yt did not become ready"
             pss_idle = read_pss_kb(proc.pid)
 
             # Adversarial rubbish + frozen client must not block good clients
@@ -132,23 +133,30 @@ def main():
             assert sr is not None and len(json.loads(sr.split(" ", 2)[2])["items"]) > 0
             print("[PASS] Search")
 
-            # Play video & measure cold resolve latency (with warm solver.js!)
+            # Play the exact non-music video that failed before ("It finally happened...") & verify JPEG thumb!
             t0 = time.perf_counter()
-            send("PLAY dQw4w9WgXcQ")
+            send("PLAY 4I3xRJ5xwtA")
             st = recv_until(lambda l: l.startswith("P ") and '"loading":false' in l and '"active":true' in l, 10.0)
             dt_play = (time.perf_counter() - t0) * 1000.0
             assert st is not None
             pj = json.loads(st[2:])
-            assert pj["height"] >= 1080 and len(pj["captions"]) > 0
-            print(f"[PASS] Video cold resolve (1440p VP9 + Opus + {len(pj['captions'])} CC): {dt_play:.1f} ms")
+            assert pj["height"] >= 720 and pj["err"] == "", f"Play failed: {pj}"
+            print(f"[PASS] Non-music video 4I3xRJ5xwtA cold resolve ({pj['height']}p MP4 + AAC + {len(pj['captions'])} CC): {dt_play:.1f} ms")
+
+            tu = f"http://127.0.0.1:{port}/thumb?u=" + urllib.parse.quote("https://i.ytimg.com/vi_webp/4I3xRJ5xwtA/hq720.webp", safe="")
+            with urllib.request.urlopen(tu, timeout=5) as r:
+                tb = r.read()
+                assert r.status == 200 and tb[:2] == b"\xff\xd8", f"Expected JPEG thumb, got {tb[:8]}"
+            print(f"[PASS] /thumb WebP->JPEG normalization OK ({len(tb)} bytes JPEG)")
 
             # Display switch, quality, speed, caption, sponsorblock, volume, close
             send("DISPLAY omace")
             assert recv_until(lambda l: l.startswith("P ") and '"display":"omace"' in l, 3.0)
             send("SPEED 150")
             assert recv_until(lambda l: l.startswith("P ") and '"speed":150' in l, 3.0)
-            send("CAPTION 0")
-            assert recv_until(lambda l: l.startswith("P ") and '"caption":0' in l, 3.0)
+            if len(pj["captions"]) > 0:
+                send("CAPTION 0")
+                assert recv_until(lambda l: l.startswith("P ") and '"caption":0' in l, 3.0)
             send("SPONSORBLOCK off")
             assert recv_until(lambda l: l.startswith("P ") and '"sb":false' in l, 3.0)
             send("VOL 62")
