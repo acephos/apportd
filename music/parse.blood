@@ -1,4 +1,5 @@
-/// Total InnerTube JSON parsers for YouTube Music (Home, Playlists, Browse, Search, Radio, Lyrics, Player).
+/// Total InnerTube JSON parsers for YouTube Music (Home + Chips, Explore, Library tabs,
+/// Browse/Artist/Album/Playlist, Search + Suggestions, Radio + Chips, Lyrics + LRCLIB, Player + Cipher).
 /// Never traps on unexpected or renamed YouTube fields.
 namespace music
 
@@ -37,6 +38,12 @@ pub struct Shelf {
     items: Vec<ShelfItem> = []
 }
 
+pub struct Chip {
+    label: str
+    id: str = ""
+    params: str = ""
+}
+
 pub struct StreamInfo {
     id: str
     url: str
@@ -49,11 +56,39 @@ pub struct StreamInfo {
     expires_at: u64 = 0
     ranged: bool = true
     source: str = ""
+    loudness_tenths: i64 = 0 // track loudnessDb * 10 (e.g. -100 = -10.0 dB)
+    playback_url: str = ""
+}
+
+pub struct CipherStream {
+    base_url: str
+    sp: str = "sig"
+    sig_val: str = ""
+    n_val: str = ""
+    ua: str = ""
+    mime: str = ""
+    itag: u32 = 0
+    bitrate: u32 = 0
+    length: u64 = 0
+    dur_ms: u64 = 0
+    loudness_tenths: i64 = 0
+    playback_url: str = ""
 }
 
 pub struct LyricLine {
     at: i64 = 0 // ms
     text: str
+}
+
+pub struct BrowsePage {
+    title: str = ""
+    sub: str = ""
+    art: str = ""
+    tracks: Vec<Track> = []
+    sections: Vec<Shelf> = []
+    channel_id: str = ""
+    subscribed: bool = false
+    radio_pl: str = ""
 }
 
 // ---------------------------------------------------------------- JSON helpers
@@ -80,6 +115,14 @@ fn jnum(v: std.json.Value) -> i64 {
             n
         },
         _ => 0,
+    }
+}
+
+fn jfloat(v: std.json.Value) -> f64 {
+    match v {
+        .Number { value } => std.num.parse_f64(value.text) catch { _ => 0.0 },
+        .Str { value } => std.num.parse_f64(value) catch { _ => 0.0 },
+        _ => 0.0,
     }
 }
 
@@ -128,6 +171,24 @@ pub fn runs_text(v: std.json.Value) -> str {
     ""
 }
 
+/// Strips type prefixes ("Song", "Video", "Single") and view/play counts from bullet-separated metadata.
+pub fn clean_artist_sub(raw: str) -> (str, str, u64) {
+    let parts: Vec<str> = []
+    let dur: u64 = 0
+    for seg in raw.split("•") {
+        let s = seg.trim()
+        if s.is_empty() { continue }
+        let d = parse_duration_sec(s)
+        if d > 0 { dur = d; continue }
+        if s == "Song" || s == "Video" || s == "Single" || s == "Album" || s == "EP" || s == "Playlist" || s == "Artist" { continue }
+        if s.ends_with(" plays") || s.ends_with(" views") || s.ends_with(" listeners") || s.ends_with(" subscribers") { continue }
+        parts.push(s.clone())
+    }
+    let a = if !parts.is_empty() { parts[0].clone() } else { "" }
+    let al = if parts.len() > 1 { parts[1].clone() } else { "" }
+    (a, al, dur)
+}
+
 /// Parses "3:45" or "1:02:10" into seconds; 0 if not a duration.
 pub fn parse_duration_sec(s: str) -> u64 {
     let t = s.trim()
@@ -164,16 +225,13 @@ pub fn pick_thumb(node: std.json.Value) -> str {
     ""
 }
 
-/// Normalizes Google/YouTube cover art URLs to HTTPS without excessive size params.
 pub fn clean_art_url(url: str) -> str {
-    let u = if url.starts_with("//") { "https:$url" } else { url.clone() }
-    u
+    if url.starts_with("//") { "https:$url" } else { url.clone() }
 }
 
 /// Rewrites lh3.googleusercontent.com sizing suffix to exact square JPEG (`=wN-hN-l90-rj`).
 pub fn sized_art_url(url: str, size: u64) -> str {
     if url.contains("lh3.googleusercontent.com") || url.contains("yt3.ggpht.com") {
-        // Strip trailing `=w...` or `=s...` parameter
         let b: [u8] = url
         let cut = b.len()
         let i = b.len()
@@ -200,11 +258,9 @@ pub fn is_video_id(s: str) -> bool {
 }
 
 /// Extracts a YouTube video ID or playlist ID from any shared URL/text.
-/// Returns (video_id, playlist_id).
 pub fn extract_yt_share(raw: str) -> (str, str) {
     let vid = ""
     let pl = ""
-    // Check ?v= or &v=
     for mark in ["?v=", "&v="] {
         let p = raw.find(mark) catch { NotFound {} => raw.len() }
         if p < raw.len() {
@@ -215,7 +271,6 @@ pub fn extract_yt_share(raw: str) -> (str, str) {
             }
         }
     }
-    // Check youtu.be/<id> or /shorts/<id>
     if vid.is_empty() {
         for mark in ["youtu.be/", "/shorts/"] {
             let p = raw.find(mark) catch { NotFound {} => raw.len() }
@@ -228,7 +283,6 @@ pub fn extract_yt_share(raw: str) -> (str, str) {
             }
         }
     }
-    // Check ?list= or &list=
     for mark in ["?list=", "&list="] {
         let p = raw.find(mark) catch { NotFound {} => raw.len() }
         if p < raw.len() {
@@ -259,7 +313,6 @@ pub fn parse_expiry_url(url: str) -> u64 {
 
 // ---------------------------------------------------------------- Endpoint target extraction
 
-/// Extracts (kind, id) from a navigationEndpoint: ("song", videoId) or ("playlist"/"album"/"artist", browseId).
 fn endpoint_of(ep: std.json.Value) -> Option<(str, str)> {
     if get_obj(ep, "watchEndpoint") is .Some(w) {
         if get_obj(w, "videoId") is .Some(v) {
@@ -297,7 +350,7 @@ fn find_like_status(node: std.json.Value) -> bool {
         for it in as_arr(items) {
             if get_obj(it, "toggleMenuServiceItemRenderer") is .Some(t) {
                 if path_get(t, ["defaultServiceEndpoint", "likeEndpoint", "status"]) is .Some(st) {
-                    if jstr(st) == "INDIFFERENT" { return true } // default action is unlike => currently liked
+                    if jstr(st) == "INDIFFERENT" { return true }
                 }
             }
         }
@@ -347,27 +400,17 @@ fn parse_list_item(row: std.json.Value) -> Option<(ShelfItem, str)> {
     }
     if cols.len() > 1 {
         if path_get(cols[1], ["musicResponsiveListItemFlexColumnRenderer", "text"]) is .Some(t) {
-            // Split bullet-separated runs: filter out type words like "Song", "Video", and extract duration
-            let parts: Vec<str> = []
-            let raw_sub = runs_text(t)
-            for seg in raw_sub.split("•") {
-                let s = seg.trim()
-                if s.is_empty() { continue }
-                let d = parse_duration_sec(s)
-                if d > 0 { dur = d; continue }
-                if s == "Song" || s == "Video" || s == "Single" || s == "Album" || s == "EP" || s == "Playlist" || s == "Artist" { continue }
-                if s.ends_with(" plays") || s.ends_with(" views") { continue }
-                parts.push(s.clone())
-            }
-            if !parts.is_empty() { sub = parts[0].clone() }
-            if parts.len() > 1 { album = parts[1].clone() }
+            let (a, al, d) = clean_artist_sub(runs_text(t))
+            sub = a
+            album = al
+            dur = d
         }
     }
     if cols.len() > 2 && album.is_empty() {
         if path_get(cols[2], ["musicResponsiveListItemFlexColumnRenderer", "text"]) is .Some(t) {
             let s = runs_text(t).trim()
             let d = parse_duration_sec(s)
-            if d > 0 { if dur == 0 { dur = d } } else if !s.is_empty() && !s.ends_with(" plays") { album = s }
+            if d > 0 { if dur == 0 { dur = d } } else if !s.is_empty() && !s.ends_with(" plays") && !s.ends_with(" views") { album = s }
         }
     }
     if dur == 0 {
@@ -399,9 +442,18 @@ fn parse_two_row(card: std.json.Value) -> Option<ShelfItem> {
     let .Some((kind, id)) = target else { return .None }
     let title = if get_obj(card, "title") is .Some(t) { runs_text(t) } else { "" }
     if title.is_empty() { return .None }
-    let sub = if get_obj(card, "subtitle") is .Some(t) { runs_text(t) } else { "" }
+    let raw_sub = if get_obj(card, "subtitle") is .Some(t) { runs_text(t) } else { "" }
+    let sub = raw_sub.clone()
+    let album = ""
+    let dur: u64 = 0
+    if kind == "song" {
+        let (a, al, d) = clean_artist_sub(raw_sub)
+        if !a.is_empty() { sub = a }
+        album = al
+        dur = d
+    }
     let art = pick_thumb(card)
-    .Some(ShelfItem { kind, id, title, sub, art })
+    .Some(ShelfItem { kind, id, title, sub, album, dur, art })
 }
 
 // ---------------------------------------------------------------- Recursive collectors
@@ -444,8 +496,58 @@ fn collect_two_row(v: std.json.Value, mut out: Vec<ShelfItem>, depth: u32) {
     }
 }
 
+fn collect_home_chips(v: std.json.Value, mut out: Vec<Chip>, depth: u32) {
+    if depth > 10 || out.len() >= 12 { return }
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == "chipCloudChipRenderer" {
+                    let c = values[i]
+                    let label = if get_obj(c, "text") is .Some(t) { runs_text(t) } else { "" }
+                    let params = if path_get(c, ["navigationEndpoint", "browseEndpoint", "params"]) is .Some(p) { jstr(p) } else { "" }
+                    let bid = if path_get(c, ["navigationEndpoint", "browseEndpoint", "browseId"]) is .Some(p) { jstr(p) } else { "FEmusic_home" }
+                    if !label.is_empty() && !params.is_empty() {
+                        out.push(Chip { label, id: bid, params })
+                    }
+                    return
+                }
+            }
+            for i in 0..values.len() { collect_home_chips(values[i], mut out, depth + 1) }
+        },
+        .List { items } => {
+            for i in 0..items.len() { collect_home_chips(items[i], mut out, depth + 1) }
+        },
+        _ => (),
+    }
+}
+
+fn collect_explore_navs(v: std.json.Value, mut out: Vec<Chip>, depth: u32) {
+    if depth > 12 || out.len() >= 16 { return }
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == "musicNavigationButtonRenderer" {
+                    let b = values[i]
+                    let label = if get_obj(b, "buttonText") is .Some(t) { runs_text(t) } else { "" }
+                    let bid = if path_get(b, ["clickCommand", "browseEndpoint", "browseId"]) is .Some(x) { jstr(x) } else { "" }
+                    let params = if path_get(b, ["clickCommand", "browseEndpoint", "params"]) is .Some(x) { jstr(x) } else { "" }
+                    if !label.is_empty() && !bid.is_empty() {
+                        out.push(Chip { label, id: bid, params })
+                    }
+                    return
+                }
+            }
+            for i in 0..values.len() { collect_explore_navs(values[i], mut out, depth + 1) }
+        },
+        .List { items } => {
+            for i in 0..items.len() { collect_explore_navs(items[i], mut out, depth + 1) }
+        },
+        _ => (),
+    }
+}
+
 fn collect_shelves(v: std.json.Value, mut out: Vec<Shelf>, depth: u32) {
-    if depth > 12 || out.len() >= 10 { return }
+    if depth > 12 || out.len() >= 12 { return }
     match v {
         .Object { keys, values } => {
             for i in 0..keys.len() {
@@ -502,6 +604,56 @@ pub fn parse_home(raw: str) -> Vec<Shelf> {
     out
 }
 
+/// Parses `FEmusic_home` into (mood_chips, shelves).
+pub fn parse_home_full(raw: str) -> (Vec<Chip>, Vec<Shelf>) {
+    let chips: Vec<Chip> = []
+    let shelves: Vec<Shelf> = []
+    let v = std.json.Value.parse(raw) catch { _ => return (chips, shelves) }
+    collect_home_chips(v, mut chips, 0)
+    collect_shelves(v, mut shelves, 0)
+    (chips, shelves)
+}
+
+/// Parses `FEmusic_explore` into (nav_buttons, shelves).
+pub fn parse_explore(raw: str) -> (Vec<Chip>, Vec<Shelf>) {
+    let navs: Vec<Chip> = []
+    let shelves: Vec<Shelf> = []
+    let v = std.json.Value.parse(raw) catch { _ => return (navs, shelves) }
+    collect_explore_navs(v, mut navs, 0)
+    collect_shelves(v, mut shelves, 0)
+    (navs, shelves)
+}
+
+/// Parses `music/get_search_suggestions` response into query suggestion strings.
+pub fn parse_suggestions(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let v = std.json.Value.parse(raw) catch { _ => return out }
+    collect_suggestions(v, mut out, 0)
+    out
+}
+
+fn collect_suggestions(v: std.json.Value, mut out: Vec<str>, depth: u32) {
+    if depth > 12 || out.len() >= 10 { return }
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == "searchSuggestionRenderer" {
+                    if get_obj(values[i], "suggestion") is .Some(s) {
+                        let txt = runs_text(s).trim()
+                        if !txt.is_empty() && !out.contains(txt) { out.push(txt) }
+                    }
+                    return
+                }
+            }
+            for i in 0..values.len() { collect_suggestions(values[i], mut out, depth + 1) }
+        },
+        .List { items } => {
+            for i in 0..items.len() { collect_suggestions(items[i], mut out, depth + 1) }
+        },
+        _ => (),
+    }
+}
+
 /// Parses `FEmusic_liked_playlists` into playlist cards, always starting with Liked songs (`VLLM`).
 pub fn parse_library_playlists(raw: str) -> Vec<PlaylistCard> {
     let out: Vec<PlaylistCard> = [PlaylistCard { id: "VLLM", title: "Liked songs", sub: "Your likes" }]
@@ -510,12 +662,11 @@ pub fn parse_library_playlists(raw: str) -> Vec<PlaylistCard> {
     collect_two_row(v, mut cards, 0)
     for c in cards {
         if c.id == "VLLM" || c.id == "LM" {
-            // Adopt YouTube's own Liked songs cover/subtitle if present
             if !c.art.is_empty() { out[0].art = c.art.clone() }
             if !c.sub.is_empty() { out[0].sub = c.sub.clone() }
             continue
         }
-        if c.id == "VLSE" || c.id == "SE" { continue } // Episodes for later
+        if c.id == "VLSE" || c.id == "SE" { continue }
         if c.kind == "playlist" || c.id.starts_with("VL") || c.id.starts_with("PL") {
             let pid = if c.id.starts_with("VL") { c.id.clone() } else { "VL${c.id}" }
             out.push(PlaylistCard { id: pid, title: c.title.clone(), sub: c.sub.clone(), art: c.art.clone() })
@@ -524,56 +675,95 @@ pub fn parse_library_playlists(raw: str) -> Vec<PlaylistCard> {
     out
 }
 
+/// Parses a Library tab (`albums`, `artists`, `history`, `songs`) into ShelfItems.
+pub fn parse_library_tab(raw: str, tab: str) -> Vec<ShelfItem> {
+    let out: Vec<ShelfItem> = []
+    let v = std.json.Value.parse(raw) catch { _ => return out }
+    if tab == "albums" {
+        collect_two_row(v, mut out, 0)
+        if !out.is_empty() { return out }
+    }
+    let rows: Vec<(ShelfItem, str)> = []
+    collect_list_items(v, mut rows, 0)
+    for r in rows {
+        let it = r.0.clone()
+        if tab == "artists" && it.kind != "artist" { continue }
+        if (tab == "history" || tab == "songs") && it.kind != "song" { continue }
+        out.push(it)
+        if out.len() >= 100 { break }
+    }
+    out
+}
+
 /// Parses a Playlist / Album / Artist browse page into (title, subtitle, cover_art, tracks).
 pub fn parse_browse_page(raw: str) -> (str, str, str, Vec<Track>) {
-    let tracks: Vec<Track> = []
-    let v = std.json.Value.parse(raw) catch { _ => return ("", "", "", tracks) }
-    let title = ""
-    let sub = ""
-    let art = ""
-    // Look for header (musicResponsiveHeaderRenderer, musicDetailHeaderRenderer, musicImmersiveHeaderRenderer)
-    find_header(v, mut title, mut sub, mut art, 0)
+    let p = parse_browse_page_full(raw)
+    (p.title, p.sub, p.art, p.tracks)
+}
+
+/// Full browse page parser (tracks + artist carousels + subscribe state + radio playlistId).
+pub fn parse_browse_page_full(raw: str) -> BrowsePage {
+    let page = BrowsePage {}
+    let v = std.json.Value.parse(raw) catch { _ => return page }
+    find_header_full(v, mut page, 0)
     let items: Vec<(ShelfItem, str)> = []
     collect_list_items(v, mut items, 0)
     for pair in items {
         let it = pair.0
         if it.kind != "song" { continue }
-        let track_art = if !it.art.is_empty() { it.art.clone() } else { art.clone() }
-        let track_album = if !it.album.is_empty() { it.album.clone() } else { title.clone() }
-        let track_artist = if !it.sub.is_empty() { it.sub.clone() } else { sub.clone() }
-        tracks.push(Track {
+        let track_art = if !it.art.is_empty() { it.art.clone() } else { page.art.clone() }
+        let track_album = if !it.album.is_empty() { it.album.clone() } else { page.title.clone() }
+        let track_artist = if !it.sub.is_empty() { it.sub.clone() } else { page.sub.clone() }
+        page.tracks.push(Track {
             id: it.id.clone(), title: it.title.clone(), artist: track_artist, album: track_album,
             dur: it.dur, art: track_art, liked: it.liked, set_id: pair.1.clone(),
         })
     }
-    (title, sub, art, tracks)
+    // Collect carousels (e.g. Albums, Singles, Fans might also like on Artist pages)
+    let all_sh: Vec<Shelf> = []
+    collect_shelves(v, mut all_sh, 0)
+    for sh in all_sh {
+        if sh.layout == "cards" && !sh.items.is_empty() { page.sections.push(sh.clone()) }
+    }
+    page
 }
 
-fn find_header(v: std.json.Value, mut title: str, mut sub: str, mut art: str, depth: u32) {
-    if depth > 10 || !title.is_empty() { return }
+fn find_header_full(v: std.json.Value, mut page: BrowsePage, depth: u32) {
+    if depth > 12 { return }
     match v {
         .Object { keys, values } => {
             for i in 0..keys.len() {
                 let hk = keys[i]
-                if hk == "musicEditablePlaylistDetailHeaderRenderer" {
-                    if get_obj(values[i], "header") is .Some(inner) { find_header(inner, mut title, mut sub, mut art, depth + 1); return }
+                if hk == "subscribeButtonRenderer" && page.channel_id.is_empty() {
+                    if get_obj(values[i], "channelId") is .Some(c) { page.channel_id = jstr(c) }
+                    if get_obj(values[i], "subscribed") is .Some(sb) { page.subscribed = jbool(sb) }
                 }
-                if hk == "musicResponsiveHeaderRenderer" || hk == "musicDetailHeaderRenderer" || hk == "musicImmersiveHeaderRenderer" {
+                if hk == "musicEditablePlaylistDetailHeaderRenderer" {
+                    if get_obj(values[i], "header") is .Some(inner) { find_header_full(inner, mut page, depth + 1) }
+                    continue
+                }
+                if page.title.is_empty() && (hk == "musicResponsiveHeaderRenderer" || hk == "musicDetailHeaderRenderer" || hk == "musicImmersiveHeaderRenderer") {
                     let h = values[i]
-                    if get_obj(h, "title") is .Some(t) { title = runs_text(t) }
-                    if get_obj(h, "subtitle") is .Some(t) { sub = runs_text(t) }
+                    if get_obj(h, "title") is .Some(t) { page.title = runs_text(t) }
+                    if get_obj(h, "subtitle") is .Some(t) { page.sub = runs_text(t) }
                     if get_obj(h, "straplineTextOne") is .Some(t) {
                         let s = runs_text(t)
-                        if !s.is_empty() { sub = s }
+                        if !s.is_empty() { page.sub = s }
                     }
-                    art = pick_thumb(h)
-                    return
+                    page.art = pick_thumb(h)
+                    // Check for radio/start-radio button inside header
+                    if path_get(h, ["startRadioButton", "buttonRenderer", "navigationEndpoint", "watchPlaylistEndpoint", "playlistId"]) is .Some(rp) {
+                        page.radio_pl = jstr(rp)
+                    }
+                    if get_obj(h, "subscriptionButton") is .Some(sb) {
+                        find_header_full(sb, mut page, depth + 1)
+                    }
                 }
             }
-            for i in 0..values.len() { find_header(values[i], mut title, mut sub, mut art, depth + 1) }
+            for i in 0..values.len() { find_header_full(values[i], mut page, depth + 1) }
         },
         .List { items } => {
-            for i in 0..items.len() { find_header(items[i], mut title, mut sub, mut art, depth + 1) }
+            for i in 0..items.len() { find_header_full(items[i], mut page, depth + 1) }
         },
         _ => (),
     }
@@ -583,9 +773,7 @@ fn find_header(v: std.json.Value, mut title: str, mut sub: str, mut art: str, de
 pub fn parse_search(raw: str) -> Vec<ShelfItem> {
     let out: Vec<ShelfItem> = []
     let v = std.json.Value.parse(raw) catch { _ => return out }
-    // First check musicCardShelfRenderer (top result)
     collect_card_shelf(v, mut out, 0)
-    // Then collect all musicResponsiveListItemRenderer entries in relevance order
     let rows: Vec<(ShelfItem, str)> = []
     collect_list_items(v, mut rows, 0)
     for r in rows {
@@ -605,7 +793,7 @@ fn collect_card_shelf(v: std.json.Value, mut out: Vec<ShelfItem>, depth: u32) {
                 if keys[i] == "musicCardShelfRenderer" {
                     let cs = values[i]
                     let title = if get_obj(cs, "title") is .Some(t) { runs_text(t) } else { "" }
-                    let sub = if get_obj(cs, "subtitle") is .Some(t) { runs_text(t) } else { "" }
+                    let raw_sub = if get_obj(cs, "subtitle") is .Some(t) { runs_text(t) } else { "" }
                     let art = pick_thumb(cs)
                     let target: Option<(str, str)> = .None
                     if path_get(cs, ["title", "runs"]) is .Some(runs) {
@@ -617,7 +805,14 @@ fn collect_card_shelf(v: std.json.Value, mut out: Vec<ShelfItem>, depth: u32) {
                         if get_obj(cs, "onTap") is .Some(ep) { target = endpoint_of(ep) }
                     }
                     if target is .Some((kind, id)) && !title.is_empty() {
-                        out.push(ShelfItem { kind, id, title, sub, art })
+                        let sub = raw_sub.clone()
+                        let dur: u64 = 0
+                        if kind == "song" {
+                            let (a, _, d) = clean_artist_sub(raw_sub)
+                            if !a.is_empty() { sub = a }
+                            dur = d
+                        }
+                        out.push(ShelfItem { kind, id, title, sub, dur, art })
                     }
                     return
                 }
@@ -633,14 +828,21 @@ fn collect_card_shelf(v: std.json.Value, mut out: Vec<ShelfItem>, depth: u32) {
 
 /// Parses `youtubei/v1/next` response into (radio_tracks, lyrics_browse_id).
 pub fn parse_next(raw: str) -> (Vec<Track>, str) {
-    let tracks: Vec<Track> = []
-    let lyrics_id = ""
-    let v = std.json.Value.parse(raw) catch { _ => return (tracks, lyrics_id) }
-    collect_watch_tracks(v, mut tracks, mut lyrics_id, 0)
-    (tracks, lyrics_id)
+    let (tracks, lid, _) = parse_next_full(raw)
+    (tracks, lid)
 }
 
-fn collect_watch_tracks(v: std.json.Value, mut tracks: Vec<Track>, mut lyrics_id: str, depth: u32) {
+/// Parses `youtubei/v1/next` into (radio_tracks, lyrics_browse_id, radio_chips).
+pub fn parse_next_full(raw: str) -> (Vec<Track>, str, Vec<Chip>) {
+    let tracks: Vec<Track> = []
+    let lyrics_id = ""
+    let chips: Vec<Chip> = []
+    let v = std.json.Value.parse(raw) catch { _ => return (tracks, lyrics_id, chips) }
+    collect_watch_tracks(v, mut tracks, mut lyrics_id, mut chips, 0)
+    (tracks, lyrics_id, chips)
+}
+
+fn collect_watch_tracks(v: std.json.Value, mut tracks: Vec<Track>, mut lyrics_id: str, mut chips: Vec<Chip>, depth: u32) {
     if depth > 14 { return }
     match v {
         .Object { keys, values } => {
@@ -648,6 +850,18 @@ fn collect_watch_tracks(v: std.json.Value, mut tracks: Vec<Track>, mut lyrics_id
                 if lyrics_id.is_empty() && keys[i] == "browseId" {
                     let s = jstr(values[i])
                     if s.starts_with("MPLYt") { lyrics_id = s }
+                }
+                if keys[i] == "chipCloudChipRenderer" && chips.len() < 10 {
+                    let c = values[i]
+                    let label = if get_obj(c, "text") is .Some(t) { runs_text(t) } else { "" }
+                    if path_get(c, ["navigationEndpoint", "queueUpdateCommand", "fetchContentsCommand", "watchEndpoint"]) is .Some(we) {
+                        let pid = if get_obj(we, "playlistId") is .Some(x) { jstr(x) } else { "" }
+                        let params = if get_obj(we, "params") is .Some(x) { jstr(x) } else { "" }
+                        if !label.is_empty() && !pid.is_empty() {
+                            chips.push(Chip { label, id: pid, params })
+                        }
+                    }
+                    continue
                 }
                 if keys[i] == "playlistPanelVideoRenderer" && tracks.len() < 40 {
                     let r = values[i]
@@ -657,13 +871,9 @@ fn collect_watch_tracks(v: std.json.Value, mut tracks: Vec<Track>, mut lyrics_id
                         let artist = ""
                         let album = ""
                         if get_obj(r, "longBylineText") is .Some(lb) {
-                            let parts: Vec<str> = []
-                            for seg in runs_text(lb).split("•") {
-                                let s = seg.trim()
-                                if !s.is_empty() { parts.push(s.clone()) }
-                            }
-                            if !parts.is_empty() { artist = parts[0].clone() }
-                            if parts.len() > 1 { album = parts[1].clone() }
+                            let (a, al, _) = clean_artist_sub(runs_text(lb))
+                            artist = a
+                            album = al
                         } else if get_obj(r, "shortBylineText") is .Some(sb) {
                             artist = runs_text(sb)
                         }
@@ -674,10 +884,10 @@ fn collect_watch_tracks(v: std.json.Value, mut tracks: Vec<Track>, mut lyrics_id
                     return
                 }
             }
-            for i in 0..values.len() { collect_watch_tracks(values[i], mut tracks, mut lyrics_id, depth + 1) }
+            for i in 0..values.len() { collect_watch_tracks(values[i], mut tracks, mut lyrics_id, mut chips, depth + 1) }
         },
         .List { items } => {
-            for i in 0..items.len() { collect_watch_tracks(items[i], mut tracks, mut lyrics_id, depth + 1) }
+            for i in 0..items.len() { collect_watch_tracks(items[i], mut tracks, mut lyrics_id, mut chips, depth + 1) }
         },
         _ => (),
     }
@@ -726,6 +936,57 @@ fn collect_lyrics(v: std.json.Value, mut synced: bool, mut lines: Vec<LyricLine>
     }
 }
 
+/// Parses LRC-formatted synced lyrics (`[mm:ss.xx] line`) into LyricLines.
+pub fn parse_lrc(raw: str) -> Vec<LyricLine> {
+    let out: Vec<LyricLine> = []
+    for line in raw.split("\n") {
+        let s = line.trim()
+        if !s.starts_with("[") { continue }
+        let close = s.find("]") catch { NotFound {} => s.len() }
+        if close >= s.len() || close < 5 { continue }
+        let stamp = s[1..close]
+        let text = s[close + 1..s.len()].trim()
+        if lane.split(stamp, ":") is .Some((ms_min, sec_part)) {
+            let .Some(mins) = lane.number(ms_min) else { continue }
+            let secs: u64 = 0
+            let frac_ms: u64 = 0
+            if lane.split(sec_part, ".") is .Some((ss, ff)) {
+                let .Some(sn) = lane.number(ss) else { continue }
+                secs = sn
+                let .Some(fn_) = lane.number(ff) else { continue }
+                frac_ms = if ff.len() == 2 { fn_ * 10 } else if ff.len() == 1 { fn_ * 100 } else { fn_ }
+            } else {
+                let .Some(sn) = lane.number(sec_part) else { continue }
+                secs = sn
+            }
+            let at = ((mins * 60 + secs) * 1000 + frac_ms).to_i64()
+            if !text.is_empty() { out.push(LyricLine { at, text }) }
+        }
+    }
+    out
+}
+
+/// Parses LRCLIB `/api/get` JSON into (synced, lines).
+pub fn parse_lrclib_json(raw: str) -> (bool, Vec<LyricLine>) {
+    let v = std.json.Value.parse(raw) catch { _ => return (false, []) }
+    if get_obj(v, "syncedLyrics") is .Some(sl) {
+        let txt = jstr(sl)
+        if !txt.is_empty() {
+            let lines = parse_lrc(txt)
+            if !lines.is_empty() { return (true, lines) }
+        }
+    }
+    if get_obj(v, "plainLyrics") is .Some(pl) {
+        let txt = jstr(pl)
+        if !txt.is_empty() {
+            let lines: Vec<LyricLine> = []
+            for l in txt.split("\n") { lines.push(LyricLine { at: 0, text: l.trim() }) }
+            return (false, lines)
+        }
+    }
+    (false, [])
+}
+
 // ---------------------------------------------------------------- Player stream resolution parser
 
 pub struct PlayerResult {
@@ -733,14 +994,45 @@ pub struct PlayerResult {
     reason: str = ""
     visitor: str = ""
     stream: Option<StreamInfo> = .None
+    cipher: Option<CipherStream> = .None
     title: str = ""
     artist: str = ""
     dur: u64 = 0
     art: str = ""
+    loudness_tenths: i64 = 0
+    playback_url: str = ""
 }
 
-/// Parses `youtubei/v1/player` JSON response for VISIONOS / IOS_PRODUCER.
+fn score_audio_format(itag: u32, mime: str, bitrate: u32, quality: str) -> u64 {
+    let is_opus = mime.contains("opus") || mime.contains("webm")
+    if quality == "low" {
+        if itag == 249 { return 500000 }
+        if itag == 250 { return 450000 }
+        let inv = if bitrate < 400 { 400 - bitrate } else { 1 }
+        return (if is_opus { 100000u64 } else { 0u64 }) + inv.to_u64()
+    }
+    if quality == "normal" {
+        if itag == 251 { return 500000 }
+        if itag == 140 { return 400000 }
+        if itag == 250 { return 300000 }
+        if itag == 774 { return 250000 } // prefer 160k over 295k in normal mode
+        return (if is_opus { 100000u64 } else { 0u64 }) + bitrate.to_u64()
+    }
+    // quality == "high" (default): 295 kbps Premium Opus 774 > 256 kbps AAC 141 > 160 kbps Opus 251
+    if itag == 774 { return 900000 }
+    if itag == 141 { return 800000 }
+    if itag == 251 { return 700000 }
+    (if is_opus { 100000u64 } else { 0u64 }) + bitrate.to_u64()
+}
+
+/// Parses `youtubei/v1/player` JSON response for VISIONOS / IOS_PRODUCER (direct URLs).
 pub fn parse_player(raw: str, video_id: str, ua: str, source: str) -> PlayerResult {
+    parse_player_quality(raw, video_id, ua, source, "high")
+}
+
+/// Parses `youtubei/v1/player` JSON response supporting BOTH direct URLs AND `signatureCipher`
+/// (WEB_REMIX with Music Premium 295 kbps Opus `itag 774`, loudnessDb, and playback tracking URL).
+pub fn parse_player_quality(raw: str, video_id: str, ua: str, source: str, quality: str) -> PlayerResult {
     let res = PlayerResult {}
     let v = std.json.Value.parse(raw) catch { _ => { res.status = "BAD_JSON"; return res } }
     if path_get(v, ["responseContext", "visitorData"]) is .Some(vd) { res.visitor = jstr(vd) }
@@ -754,38 +1046,80 @@ pub fn parse_player(raw: str, video_id: str, ua: str, source: str) -> PlayerResu
         if get_obj(vd, "lengthSeconds") is .Some(x) { res.dur = jnum(x).to_u64() }
         res.art = pick_thumb(vd)
     }
+    if path_get(v, ["playerConfig", "audioConfig", "loudnessDb"]) is .Some(ld) {
+        let f = jfloat(ld)
+        res.loudness_tenths = (f * 10.0).to_i64()
+    }
+    if path_get(v, ["playbackTracking", "videostatsPlaybackUrl", "baseUrl"]) is .Some(pu) {
+        res.playback_url = jstr(pu)
+    }
     if res.status != "OK" { return res }
-    let best_score: u64 = 0
-    let best: Option<StreamInfo> = .None
+
+    let best_direct_score: u64 = 0
+    let best_direct: Option<StreamInfo> = .None
+    let best_cipher_score: u64 = 0
+    let best_cipher: Option<CipherStream> = .None
+
     if path_get(v, ["streamingData", "adaptiveFormats"]) is .Some(fmts) {
         for f in as_arr(fmts) {
             let mime = if get_obj(f, "mimeType") is .Some(x) { jstr(x) } else { "" }
             if !mime.starts_with("audio/") { continue }
-            let url = if get_obj(f, "url") is .Some(x) { jstr(x) } else { "" }
-            if url.is_empty() { continue }
             let length = if get_obj(f, "contentLength") is .Some(x) { jnum(x).to_u64() } else { 0 }
             if length == 0 { continue }
             let bitrate = if get_obj(f, "bitrate") is .Some(x) { (jnum(x) / 1000).to_u32() } else { 0 }
             let itag = if get_obj(f, "itag") is .Some(x) { jnum(x).to_u32() } else { 0 }
             let dur_ms = if get_obj(f, "approxDurationMs") is .Some(x) { jnum(x).to_u64() } else { 0 }
-            // Prefer Opus over AAC, then highest bitrate
-            let is_opus = mime.contains("opus") || mime.contains("webm")
-            let sc: u64 = (if is_opus { 100000u64 } else { 0u64 }) + bitrate.to_u64()
-            if sc > best_score {
-                best_score = sc
-                let short_mime = if lane.split(mime, ";") is .Some((m, _)) { m.trim() } else { mime }
-                best = .Some(StreamInfo {
-                    id: video_id.clone(), url: url.clone(), ua: ua.clone(), mime: short_mime,
-                    itag, bitrate, length, dur_ms, expires_at: parse_expiry_url(url), ranged: true, source: source.clone(),
-                })
+            let sc = score_audio_format(itag, mime, bitrate, quality)
+            let short_mime = if lane.split(mime, ";") is .Some((m, _)) { m.trim() } else { mime }
+
+            let url = if get_obj(f, "url") is .Some(x) { jstr(x) } else { "" }
+            if !url.is_empty() {
+                // Direct URL may still have `n=` that needs solving on WEB_REMIX
+                let n_val = if source == "web_remix" { get_query_param(url, "n") } else { "" }
+                if !n_val.is_empty() {
+                    if sc > best_cipher_score {
+                        best_cipher_score = sc
+                        best_cipher = .Some(CipherStream {
+                            base_url: url, sp: "sig", sig_val: "", n_val, ua: ua.clone(),
+                            mime: short_mime, itag, bitrate, length, dur_ms,
+                            loudness_tenths: res.loudness_tenths, playback_url: res.playback_url.clone(),
+                        })
+                    }
+                } else if sc > best_direct_score {
+                    best_direct_score = sc
+                    best_direct = .Some(StreamInfo {
+                        id: video_id.clone(), url: url.clone(), ua: ua.clone(), mime: short_mime,
+                        itag, bitrate, length, dur_ms, expires_at: parse_expiry_url(url), ranged: true,
+                        source: source.clone(), loudness_tenths: res.loudness_tenths, playback_url: res.playback_url.clone(),
+                    })
+                }
+                continue
+            }
+            let sc_raw = if get_obj(f, "signatureCipher") is .Some(x) { jstr(x) }
+                else if get_obj(f, "cipher") is .Some(x) { jstr(x) } else { "" }
+            if !sc_raw.is_empty() && sc > best_cipher_score {
+                let base_url = get_query_param(sc_raw, "url")
+                let sig_val = get_query_param(sc_raw, "s")
+                let sp = get_query_param(sc_raw, "sp")
+                if sp.is_empty() { sp = "sig" }
+                if !base_url.is_empty() {
+                    let n_val = get_query_param(base_url, "n")
+                    best_cipher_score = sc
+                    best_cipher = .Some(CipherStream {
+                        base_url, sp, sig_val, n_val, ua: ua.clone(),
+                        mime: short_mime, itag, bitrate, length, dur_ms,
+                        loudness_tenths: res.loudness_tenths, playback_url: res.playback_url.clone(),
+                    })
+                }
             }
         }
     }
-    res.stream = best
+    res.stream = best_direct
+    res.cipher = best_cipher
     res
 }
 
-/// Parses `yt-dlp -j` JSON output for Premium-only tracks.
+/// Parses `yt-dlp -j` JSON output for fallback resolution.
 pub fn parse_ytdlp(raw: str, video_id: str) -> Option<(StreamInfo, Track)> {
     let v = std.json.Value.parse(raw) catch { _ => return .None }
     let url = if get_obj(v, "url") is .Some(x) { jstr(x) } else { "" }
@@ -856,4 +1190,30 @@ pub fn write_shelf_item_json(mut out: std.bytes.Bytes, it: ShelfItem) {
     lane.quote(mut out, it.art)
     if it.liked { out.push_str(",\"liked\":true") }
     out.push_byte('}')
+}
+
+pub fn write_chip_json(mut out: std.bytes.Bytes, c: Chip) {
+    out.push_str("{\"label\":")
+    lane.quote(mut out, c.label)
+    if !c.id.is_empty() { out.push_str(",\"id\":"); lane.quote(mut out, c.id) }
+    if !c.params.is_empty() { out.push_str(",\"params\":"); lane.quote(mut out, c.params) }
+    out.push_byte('}')
+}
+
+pub fn write_shelves_json(mut out: std.bytes.Bytes, shelves: Vec<Shelf>, liked_ids: Vec<str>) {
+    out.push_byte('[')
+    for i in 0..shelves.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"title\":"); lane.quote(mut out, shelves[i].title)
+        out.push_str(",\"layout\":"); lane.quote(mut out, shelves[i].layout)
+        out.push_str(",\"items\":[")
+        for j in 0..shelves[i].items.len() {
+            if j > 0 { out.push_byte(',') }
+            let it = shelves[i].items[j].clone()
+            if it.kind == "song" && liked_ids.contains(it.id) { it.liked = true }
+            write_shelf_item_json(mut out, it)
+        }
+        out.push_str("]}")
+    }
+    out.push_byte(']')
 }

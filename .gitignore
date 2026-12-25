@@ -4,5 +4,6 @@ out/
 .blood/
 server/apportd-server
 music/apportd-music
+youtube/apportd-yt
 __pycache__/
 .work/

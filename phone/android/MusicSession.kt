@@ -21,6 +21,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.view.KeyEvent
 import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
@@ -32,14 +33,39 @@ import kotlin.concurrent.thread
 private const val MUSIC_CH = "music_playback"
 private const val MUSIC_NOTIF_ID = 42
 private const val MUSIC_PORT = 7670
+private const val YT_PORT = 7671
+
+/**
+ * Activity subclass so hardware Volume Up / Volume Down buttons directly adjust omace / acephos
+ * speaker volume whenever Music or YouTube is active or playing — even while the app is open in
+ * foreground (where Android otherwise routes volume keys to the phone's own media stream).
+ */
+class ApportdActivity : dev.rune.RuneActivity() {
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        val delta = when (keyCode) {
+            KeyEvent.KEYCODE_VOLUME_UP -> 5
+            KeyEvent.KEYCODE_VOLUME_DOWN -> -5
+            else -> return super.onKeyDown(keyCode, event)
+        }
+        if (MusicSession.handleHardwareVolume(this, delta)) {
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
+        if ((keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)
+            && MusicSession.wantsHardwareVolume(this)
+        ) {
+            return true
+        }
+        return super.onKeyUp(keyCode, event)
+    }
+}
 
 /**
  * Lock-screen & notification media controls + hardware volume buttons controlling omace's speaker
  * while music is playing on omace.
- *
- * Uses Android's standard MediaSession + VolumeProvider(VOLUME_CONTROL_ABSOLUTE, 90) so hardware
- * Volume Up/Down adjust omace's volume both in-app and from the lock screen, releasing automatically
- * when playback stops or is dismissed.
  */
 class MusicSession : Service() {
     private val main = Handler(Looper.getMainLooper())
@@ -47,6 +73,8 @@ class MusicSession : Service() {
     private var volumeProvider: VolumeProvider? = null
     @Volatile private var socket: Socket? = null
     @Volatile private var alive = true
+    @Volatile var isActivePlayback = false
+        private set
     private var currentVol = 50
     private var lastArtUrl = ""
     private var lastArtBmp: Bitmap? = null
@@ -91,18 +119,16 @@ class MusicSession : Service() {
     override fun onDestroy() {
         alive = false
         running = null
+        isActivePlayback = false
         main.removeCallbacks(idleStop)
         runCatching { socket?.close() }
         runCatching { session?.isActive = false; session?.release() }
         super.onDestroy()
     }
 
-    private fun readHost(): String {
-        val raw = runCatching { File(filesDir, "data/apportd/address").readText().trim() }.getOrDefault("")
-        return if (raw.count { it == ':' } == 1) raw.substringBefore(':') else raw
-    }
+    private fun readHost(): String = readHostFrom(this)
 
-    private fun sendCmd(cmd: String) {
+    fun sendCmd(cmd: String) {
         thread(name = "music-cmd") {
             runCatching { socket?.getOutputStream()?.write("$cmd\n".toByteArray()) }
         }
@@ -192,10 +218,11 @@ class MusicSession : Service() {
         val id = st.optString("id")
         val playing = st.optBoolean("playing", false)
         if (stopped || id.isEmpty()) {
+            isActivePlayback = false
             releaseSession()
             return
         }
-
+        isActivePlayback = true
         ensureSession()
         val vol = st.optInt("vol", currentVol).coerceIn(0, 90)
         if (vol != currentVol) {
@@ -205,7 +232,6 @@ class MusicSession : Service() {
 
         main.removeCallbacks(idleStop)
         if (!playing) {
-            // Release lock-screen & hardware volume capture after 10 min paused.
             main.postDelayed(idleStop, 10 * 60_000L)
         }
 
@@ -275,7 +301,7 @@ class MusicSession : Service() {
 
         val open = PendingIntent.getActivity(
             this, 10,
-            Intent(Intent.ACTION_VIEW).setClassName(this, "dev.rune.RuneActivity")
+            Intent(Intent.ACTION_VIEW).setClassName(this, "dev.acephos.apportd.ApportdActivity")
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK).setData(Uri.parse("apportd:music")),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
@@ -342,10 +368,61 @@ class MusicSession : Service() {
     companion object {
         @Volatile private var running: MusicSession? = null
 
+        private fun readHostFrom(context: Context): String {
+            val raw = runCatching { File(context.filesDir, "data/apportd/address").readText().trim() }.getOrDefault("")
+            return if (raw.count { it == ':' } == 1) raw.substringBefore(':') else raw
+        }
+
+        private fun readVolTarget(context: Context): String =
+            runCatching { File(context.filesDir, "data/apportd/vol_target").readText().trim() }.getOrDefault("")
+
+        fun wantsHardwareVolume(context: Context): Boolean {
+            val target = readVolTarget(context)
+            if (target == "music" || target == "yt") return true
+            return running?.isActivePlayback == true
+        }
+
+        fun handleHardwareVolume(context: Context, delta: Int): Boolean {
+            val target = readVolTarget(context)
+            if (target == "yt") {
+                val host = readHostFrom(context)
+                if (host.isEmpty()) return false
+                thread(name = "yt-vol") {
+                    runCatching {
+                        Socket().use { s ->
+                            s.tcpNoDelay = true
+                            s.connect(InetSocketAddress(host, YT_PORT), 2000)
+                            s.getOutputStream().write("VOL_DELTA $delta\n".toByteArray())
+                        }
+                    }
+                }
+                return true
+            }
+            val r = running
+            if (target == "music" || r?.isActivePlayback == true) {
+                if (r != null && r.socket != null) {
+                    r.sendCmd("VOL_DELTA $delta")
+                } else {
+                    val host = readHostFrom(context)
+                    if (host.isEmpty()) return false
+                    thread(name = "music-vol") {
+                        runCatching {
+                            Socket().use { s ->
+                                s.tcpNoDelay = true
+                                s.connect(InetSocketAddress(host, MUSIC_PORT), 2000)
+                                s.getOutputStream().write("VOL_DELTA $delta\n".toByteArray())
+                            }
+                        }
+                    }
+                }
+                return true
+            }
+            return false
+        }
+
         fun ensure(context: Context) {
             if (running != null) return
-            val addr = runCatching { File(context.filesDir, "data/apportd/address").readText().trim() }.getOrDefault("")
-            if (addr.isEmpty()) return
+            if (readHostFrom(context).isEmpty()) return
             runCatching { context.startService(Intent(context, MusicSession::class.java)) }
         }
     }

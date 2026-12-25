@@ -274,13 +274,16 @@ pub fn home_view(s: &Apportd, w: f32, h: f32) -> El {
         ));
 
     let needs = s.deck.sys.snap.as_ref().is_some_and(|snap| machines::needs(&snap.machines).0 > 0);
+    let yt_active = s.yt.online && s.yt.state.active;
     let row2 = row().w(w).h(pad_h).gap(pad_gap)
-        .child(deck_pad("pad_doom", "Doom", doom_sub, &IC_DOOM, doom_bg, ink(), pad_w, pad_h, go(Route::Doom)))
-        .child(deck_pad("pad_machines", "Machines", system::pad_words(s, Route::Machines), &system::IC_MACHINES, if needs { orange() } else { card() }, if needs { black() } else { ink() }, pad_w, pad_h, go(Route::Machines)));
+        .child(deck_pad("pad_yt", "YouTube", youtube::pad_words(s), &youtube::IC_YOUTUBE, if yt_active { red() } else { card() }, ink(), pad_w, pad_h, go(Route::YouTube)))
+        .child(deck_pad("pad_doom", "Doom", doom_sub, &IC_DOOM, doom_bg, ink(), pad_w, pad_h, go(Route::Doom)));
     let row3 = row().w(w).h(pad_h).gap(pad_gap)
-        .child(deck_pad("pad_controls", "Controls", system::pad_words(s, Route::Controls), &system::IC_CONTROLS, card(), ink(), pad_w, pad_h, go(Route::Controls)))
-        .child(deck_pad("pad_jobs", "Jobs", system::pad_words(s, Route::Jobs), &system::IC_JOBS, card(), ink(), pad_w, pad_h, go(Route::Jobs)));
-    let rules_pad = deck_pad("pad_rules", "Rules", rules::pad_words(s), &rules::IC_RULES, if s.rules.told.is_some_and(|n| n > 0) { ink() } else { card() }, if s.rules.told.is_some_and(|n| n > 0) { black() } else { ink() }, pad_w, pad_h, go(Route::Rules));
+        .child(deck_pad("pad_machines", "Machines", system::pad_words(s, Route::Machines), &system::IC_MACHINES, if needs { orange() } else { card() }, if needs { black() } else { ink() }, pad_w, pad_h, go(Route::Machines)))
+        .child(deck_pad("pad_controls", "Controls", system::pad_words(s, Route::Controls), &system::IC_CONTROLS, card(), ink(), pad_w, pad_h, go(Route::Controls)));
+    let row4 = row().w(w).h(pad_h).gap(pad_gap)
+        .child(deck_pad("pad_jobs", "Jobs", system::pad_words(s, Route::Jobs), &system::IC_JOBS, card(), ink(), pad_w, pad_h, go(Route::Jobs)))
+        .child(deck_pad("pad_rules", "Rules", rules::pad_words(s), &rules::IC_RULES, if s.rules.told.is_some_and(|n| n > 0) { ink() } else { card() }, if s.rules.told.is_some_and(|n| n > 0) { black() } else { ink() }, pad_w, pad_h, go(Route::Rules)));
 
     col().w(w).h(h).gap(18.0)
         .child(header)
@@ -289,7 +292,7 @@ pub fn home_view(s: &Apportd, w: f32, h: f32) -> El {
                 .child(pads)
                 .child(row2)
                 .child(row3)
-                .child(row().w(w).h(pad_h).gap(pad_gap).child(rules_pad))
+                .child(row4)
                 .children(game::pad(&s.game, w)),
         )
 }

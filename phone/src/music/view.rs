@@ -1,9 +1,16 @@
-//! OLED-black Music UI matching Ace's approved sketch and apportd's design language.
+//! Full OLED-black YouTube Music UI for apportd.
+//! Features: Home (+ mood chips), Explore, full Library (Playlists + Create/Delete, Liked, Albums,
+//! Artists, History), Search (+ autocomplete + scope filters), Artist/Album/Playlist detail
+//! (+ Subscribe), tactile Volume + Mute + −/+ buttons, Seek bar, Dislike/Like, Quality/Norm
+//! options, editable Queue with Radio filter chips, and synced Lyrics.
 
-use super::{Music, Page, PlaylistCard, ShelfItem, Track};
+use super::{BrowseTab, LibTab, Music, Page, PlaylistCard, ShelfItem, Track};
 use crate::ui::*;
 use crate::{Apportd, Route, icons};
-use rune::{Align, Color, Drag, El, Icon, KeyboardDismissMode, Phase, ScrollSpec, SurfaceFit, TextStyle, Tx, col, el, icon, row, text, text_input};
+use rune::{
+    Color, Drag, El, Haptic, Icon, ImpactStrength, KeyboardDismissMode, Phase, ScrollSpec,
+    Spring, SurfaceFit, TextStyle, Tx, col, el, icon, row, text, text_input,
+};
 
 pub static IC_MUSIC: Icon = Icon {
     name: "app-music",
@@ -45,6 +52,11 @@ static IC_VOL: Icon = Icon {
     view: 24.0,
     body: r##"<path d="M4 9v6h4l5 4V5L8 9z" fill="currentColor"/><path d="M16 8.5a5 5 0 010 7M18.5 6a8.5 8.5 0 010 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"##,
 };
+static IC_MUTE: Icon = Icon {
+    name: "music-mute",
+    view: 24.0,
+    body: r##"<path d="M4 9v6h4l5 4V5L8 9z" fill="currentColor"/><path d="M16 9l5 6M21 9l-5 6" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"##,
+};
 static IC_HEART_OUTLINE: Icon = Icon {
     name: "music-heart-off",
     view: 24.0,
@@ -55,10 +67,20 @@ static IC_HEART_SOLID: Icon = Icon {
     view: 24.0,
     body: r##"<path d="M12 20.5s-7.5-4.7-7.5-10.3A4.3 4.3 0 0112 7.4a4.3 4.3 0 017.5 2.8c0 5.6-7.5 10.3-7.5 10.3z" fill="currentColor"/>"##,
 };
+static IC_THUMB_DOWN: Icon = Icon {
+    name: "music-thumb-down",
+    view: 24.0,
+    body: r##"<path d="M17 3H6.5a2 2 0 00-1.9 1.4l-2 7A2 2 0 004.5 14H10l-.8 4.4a1.5 1.5 0 002.6 1.3L17 13V3zm3 0h-2v10h2z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"##,
+};
 static IC_PLUS: Icon = Icon {
     name: "music-plus",
     view: 24.0,
     body: r##"<path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>"##,
+};
+static IC_MINUS: Icon = Icon {
+    name: "music-minus",
+    view: 24.0,
+    body: r##"<path d="M5 12h14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>"##,
 };
 static IC_CLOSE: Icon = Icon {
     name: "music-close",
@@ -80,6 +102,11 @@ static IC_LYRICS: Icon = Icon {
     view: 24.0,
     body: r##"<path d="M4 6h16M4 11h12M4 16h14M4 20h8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"##,
 };
+static IC_MORE: Icon = Icon {
+    name: "music-more",
+    view: 24.0,
+    body: r##"<circle cx="6" cy="12" r="1.8" fill="currentColor"/><circle cx="12" cy="12" r="1.8" fill="currentColor"/><circle cx="18" cy="12" r="1.8" fill="currentColor"/>"##,
+};
 static IC_UP: Icon = Icon {
     name: "music-up",
     view: 24.0,
@@ -88,11 +115,9 @@ static IC_UP: Icon = Icon {
 
 const DIVIDER: u32 = 0x232329;
 const SEARCH_BG: u32 = 0x1a1a1f;
-const TRACK_BG: u32 = 0x2c2c33;
 const MINI_BG: u32 = 0x232329;
 const ACCENTS: [u32; 8] = [0xff5f6d, 0x19c3b2, 0xf6c445, 0x5eb0ff, 0xff5f8f, 0x32d583, 0xb48cff, 0xefa443];
 
-/// Subtitle for the Music pad on apportd's home screen.
 pub fn pad_words(s: &Apportd) -> String {
     let m = &s.music;
     if !m.online { return "Offline".into(); }
@@ -120,6 +145,13 @@ fn art_tile(m: &Music, url: &str, size: f32, radius: f32, fetch_sz: u16, seed: &
     tile
 }
 
+fn chip_btn(key: impl Into<String>, label: &str, active: bool, on_tap: impl Fn(&mut Apportd, &mut Tx) + 'static) -> El {
+    let (bg, fg) = if active { (ink(), black()) } else { (raised(), ink()) };
+    surface(press_on::<Apportd>(key.into(), label.to_owned(), on_tap), bg)
+        .h(34.0).px(14.0).radius(17.0).continuous_corners()
+        .child(text(label.to_owned()).font(TextStyle::new(13.5, 600.0).lh(17.0)).color(fg))
+}
+
 pub fn view(s: &Apportd, w: f32, h: f32, kb: f32) -> (&'static str, El) {
     let m = &s.music;
     let body_el = match m.page {
@@ -128,6 +160,8 @@ pub fn view(s: &Apportd, w: f32, h: f32, kb: f32) -> (&'static str, El) {
         Page::Player => player_view(s, w, h),
         Page::Lyrics => lyrics_view(s, w, h),
         Page::AddToPlaylist => add_playlist_view(s, w, h),
+        Page::CreatePlaylist => create_playlist_view(s, w, h),
+        Page::Options => options_view(s, w, h),
     };
     let wrapped = if let Some((msg, _)) = &m.toast {
         el().w(w).h(h)
@@ -146,6 +180,8 @@ pub fn view(s: &Apportd, w: f32, h: f32, kb: f32) -> (&'static str, El) {
         Page::Player => "music_player",
         Page::Lyrics => "music_lyrics",
         Page::AddToPlaylist => "music_add_pl",
+        Page::CreatePlaylist => "music_create_pl",
+        Page::Options => "music_options",
     };
     (name, wrapped)
 }
@@ -156,7 +192,7 @@ fn mini_bar(s: &Apportd, w: f32) -> Option<El> {
     let sub = if st.loading {
         "Starting on omace..."
     } else if st.playing {
-        "Playing on omace"
+        if st.bitrate >= 240 { "HQ on omace" } else { "Playing on omace" }
     } else {
         "Paused on omace"
     };
@@ -231,7 +267,7 @@ fn shelf_card(m: &Music, it: &ShelfItem, key: String) -> El {
     .w(108.0).radius(14.0)
     .child(
         col().w(108.0).gap(6.0)
-            .child(art_tile(m, &it.art, 108.0, 14.0, 240, &it.id))
+            .child(art_tile(m, &it.art, 108.0, if it.kind == "artist" { 54.0 } else { 14.0 }, 240, &it.id))
             .child(text(it.title.clone()).font(TextStyle::new(13.0, 550.0).lh(17.0)).color(ink()).w(108.0).truncate())
             .children((!it.sub.is_empty()).then(|| text(it.sub.clone()).font(TextStyle::new(11.5, 450.0).lh(15.0)).color(dim()).w(108.0).truncate())),
     )
@@ -257,7 +293,7 @@ fn item_row(m: &Music, it: &ShelfItem, key: String, w: f32, divided: bool) -> El
     .w(w - if is_song { 56.0 } else { 16.0 }).h(58.0).px(10.0)
     .child(
         row().w(w - if is_song { 76.0 } else { 36.0 }).items_center().gap(12.0)
-            .child(art_tile(m, &it.art, 44.0, 9.0, 240, &it.id))
+            .child(art_tile(m, &it.art, 44.0, if it.kind == "artist" { 22.0 } else { 9.0 }, 240, &it.id))
             .child(
                 col().w(text_w).gap(2.0)
                     .child(text(it.title.clone()).font(TextStyle::new(15.0, 600.0).lh(19.0)).color(if active { red() } else { ink() }).truncate())
@@ -321,6 +357,8 @@ fn browse_view(s: &Apportd, w: f32, h: f32, kb: f32) -> El {
                 s.music.search_edit = rune::TextEdit::new("");
                 s.music.search_query.clear();
                 s.music.search_items.clear();
+                s.music.search_suggestions.clear();
+                s.music.show_suggestions = false;
                 s.music.search_loading = false;
                 tx.instant();
             })
@@ -328,12 +366,40 @@ fn browse_view(s: &Apportd, w: f32, h: f32, kb: f32) -> El {
             .child(icon(&IC_CLOSE, 16.0).color(dim()))
         }));
 
+    // Top tabs (Home | Explore | Library) when not searching, or Search Scope Pills when searching!
+    let tab_bar = if has_q {
+        let scopes: [(&'static str, &'static str); 6] = [
+            ("all", "All"), ("songs", "Songs"), ("videos", "Videos"),
+            ("albums", "Albums"), ("artists", "Artists"), ("playlists", "Playlists"),
+        ];
+        row().key("music_scopes").w(w).h(38.0).scroll_x().child(
+            row().gap(8.0).pr(12.0).children(scopes.iter().map(|&(sc, lbl)| {
+                chip_btn(format!("sc:{sc}"), lbl, m.search_scope == sc, move |s, tx| s.music.set_search_scope(sc, tx))
+            }))
+        )
+    } else {
+        row().w(w).h(38.0).gap(8.0)
+            .child(chip_btn("tab_home", "Home", m.tab == BrowseTab::Home, |s, tx| s.music.select_tab(BrowseTab::Home, tx)))
+            .child(chip_btn("tab_explore", "Explore", m.tab == BrowseTab::Explore, |s, tx| s.music.select_tab(BrowseTab::Explore, tx)))
+            .child(chip_btn("tab_library", "Library", m.tab == BrowseTab::Library, |s, tx| s.music.select_tab(BrowseTab::Library, tx)))
+    };
+
     let mini = mini_bar(s, w);
     let mini_h = if mini.is_some() { 62.0 + 10.0 } else { 0.0 };
-    let scroll_h = (h - 52.0 - 48.0 - 24.0 - mini_h - kb).max(160.0);
+    let scroll_h = (h - 52.0 - 48.0 - 38.0 - 36.0 - mini_h - kb).max(140.0);
 
-    let mut content = col().w(w).gap(18.0).pb(16.0);
+    let mut content = col().w(w).gap(16.0).pb(16.0);
     if !m.search_edit.text.trim().is_empty() {
+        // Autocomplete suggestions strip
+        if m.show_suggestions && !m.search_suggestions.is_empty() {
+            let sugs = row().gap(8.0).pr(12.0).children(m.search_suggestions.iter().take(6).enumerate().map(|(i, sg)| {
+                let q = sg.clone();
+                surface(press_on::<Apportd>(format!("sug:{i}"), q.clone(), move |s, tx| s.music.pick_suggestion(q.clone(), tx)), card())
+                    .h(32.0).px(12.0).radius(14.0).continuous_corners()
+                    .child(small(sg.clone(), dim()))
+            }));
+            content = content.child(row().key("music_sugs").w(w).h(34.0).scroll_x().child(sugs));
+        }
         if m.search_loading && m.search_items.is_empty() {
             content = content.child(body("Searching...", dim()).pl(4.0));
         } else if m.search_items.is_empty() {
@@ -344,45 +410,146 @@ fn browse_view(s: &Apportd, w: f32, h: f32, kb: f32) -> El {
             content = content.child(card_list);
         }
     } else {
-        // Your playlists carousel
-        if !m.playlists.is_empty() {
-            let cards = row().gap(11.0).pr(16.0)
-                .children(m.playlists.iter().map(|pl| playlist_card(m, pl)));
-            content = content.child(
-                col().w(w).gap(10.0)
-                    .child(section_head("Your playlists"))
-                    .child(row().key("music_pls").w(w).scroll_x().child(cards)),
-            );
-        }
-        // Home shelves
-        for (si, sh) in m.shelves.iter().enumerate() {
-            if sh.layout == "cards" && si > 0 {
-                let cards = row().gap(11.0).pr(16.0)
-                    .children(sh.items.iter().enumerate().map(|(i, it)| shelf_card(m, it, format!("sh:{si}:{i}:{}", it.id))));
-                content = content.child(
-                    col().w(w).gap(10.0)
-                        .child(section_head(&sh.title))
-                        .child(row().key(format!("music_sh_{si}")).w(w).scroll_x().child(cards)),
-                );
-            } else {
-                // First shelf (Listen again / Quick picks) renders as crisp tappable rows matching the sketch!
-                let card_list = col().w(w).radius(20.0).continuous_corners().fill(card())
-                    .children(sh.items.iter().take(12).enumerate().map(|(i, it)| item_row(m, it, format!("shr:{si}:{i}:{}", it.id), w, i > 0)));
-                content = content.child(
-                    col().w(w).gap(10.0)
-                        .child(section_head(&sh.title))
-                        .child(card_list),
-                );
+        match m.tab {
+            BrowseTab::Home => {
+                // Home mood filter chips
+                if !m.home_chips.is_empty() {
+                    let chips = row().gap(8.0).pr(16.0)
+                        .child(chip_btn("mood_all", "All", m.active_mood.is_empty(), |s, tx| s.music.select_mood(String::new(), String::new(), tx)))
+                        .children(m.home_chips.iter().enumerate().map(|(i, c)| {
+                            let (lbl, pm) = (c.label.clone(), c.params.clone());
+                            chip_btn(format!("mood:{i}"), &c.label, m.active_mood == c.label, move |s, tx| {
+                                s.music.select_mood(lbl.clone(), pm.clone(), tx);
+                            })
+                        }));
+                    content = content.child(row().key("music_moods").w(w).h(36.0).scroll_x().child(chips));
+                }
+                if m.active_mood.is_empty() && !m.playlists.is_empty() {
+                    let cards = row().gap(11.0).pr(16.0)
+                        .children(m.playlists.iter().map(|pl| playlist_card(m, pl)));
+                    content = content.child(
+                        col().w(w).gap(10.0)
+                            .child(section_head("Your playlists"))
+                            .child(row().key("music_pls").w(w).scroll_x().child(cards)),
+                    );
+                }
+                let shelves = if m.active_mood.is_empty() { &m.home_shelves } else { &m.mood_shelves };
+                if !m.active_mood.is_empty() && m.mood_loading && shelves.is_empty() {
+                    content = content.child(body(format!("Loading {}...", m.active_mood), dim()).pl(4.0));
+                }
+                for (si, sh) in shelves.iter().enumerate() {
+                    if sh.layout == "cards" && si > 0 {
+                        let cards = row().gap(11.0).pr(16.0)
+                            .children(sh.items.iter().enumerate().map(|(i, it)| shelf_card(m, it, format!("sh:{si}:{i}:{}", it.id))));
+                        content = content.child(
+                            col().w(w).gap(10.0)
+                                .child(section_head(&sh.title))
+                                .child(row().key(format!("music_sh_{si}")).w(w).scroll_x().child(cards)),
+                        );
+                    } else {
+                        let card_list = col().w(w).radius(20.0).continuous_corners().fill(card())
+                            .children(sh.items.iter().take(12).enumerate().map(|(i, it)| item_row(m, it, format!("shr:{si}:{i}:{}", it.id), w, i > 0)));
+                        content = content.child(
+                            col().w(w).gap(10.0)
+                                .child(section_head(&sh.title))
+                                .child(card_list),
+                        );
+                    }
+                }
+                if m.playlists.is_empty() && m.home_shelves.is_empty() {
+                    content = content.child(body(if m.online { "Loading your YouTube Music..." } else { "Connecting to omace..." }, dim()).pl(4.0));
+                }
             }
-        }
-        if m.playlists.is_empty() && m.shelves.is_empty() {
-            content = content.child(body(if m.online { "Loading your YouTube Music..." } else { "Connecting to omace..." }, dim()).pl(4.0));
+            BrowseTab::Explore => {
+                if !m.explore_navs.is_empty() {
+                    let navs = row().gap(8.0).pr(16.0).children(m.explore_navs.iter().take(10).enumerate().map(|(i, n)| {
+                        let (id, pm, lbl) = (n.id.clone(), n.params.clone(), n.label.clone());
+                        chip_btn(format!("exn:{i}"), &n.label, false, move |s, tx| {
+                            s.music.open_browse_params(id.clone(), pm.clone(), lbl.clone(), String::new(), tx);
+                        })
+                    }));
+                    content = content.child(row().key("music_ex_navs").w(w).h(36.0).scroll_x().child(navs));
+                }
+                if m.explore_loading && m.explore_shelves.is_empty() {
+                    content = content.child(body("Loading Explore...", dim()).pl(4.0));
+                }
+                for (si, sh) in m.explore_shelves.iter().enumerate() {
+                    if sh.layout == "cards" {
+                        let cards = row().gap(11.0).pr(16.0)
+                            .children(sh.items.iter().enumerate().map(|(i, it)| shelf_card(m, it, format!("ex:{si}:{i}:{}", it.id))));
+                        content = content.child(
+                            col().w(w).gap(10.0)
+                                .child(section_head(&sh.title))
+                                .child(row().key(format!("music_ex_{si}")).w(w).scroll_x().child(cards)),
+                        );
+                    } else {
+                        let card_list = col().w(w).radius(20.0).continuous_corners().fill(card())
+                            .children(sh.items.iter().take(12).enumerate().map(|(i, it)| item_row(m, it, format!("exr:{si}:{i}:{}", it.id), w, i > 0)));
+                        content = content.child(
+                            col().w(w).gap(10.0)
+                                .child(section_head(&sh.title))
+                                .child(card_list),
+                        );
+                    }
+                }
+            }
+            BrowseTab::Library => {
+                let ltabs = [LibTab::Playlists, LibTab::Songs, LibTab::Albums, LibTab::Artists, LibTab::History];
+                let sub_bar = row().gap(8.0).pr(12.0).children(ltabs.iter().map(|&lt| {
+                    chip_btn(format!("lt:{}", lt.wire()), lt.label(), m.lib_tab == lt, move |s, tx| s.music.select_lib_tab(lt, tx))
+                }));
+                content = content.child(row().key("music_ltabs").w(w).h(36.0).scroll_x().child(sub_bar));
+
+                if m.lib_tab == LibTab::Playlists {
+                    content = content.child(
+                        row().w(w).justify_between().items_center()
+                            .child(section_head("Playlists"))
+                            .child(chip_btn("new_pl_btn", "+ New playlist", false, |s, tx| {
+                                s.music.new_pl_edit = rune::TextEdit::new("");
+                                s.music.page = Page::CreatePlaylist;
+                                tx.instant();
+                            })),
+                    );
+                    let list = col().w(w).radius(20.0).continuous_corners().fill(card())
+                        .children(m.playlists.iter().enumerate().map(|(i, pl)| {
+                            let (id, title_s, art) = (pl.id.clone(), pl.title.clone(), pl.art.clone());
+                            let row_el = press_on::<Apportd>(format!("lpl:{i}:{}", pl.id), pl.title.clone(), move |s, tx| {
+                                s.music.open_browse(id.clone(), title_s.clone(), art.clone(), tx);
+                            })
+                            .w(w).h(62.0).px(12.0)
+                            .child(
+                                row().w(w - 24.0).items_center().gap(12.0)
+                                    .child(art_tile(m, &pl.art, 44.0, 9.0, 240, &pl.id))
+                                    .child(
+                                        col().w(w - 86.0).gap(2.0)
+                                            .child(text(pl.title.clone()).font(TextStyle::new(15.0, 600.0).lh(19.0)).color(ink()).truncate())
+                                            .child(text(pl.sub.clone()).font(TextStyle::new(13.0, 500.0).lh(17.0)).color(dim()).truncate()),
+                                    ),
+                            );
+                            if i > 0 {
+                                col().w(w).child(el().w(w - 24.0).h(1.0).ml(12.0).fill(Color::srgb(DIVIDER))).child(row_el)
+                            } else {
+                                row_el
+                            }
+                        }));
+                    content = content.child(list);
+                } else if m.lib_loading && m.lib_items.is_empty() {
+                    content = content.child(body("Loading...", dim()).pl(4.0));
+                } else if m.lib_items.is_empty() {
+                    content = content.child(body("Nothing here yet.", dim()).pl(4.0));
+                } else {
+                    let list = col().w(w).radius(20.0).continuous_corners().fill(card())
+                        .children(m.lib_items.iter().enumerate().map(|(i, it)| item_row(m, it, format!("lib:{i}:{}", it.id), w, i > 0)));
+                    content = content.child(list);
+                }
+            }
         }
     }
 
-    col().w(w).h(h).gap(12.0)
+    col().w(w).h(h).gap(10.0)
         .child(top)
         .child(search_bar)
+        .child(tab_bar)
         .child(
             col().key("music_browse_scroll").w(w).h(scroll_h)
                 .scroll(ScrollSpec::default())
@@ -412,10 +579,15 @@ fn detail_view(s: &Apportd, w: f32, h: f32) -> El {
         let half = (w - GAP) / 2.0;
         let tracks_play = d.tracks.clone();
         let tracks_shuf = d.tracks.clone();
+        let is_artist = !d.channel_id.is_empty();
+        let is_user_pl = d.id.starts_with("VLPL") && d.id != "VLLM";
+        let del_id = d.id.clone();
+        let radio_pl = d.radio_pl.clone();
+
         content = content
             .child(
                 row().w(w).items_center().gap(16.0)
-                    .child(art_tile(m, &d.art, 84.0, 16.0, 240, &d.id))
+                    .child(art_tile(m, &d.art, 84.0, if is_artist { 42.0 } else { 16.0 }, 240, &d.id))
                     .child(
                         col().w(w - 104.0).gap(4.0)
                             .child(heading(d.title.clone()).w(w - 104.0).truncate())
@@ -434,6 +606,33 @@ fn detail_view(s: &Apportd, w: f32, h: f32) -> El {
                         s.music.open_player(tx);
                     })),
             );
+
+        // Secondary actions row (Subscribe / Radio / Delete playlist)
+        if is_artist || !radio_pl.is_empty() || is_user_pl {
+            let mut actions = row().w(w).gap(8.0);
+            if is_artist {
+                let lbl = if d.subscribed { "Subscribed" } else { "Subscribe" };
+                actions = actions.child(chip_btn("det_sub", lbl, d.subscribed, |s, tx| s.music.toggle_subscribe(tx)));
+            }
+            if !radio_pl.is_empty() {
+                let rp = radio_pl.clone();
+                actions = actions.child(chip_btn("det_radio", "Start radio", false, move |s, tx| {
+                    s.music.send(format!("RADIO_PL {rp}"));
+                    s.music.toast = Some(("Starting radio...".into(), std::time::Instant::now()));
+                    tx.instant();
+                }));
+            }
+            if is_user_pl {
+                actions = actions.child(chip_btn("det_del_pl", "Delete playlist", false, move |s, tx| {
+                    s.music.send(format!("PL_DELETE {del_id}"));
+                    s.music.page = Page::Browse;
+                    s.music.toast = Some(("Deleted playlist".into(), std::time::Instant::now()));
+                    tx.instant();
+                }));
+            }
+            content = content.child(actions);
+        }
+
         if m.detail_loading && d.tracks.is_empty() {
             content = content.child(body("Loading tracks...", dim()).pl(4.0));
         } else if !d.tracks.is_empty() {
@@ -475,6 +674,17 @@ fn detail_view(s: &Apportd, w: f32, h: f32) -> El {
                 }));
             content = content.child(list);
         }
+
+        // Artist carousels (Albums, Singles, Fans might also like)
+        for (si, sh) in d.sections.iter().enumerate() {
+            let cards = row().gap(11.0).pr(16.0)
+                .children(sh.items.iter().enumerate().map(|(i, it)| shelf_card(m, it, format!("ds:{si}:{i}:{}", it.id))));
+            content = content.child(
+                col().w(w).gap(10.0)
+                    .child(section_head(&sh.title))
+                    .child(row().key(format!("det_sh_{si}")).w(w).scroll_x().child(cards)),
+            );
+        }
     }
 
     col().w(w).h(h).gap(12.0)
@@ -486,18 +696,32 @@ fn detail_view(s: &Apportd, w: f32, h: f32) -> El {
 fn player_view(s: &Apportd, w: f32, h: f32) -> El {
     let m = &s.music;
     let st = &m.state;
+    let sub_hdr = if st.bitrate >= 240 {
+        format!("{}k Opus · omace", st.bitrate)
+    } else if st.bitrate > 0 {
+        format!("{}k · omace", st.bitrate)
+    } else {
+        "Playing on omace".into()
+    };
     let top = row().w(w).h(48.0).items_center().justify_between()
         .child(glyph_on::<Apportd>(0, "pl_collapse", "Close player", &IC_DOWN, (48.0, 48.0), |s, tx| {
             s.music.page = s.music.prev_page;
             tx.instant();
         }))
-        .child(text("Playing on omace").font(TextStyle::new(13.5, 550.0).lh(18.0)).color(dim()))
-        .child(glyph_on::<Apportd>(0, "pl_lyrics", "Lyrics", &IC_LYRICS, (48.0, 48.0), |s, tx| {
-            s.music.open_lyrics(tx);
-        }));
+        .child(text(sub_hdr).font(TextStyle::new(13.0, 550.0).lh(18.0)).color(dim()))
+        .child(
+            row().items_center().gap(2.0)
+                .child(glyph_on::<Apportd>(0, "pl_lyrics", "Lyrics", &IC_LYRICS, (44.0, 44.0), |s, tx| {
+                    s.music.open_lyrics(tx);
+                }))
+                .child(glyph_on::<Apportd>(0, "pl_opts", "Options", &IC_MORE, (44.0, 44.0), |s, tx| {
+                    s.music.page = Page::Options;
+                    tx.instant();
+                })),
+        );
 
-    let art_sz = (w * 0.56).min(216.0).max(170.0);
-    let big_art = row().w(w).justify_center().py(4.0)
+    let art_sz = (w * 0.54).min(210.0).max(164.0);
+    let big_art = row().w(w).justify_center().py(2.0)
         .child(art_tile(m, &st.art, art_sz, 22.0, 544, &st.id));
 
     let cur_track = Track {
@@ -506,44 +730,66 @@ fn player_view(s: &Apportd, w: f32, h: f32) -> El {
     };
     let info_row = row().w(w).items_center().justify_between()
         .child(
-            col().w(w - 96.0).gap(3.0)
+            col().w(w - 134.0).gap(3.0)
                 .child(text(if st.title.is_empty() { "Nothing playing".into() } else { st.title.clone() })
-                    .font(TextStyle::new(21.0, 700.0).lh(26.0)).color(ink()).truncate())
-                .child(text(if st.loading { "Loading...".into() } else { st.artist.clone() })
-                    .font(TextStyle::new(14.5, 500.0).lh(19.0)).color(dim()).truncate()),
+                    .font(TextStyle::new(20.0, 700.0).lh(25.0)).color(ink()).truncate())
+                .child(text(if st.loading { "Loading...".into() } else if !st.err.is_empty() { st.err.clone() } else { st.artist.clone() })
+                    .font(TextStyle::new(14.0, 500.0).lh(18.0)).color(if !st.err.is_empty() { red() } else { dim() }).truncate()),
         )
         .child(
-            row().items_center().gap(4.0)
+            row().items_center().gap(2.0)
+                .child(
+                    press_on::<Apportd>("pl_dislike", "Dislike", |s, tx| s.music.toggle_dislike(tx))
+                        .size(42.0, 42.0).radius(21.0)
+                        .child(icon(&IC_THUMB_DOWN, 20.0).color(if st.disliked { ink() } else { dim() })),
+                )
                 .child(
                     press_on::<Apportd>("pl_like", "Like", |s, tx| s.music.toggle_like(tx))
-                        .size(44.0, 44.0).radius(22.0)
-                        .child(icon(if st.liked { &IC_HEART_SOLID } else { &IC_HEART_OUTLINE }, 22.0).color(if st.liked { red() } else { dim() })),
+                        .size(42.0, 42.0).radius(21.0)
+                        .child(icon(if st.liked { &IC_HEART_SOLID } else { &IC_HEART_OUTLINE }, 21.0).color(if st.liked { red() } else { dim() })),
                 )
                 .child(
                     press_on::<Apportd>("pl_add", "Add to playlist", move |s, tx| {
                         if !cur_track.id.is_empty() { s.music.open_add_playlist(cur_track.clone(), tx); }
                     })
-                    .size(44.0, 44.0).radius(22.0)
-                    .child(icon(&IC_PLUS, 22.0).color(dim())),
+                    .size(42.0, 42.0).radius(21.0)
+                    .child(icon(&IC_PLUS, 21.0).color(dim())),
                 ),
         );
 
-    // Seek bar
+    // Seek bar (FIXED: full hit-testable fill + relative d.dx drag matching system.rs!)
     let dur = st.dur_ms.max(1) as f32;
-    let frac = m.seek_drag.unwrap_or_else(|| (st.live_pos_ms() as f32 / dur).clamp(0.0, 1.0));
+    let live_frac = (st.live_pos_ms() as f32 / dur).clamp(0.0, 1.0);
+    let frac = m.seek_drag.map_or(live_frac, |(_, cur)| cur);
     let shown_pos = (frac * st.dur_ms.max(0) as f32) as i64;
     let seek_w = w;
-    let seek_bar = el().key("music_seek").w(seek_w).h(28.0).items_center()
+    let seek_fill = (seek_w * frac).round().max(4.0);
+    let seek_bar = el().key("music_seek").role("slider").size(seek_w, 28.0).radius(14.0).continuous_corners().clip_rounded(14.0)
+        .fill(raised())
+        .child(el().key("music_seek_fill").size(seek_fill, 28.0).absolute(0.0, 0.0).fill(ink().alpha(0.88)))
+        .child(
+            row().size(seek_w, 28.0).px(12.0).items_center().justify_between().absolute(0.0, 0.0)
+                .child(text(fmt_time(shown_pos)).font(TextStyle::new(11.5, 650.0).lh(14.0)).color(if frac > 0.14 { black() } else { ink() }))
+                .child(text(fmt_time(st.dur_ms)).font(TextStyle::new(11.5, 650.0).lh(14.0)).color(if frac > 0.86 { black() } else { dim() })),
+        )
         .on_drag(move |s: &mut Apportd, d: &mut Drag, tx: &mut Tx| {
-            let p = (d.x / d.w.max(1.0)).clamp(0.0, 1.0);
             match d.phase {
-                Phase::Down | Phase::Move => {
-                    s.music.seek_drag = Some(p);
+                Phase::Down => {
+                    let dur_f = s.music.state.dur_ms.max(1) as f32;
+                    let cur = (s.music.state.live_pos_ms() as f32 / dur_f).clamp(0.0, 1.0);
+                    s.music.seek_drag = Some((cur, cur));
                     tx.instant();
                 }
+                Phase::Move => {
+                    if let Some((start, _)) = s.music.seek_drag {
+                        let next = (start + d.dx / d.w.max(1.0)).clamp(0.0, 1.0);
+                        s.music.seek_drag = Some((start, next));
+                        tx.instant();
+                    }
+                }
                 Phase::Up => {
-                    s.music.seek_drag = None;
-                    if !d.cancelled && s.music.state.dur_ms > 0 {
+                    let final_p = s.music.seek_drag.take().map(|(_, c)| c);
+                    if !d.cancelled && let Some(p) = final_p && s.music.state.dur_ms > 0 {
                         let ms = (p * s.music.state.dur_ms as f32) as i64;
                         s.music.state.pos_ms = ms;
                         s.music.state.got_at = Some(std::time::Instant::now());
@@ -552,19 +798,12 @@ fn player_view(s: &Apportd, w: f32, h: f32) -> El {
                     tx.instant();
                 }
             }
-        }).touch_drags_at_once()
-        .child(
-            el().w(seek_w).h(5.0).radius(3.0).fill(Color::srgb(TRACK_BG)).absolute(0.0, 11.5)
-                .child(el().w((seek_w * frac).max(4.0)).h(5.0).radius(3.0).fill(ink())),
-        );
-    let times = row().w(w).justify_between()
-        .child(text(fmt_time(shown_pos)).font(TextStyle::new(12.0, 500.0).lh(16.0)).color(dim()))
-        .child(text(fmt_time(st.dur_ms)).font(TextStyle::new(12.0, 500.0).lh(16.0)).color(dim()));
+        }).touch_drags_at_once();
 
     // Transport controls
     let play_ic = if st.playing { &IC_PAUSE } else { &IC_PLAY };
     let rep_color = if st.repeat == "off" || st.repeat.is_empty() { dim() } else { ink() };
-    let controls = row().w(w).h(66.0).items_center().justify_between().px(8.0)
+    let controls = row().w(w).h(64.0).items_center().justify_between().px(8.0)
         .child(
             press_on::<Apportd>("pl_shuf", "Shuffle", |s, tx| { s.music.state.shuffle = !s.music.state.shuffle; s.music.send("SHUFFLE".into()); tx.instant(); })
                 .size(44.0, 44.0).radius(22.0)
@@ -577,8 +816,8 @@ fn player_view(s: &Apportd, w: f32, h: f32) -> El {
         )
         .child(
             surface(press_on::<Apportd>("pl_toggle", "Play or pause", |s, tx| s.music.toggle_play(tx)), ink())
-                .size(64.0, 64.0).radius(32.0)
-                .child(icon(play_ic, 30.0).color(black())),
+                .size(62.0, 62.0).radius(31.0)
+                .child(icon(play_ic, 28.0).color(black())),
         )
         .child(
             press_on::<Apportd>("pl_next", "Next", |s, tx| s.music.next_track(tx))
@@ -591,33 +830,79 @@ fn player_view(s: &Apportd, w: f32, h: f32) -> El {
                 .child(icon(&IC_REPEAT, 20.0).color(rep_color)),
         );
 
-    // Volume slider (omace speaker, 0-90%)
-    let vol_frac = m.vol_drag.unwrap_or_else(|| (st.vol as f32 / 90.0).clamp(0.0, 1.0));
-    let vol_w = w - 68.0;
-    let vol_row = row().w(w).h(34.0).items_center().gap(12.0)
-        .child(icon(&IC_VOL, 20.0).color(dim()))
+    // Tactile Volume bar (FIXED: exact system.rs slider pattern + tap-to-mute + −/+ step buttons!)
+    let shown_vol = m.vol_drag.map_or(st.vol as f32, |(_, c)| c).clamp(0.0, 90.0);
+    let vol_pct = (shown_vol / 90.0).clamp(0.0, 1.0);
+    let vol_words = if st.muted || shown_vol <= 0.5 { "Muted".into() } else { format!("{}%", shown_vol.round() as i64) };
+    let bar_w = (w - 132.0).max(120.0);
+    let bar_h = 46.0;
+    let vol_fill = (bar_w * vol_pct).round();
+    let vol_line = |c: Color| row().size(bar_w, bar_h).px(14.0).items_center().justify_between()
+        .child(static_label("omace", c)).child(static_label(vol_words.clone(), c)).absolute(0.0, 0.0);
+
+    let vol_slider = el().key("music_vol").role("slider").label(format!("Volume {vol_words}"))
+        .size(bar_w, bar_h).radius(18.0).continuous_corners().clip_rounded(18.0)
+        .fill(raised()).press_scale(0.985)
+        .child(vol_line(ink()))
         .child(
-            el().key("music_vol").w(vol_w).h(30.0)
-                .on_drag(move |s: &mut Apportd, d: &mut Drag, tx: &mut Tx| {
-                    let p = (d.x / d.w.max(1.0)).clamp(0.0, 1.0);
-                    match d.phase {
-                        Phase::Down | Phase::Move => {
-                            s.music.vol_drag = Some(p);
-                            s.music.set_volume_drag(p, false, tx);
-                        }
-                        Phase::Up => {
-                            s.music.vol_drag = None;
-                            if !d.cancelled { s.music.set_volume_drag(p, true, tx); }
-                            tx.instant();
-                        }
-                    }
-                }).touch_drags_at_once()
-                .child(
-                    el().w(vol_w).h(5.0).radius(3.0).fill(Color::srgb(TRACK_BG)).absolute(0.0, 12.5)
-                        .child(el().w((vol_w * vol_frac).max(4.0)).h(5.0).radius(3.0).fill(dim())),
-                ),
+            el().key("music_vol_fill").size(vol_fill, bar_h).absolute(0.0, 0.0).clip_rounded(0.0).fill(ink())
+                .motion(Spring::new(0.08, 0.0)).child(vol_line(black())),
         )
-        .child(text(format!("{}%", st.vol)).font(TextStyle::new(12.0, 550.0).lh(16.0)).color(dim()).w(34.0).align(Align::End));
+        .on_drag(move |s: &mut Apportd, d: &mut Drag, tx: &mut Tx| {
+            match d.phase {
+                Phase::Down => {
+                    let start = s.music.state.vol as f32;
+                    s.music.vol_drag = Some((start, start));
+                    tx.instant();
+                }
+                Phase::Move => {
+                    if let Some((from, _)) = s.music.vol_drag && d.dx.abs() > 2.0 {
+                        let to = (from + d.dx / d.w.max(1.0) * 90.0).round().clamp(0.0, 90.0);
+                        if to == 0.0 || to == 90.0 { tx.haptic(Haptic::Impact(ImpactStrength::Light)); }
+                        s.music.vol_drag = Some((from, to));
+                        s.music.set_volume_val(to as i64, false, tx);
+                    }
+                }
+                Phase::Up => {
+                    let final_v = s.music.vol_drag.take().map(|(_, c)| c);
+                    if !d.cancelled && let Some(v) = final_v {
+                        s.music.set_volume_val(v as i64, true, tx);
+                    }
+                    tx.instant();
+                }
+            }
+        }).touch_drags_at_once();
+
+    let vol_row = row().w(w).h(bar_h).items_center().gap(6.0)
+        .child(
+            surface(press_on::<Apportd>("vol_mute", "Mute", |s, tx| s.music.toggle_mute(tx)), if st.muted { ink() } else { raised() })
+                .size(40.0, bar_h).radius(16.0).continuous_corners()
+                .child(icon(if st.muted { &IC_MUTE } else { &IC_VOL }, 19.0).color(if st.muted { black() } else { ink() })),
+        )
+        .child(
+            surface(press_on::<Apportd>("vol_dn", "Volume down", |s, tx| s.music.step_volume(-5, tx)), raised())
+                .size(38.0, bar_h).radius(16.0).continuous_corners()
+                .child(icon(&IC_MINUS, 17.0).color(ink())),
+        )
+        .child(vol_slider)
+        .child(
+            surface(press_on::<Apportd>("vol_up", "Volume up", |s, tx| s.music.step_volume(5, tx)), raised())
+                .size(38.0, bar_h).radius(16.0).continuous_corners()
+                .child(icon(&IC_PLUS, 17.0).color(ink())),
+        );
+
+    // Radio filter chips (Familiar / Discover / Popular / Deep cuts)
+    let radio_chips_row = (!m.radio_chips.is_empty()).then(|| {
+        let chips = row().gap(8.0).pr(12.0).children(m.radio_chips.iter().enumerate().map(|(i, c)| {
+            let (lbl, pid, pm) = (c.label.clone(), c.id.clone(), c.params.clone());
+            chip_btn(format!("rc:{i}"), &c.label, m.active_radio_chip == c.label, move |s, tx| {
+                s.music.active_radio_chip = lbl.clone();
+                s.music.send(format!("RADIO_CHIP {pid} {pm}"));
+                tx.instant();
+            })
+        }));
+        row().key("music_rchips").w(w).h(36.0).scroll_x().child(chips)
+    });
 
     // Up next (editable queue)
     let start_i = if st.idx >= 0 { (st.idx as usize) + 1 } else { 0 };
@@ -688,17 +973,18 @@ fn player_view(s: &Apportd, w: f32, h: f32) -> El {
             }))
     };
 
-    let content = col().w(w).gap(10.0).pb(24.0)
+    let content = col().w(w).gap(12.0).pb(24.0)
         .child(big_art)
         .child(info_row)
-        .child(col().w(w).gap(2.0).child(seek_bar).child(times))
+        .child(seek_bar)
         .child(controls)
         .child(vol_row)
+        .children(radio_chips_row)
         .child(col().w(w).gap(10.0).pt(4.0).child(queue_head).child(queue_box));
 
-    col().w(w).h(h).gap(8.0)
+    col().w(w).h(h).gap(6.0)
         .child(top)
-        .child(col().key("music_player_scroll").w(w).h((h - 56.0).max(240.0)).scroll(ScrollSpec::default()).child(content))
+        .child(col().key("music_player_scroll").w(w).h((h - 54.0).max(240.0)).scroll(ScrollSpec::default()).child(content))
 }
 
 fn lyrics_view(s: &Apportd, w: f32, h: f32) -> El {
@@ -786,4 +1072,79 @@ fn add_playlist_view(s: &Apportd, w: f32, h: f32) -> El {
     col().w(w).h(h).gap(14.0)
         .child(top)
         .child(col().key("music_addpl_scroll").w(w).h((h - 66.0).max(200.0)).scroll(ScrollSpec::default()).child(list))
+}
+
+fn create_playlist_view(s: &Apportd, w: f32, h: f32) -> El {
+    let m = &s.music;
+    let top = row().w(w).h(52.0).items_center().gap(14.0)
+        .child(glyph_on::<Apportd>(0, "crpl_back", "Cancel", &icons::LEFT, (52.0, 52.0), |s, tx| {
+            s.music.page = Page::Browse;
+            tx.instant();
+        }))
+        .child(title("New playlist"));
+
+    let input = row().w(w).h(52.0).radius(16.0).continuous_corners().fill(Color::srgb(SEARCH_BG))
+        .px(16.0).items_center()
+        .child(
+            text_input(&m.new_pl_edit, TextStyle::new(16.0, 500.0))
+                .single_line()
+                .key("new_pl_input")
+                .label("Playlist name")
+                .placeholder("Playlist name", dim())
+                .color(ink())
+                .w(w - 32.0).h(46.0).py(12.0)
+                .on_edit(|s: &mut Apportd| &mut s.music.new_pl_edit)
+                .on_submit(|s: &mut Apportd, tx: &mut Tx| s.music.submit_create_playlist(tx)),
+        );
+
+    col().w(w).h(h).gap(16.0)
+        .child(top)
+        .child(input)
+        .child(plain_on::<Apportd>("crpl_go", "Create playlist", (w, 52.0), true, |s, tx| s.music.submit_create_playlist(tx)))
+}
+
+fn options_view(s: &Apportd, w: f32, h: f32) -> El {
+    let st = &s.music.state;
+    let top = row().w(w).h(52.0).items_center().gap(14.0)
+        .child(glyph_on::<Apportd>(0, "opt_back", "Back", &icons::LEFT, (52.0, 52.0), |s, tx| {
+            s.music.page = Page::Player;
+            tx.instant();
+        }))
+        .child(title("Audio & Options"));
+
+    let q_btns = row().w(w).gap(8.0)
+        .child(chip_btn("q_high", "High (295k)", st.quality == "high", |s, tx| {
+            s.music.state.quality = "high".into();
+            s.music.send("QUALITY high".into());
+            tx.instant();
+        }))
+        .child(chip_btn("q_norm", "Normal (160k)", st.quality == "normal", |s, tx| {
+            s.music.state.quality = "normal".into();
+            s.music.send("QUALITY normal".into());
+            tx.instant();
+        }))
+        .child(chip_btn("q_low", "Low (64k)", st.quality == "low", |s, tx| {
+            s.music.state.quality = "low".into();
+            s.music.send("QUALITY low".into());
+            tx.instant();
+        }));
+
+    let norm_row = row().w(w).h(58.0).radius(18.0).continuous_corners().fill(card()).px(16.0).items_center().justify_between()
+        .child(
+            col().gap(2.0)
+                .child(body("Loudness normalization", ink()))
+                .child(small("Keep song volume consistent", dim())),
+        )
+        .child(chip_btn("opt_norm", if st.norm { "On" } else { "Off" }, st.norm, |s, tx| {
+            s.music.state.norm = !s.music.state.norm;
+            let v = if s.music.state.norm { "on" } else { "off" };
+            s.music.send(format!("NORM {v}"));
+            tx.instant();
+        }));
+
+    col().w(w).h(h).gap(16.0)
+        .child(top)
+        .child(col().w(w).gap(10.0).child(section_head("Audio quality")).child(q_btns))
+        .child(norm_row)
+        .child(plain_on::<Apportd>("opt_lyrics", "Open lyrics", (w, 50.0), false, |s, tx| s.music.open_lyrics(tx)))
 }

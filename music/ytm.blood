@@ -88,7 +88,6 @@ pub fn Auth.save_visitor(mut a: Auth, v: str) needs { lane.C, Net } {
     if v.is_empty() || v == a.visitor { return }
     a.visitor = v.clone()
     if !a.visitor_path.is_empty() {
-        // Ensure parent dir exists
         let b: [u8] = a.visitor_path
         let i = b.len()
         while i > 1 && b[i - 1] != '/' { i -= 1 }
@@ -129,6 +128,17 @@ pub fn Auth.ytm_headers(a: Auth) -> Vec<(str, str)> needs { lane.C, Net } {
     h
 }
 
+/// Builds cookie-only GET headers for YouTube playback tracking pings.
+pub fn Auth.ping_headers(a: Auth) -> Vec<(str, str)> {
+    let h: Vec<(str, str)> = [
+        ("User-Agent", WEB_REMIX_UA)
+        ("Origin", YTM_ORIGIN)
+        ("Referer", "$YTM_ORIGIN/")
+    ]
+    if a.signed_in() { h.push(("Cookie", a.cookie.clone())) }
+    h
+}
+
 pub fn web_remix_context() -> str {
     "{\"client\":{\"hl\":\"en\",\"gl\":\"US\",\"clientName\":\"WEB_REMIX\",\"clientVersion\":\"$WEB_REMIX_VER\",\"utcOffsetMinutes\":0},\"user\":{\"lockedSafetyMode\":false},\"request\":{\"useSsl\":true}}"
 }
@@ -148,6 +158,16 @@ pub fn body_browse(browse_id: str, params: str) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
+/// Maps a friendly search scope name to YouTube Music's `params` filter string.
+pub fn search_scope_params(scope: str) -> str {
+    if scope == "songs" { "EgWKAQIIAWoSEAMQBRAEEAkQChAVEA4QEBAR" }
+    else if scope == "videos" { "EgWKAQIQAWoSEAMQBRAEEAkQChAVEA4QEBAR" }
+    else if scope == "albums" { "EgWKAQIYAWoSEAMQBRAEEAkQChAVEA4QEBAR" }
+    else if scope == "artists" { "EgWKAQIgAWoSEAMQBRAEEAkQChAVEA4QEBAR" }
+    else if scope == "playlists" { "EgeKAQQoAEABahIQAxAFEAQQCRAKEBUQDhAQEBE%3D" }
+    else { "" }
+}
+
 /// Builds JSON body for `youtubei/v1/search`.
 pub fn body_search(query: str, params: str) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(256)
@@ -157,6 +177,17 @@ pub fn body_search(query: str, params: str) -> Vec<u8> {
         out.push_str(",\"params\":")
         lane.quote(mut out, params)
     }
+    out.push_str(",\"context\":")
+    out.push_str(web_remix_context())
+    out.push_byte('}')
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Builds JSON body for `youtubei/v1/music/get_search_suggestions`.
+pub fn body_suggest(input: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"input\":")
+    lane.quote(mut out, input)
     out.push_str(",\"context\":")
     out.push_str(web_remix_context())
     out.push_byte('}')
@@ -192,7 +223,7 @@ pub fn body_next(video_id: str, playlist_id: str, params: str) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// Builds JSON body for `like/like` or `like/removelike`.
+/// Builds JSON body for `like/like`, `like/dislike`, or `like/removelike`.
 pub fn body_like(video_id: str) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(256)
     out.push_str("{\"target\":{\"videoId\":")
@@ -203,9 +234,57 @@ pub fn body_like(video_id: str) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
+/// Builds JSON body for `subscription/subscribe` or `subscription/unsubscribe`.
+pub fn body_subscribe(channel_id: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"channelIds\":[")
+    lane.quote(mut out, channel_id)
+    out.push_str("],\"context\":")
+    out.push_str(web_remix_context())
+    out.push_byte('}')
+    std.bytes.Bytes.into_vec(move out)
+}
+
 /// Strips `VL` prefix from a YouTube playlist browseId to get bare playlistId.
 pub fn bare_playlist_id(id: str) -> str {
     if id.starts_with("VL") && id.len() > 2 { id[2..id.len()].clone() } else { id.clone() }
+}
+
+/// Builds JSON body for `playlist/create`.
+pub fn body_create_playlist(title: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"title\":")
+    lane.quote(mut out, title)
+    out.push_str(",\"privacyStatus\":\"PRIVATE\",\"context\":")
+    out.push_str(web_remix_context())
+    out.push_byte('}')
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Builds JSON body for `browse/edit_playlist` rename.
+pub fn body_rename_playlist(playlist_id: str, title: str) -> Vec<u8> {
+    let bare = bare_playlist_id(playlist_id)
+    let out = std.bytes.Bytes.with_capacity(300)
+    out.push_str("{\"playlistId\":")
+    lane.quote(mut out, bare)
+    out.push_str(",\"actions\":[{\"action\":\"ACTION_SET_PLAYLIST_NAME\",\"playlistName\":")
+    lane.quote(mut out, title)
+    out.push_str("}],\"context\":")
+    out.push_str(web_remix_context())
+    out.push_byte('}')
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Builds JSON body for `playlist/delete`.
+pub fn body_delete_playlist(playlist_id: str) -> Vec<u8> {
+    let bare = bare_playlist_id(playlist_id)
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"playlistId\":")
+    lane.quote(mut out, bare)
+    out.push_str(",\"context\":")
+    out.push_str(web_remix_context())
+    out.push_byte('}')
+    std.bytes.Bytes.into_vec(move out)
 }
 
 /// Builds JSON body for `browse/edit_playlist` (add or remove track).
@@ -238,6 +317,23 @@ pub fn body_lyrics_browse(browse_id: str) -> Vec<u8> {
     out.push_str("{\"browseId\":")
     lane.quote(mut out, browse_id)
     out.push_str(",\"context\":{\"client\":{\"hl\":\"en\",\"clientName\":\"ANDROID_MUSIC\",\"clientVersion\":\"$ANDROID_MUSIC_VER\"}}}")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Builds JSON body for signed-in `WEB_REMIX` `youtubei/v1/player` with `signatureTimestamp`
+/// (returns 295 kbps Music Premium Opus `itag 774` + `loudnessDb` for all tracks!).
+pub fn body_player_web_remix(video_id: str, sts: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(384)
+    out.push_str("{\"videoId\":")
+    lane.quote(mut out, video_id)
+    out.push_str(",\"contentCheckOk\":true,\"racyCheckOk\":true,\"playbackContext\":{\"contentPlaybackContext\":{\"html5Preference\":\"HTML5_PREF_WANTS\"")
+    if sts > 0 {
+        out.push_str(",\"signatureTimestamp\":")
+        out.push_u64(sts)
+    }
+    out.push_str("}},\"context\":")
+    out.push_str(web_remix_context())
+    out.push_byte('}')
     std.bytes.Bytes.into_vec(move out)
 }
 
@@ -274,6 +370,84 @@ pub fn player_request(video_id: str, ios_producer: bool, visitor: str) -> (Vec<(
     }
     out.push_str(",\"utcOffsetMinutes\":0},\"user\":{\"lockedSafetyMode\":false},\"request\":{\"useSsl\":true}}}")
     (h, std.bytes.Bytes.into_vec(move out))
+}
+
+/// Extracts YouTube player ID (e.g. `e03ac44d`) from `https://www.youtube.com/iframe_api`.
+pub fn extract_player_id(raw: str) -> str {
+    for mark in ["player\\/", "player/"] {
+        let p = raw.find(mark) catch { NotFound {} => raw.len() }
+        if p < raw.len() {
+            let start = p + mark.len()
+            let end = start
+            let b: [u8] = raw
+            while end < b.len() {
+                let c = b[end]
+                let hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+                if !hex { break }
+                end += 1
+            }
+            if end >= start + 6 && end <= start + 16 {
+                return raw[start..end].clone()
+            }
+        }
+    }
+    ""
+}
+
+/// Percent-encodes a query parameter value.
+pub fn url_encode(s: str) -> str {
+    let hex: [u8] = "0123456789ABCDEF"
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len() + 16)
+    for i in 0..b.len() {
+        let c = b[i]
+        let safe = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~'
+        if safe {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex[(c >> 4).to_u64()])
+            out.push_byte(hex[(c & 15).to_u64()])
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Replaces or appends a query parameter `key=val` in a URL.
+pub fn set_query_param(url: str, key: str, val: str) -> str {
+    let enc = url_encode(val)
+    for sep in ["&$key=", "?$key="] {
+        let p = url.find(sep) catch { NotFound {} => url.len() }
+        if p < url.len() {
+            let vstart = p + sep.len()
+            let vend = vstart
+            let b: [u8] = url
+            while vend < b.len() && b[vend] != '&' { vend += 1 }
+            return "${url[0..vstart]}$enc${url[vend..url.len()]}"
+        }
+    }
+    let join = if url.contains("?") { "&" } else { "?" }
+    "$url$join$key=$enc"
+}
+
+/// Extracts raw query parameter value `key` from a URL or form-encoded string (percent-decoded).
+pub fn get_query_param(qs: str, key: str) -> str {
+    let start_pos: u64 = 0
+    if lane.split(qs, "?") is .Some((_, rest)) {
+        for part in rest.split("&") {
+            if lane.split(part, "=") is .Some((k, v)) {
+                if k == key { return url_decode(v) }
+            }
+        }
+        return ""
+    }
+    for part in qs.split("&") {
+        if lane.split(part, "=") is .Some((k, v)) {
+            if k == key { return url_decode(v) }
+        }
+    }
+    let _ = start_pos
+    ""
 }
 
 /// Writes a temporary Netscape cookie jar (0600) for a signed-in yt-dlp fallback run.

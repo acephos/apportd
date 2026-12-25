@@ -1,0 +1,36 @@
+/// Unit tests for apportd-yt (pure Blood, 0 unsafe).
+namespace yt
+
+test "extract youtube video ids and query helpers" {
+    assert extract_yt_video_id("dQw4w9WgXcQ") == "dQw4w9WgXcQ"
+    assert extract_yt_video_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s") == "dQw4w9WgXcQ"
+    assert extract_yt_video_id("https://youtu.be/dQw4w9WgXcQ?si=xyz") == "dQw4w9WgXcQ"
+    assert extract_yt_video_id("https://youtube.com/shorts/dQw4w9WgXcQ") == "dQw4w9WgXcQ"
+    assert set_query_param("https://rr1.googlevideo.com/vp?n=old", "n", "new") == "https://rr1.googlevideo.com/vp?n=new"
+}
+
+test "parse lockupViewModel and videoRenderer feed items" {
+    let sample = r#"{"items":[{"lockupViewModel":{"contentId":"_v2FVSQh9GY","contentType":"LOCKUP_CONTENT_TYPE_VIDEO","metadata":{"lockupMetadataViewModel":{"title":{"content":"Demo Video"},"metadata":{"contentMetadataViewModel":{"metadataRows":[{"metadataParts":[{"text":{"content":"Creator"}}]},{"metadataParts":[{"text":{"content":"120K views"}}]}]}}}},"contentImage":{"thumbnailViewModel":{"image":{"sources":[{"url":"https://i.ytimg.com/vi/_v2FVSQh9GY/hqdefault.jpg"}]},"overlays":[{"thumbnailOverlayBadgeViewModel":{"thumbnailBadges":[{"thumbnailBadgeViewModel":{"text":"14:20"}}]}}]}}}}]}"#
+    let cards = parse_yt_feed(sample, 10)
+    assert cards.len() == 1
+    assert cards[0].id == "_v2FVSQh9GY"
+    assert cards[0].title == "Demo Video"
+    assert cards[0].channel == "Creator"
+    assert cards[0].dur == "14:20"
+}
+
+test "parse yt player adaptive streams, captions, sponsorblock, and suggest" {
+    let p = r#"{"playabilityStatus":{"status":"OK"},"videoDetails":{"title":"4K Demo","author":"Chan","lengthSeconds":"200"},"captions":{"playerCaptionsTracklistRenderer":{"captionTracks":[{"languageCode":"en","name":{"simpleText":"English"},"baseUrl":"https://www.youtube.com/api/timedtext?v=dQw4w9WgXcQ"}]}},"streamingData":{"adaptiveFormats":[{"itag":313,"height":2160,"fps":60,"bitrate":18000000,"mimeType":"video/webm; codecs=\"vp9\"","signatureCipher":"s=SV4K&sp=sig&url=https%3A%2F%2Frr1.googlevideo.com%2Fvp%3Fn%3DN4K"},{"itag":248,"height":1080,"fps":30,"bitrate":2500000,"mimeType":"video/webm; codecs=\"vp9\"","signatureCipher":"s=SV1080&sp=sig&url=https%3A%2F%2Frr1.googlevideo.com%2Fvp%3Fn%3DN1080"},{"itag":251,"bitrate":160000,"mimeType":"audio/webm; codecs=\"opus\"","signatureCipher":"s=SA251&sp=sig&url=https%3A%2F%2Frr1.googlevideo.com%2Fvp%3Fn%3DNA251"}]}}"#
+    let r = parse_yt_player(p, "dQw4w9WgXcQ", 1080)
+    assert r.status == "OK" && r.title == "4K Demo" && r.captions.len() == 1
+    let .Some(vp) = r.video else { assert false; return }
+    assert vp.height == 1080 && vp.sig_val == "SV1080"
+    let .Some(ap) = r.audio else { assert false; return }
+    assert ap.itag == 251 && ap.sig_val == "SA251"
+
+    let sb = parse_sponsorblock(r#"[{"category":"sponsor","segment":[12.5,45.0]}]"#)
+    assert sb.len() == 1 && sb[0].cat == "sponsor" && sb[0].start_ms == 12500 && sb[0].end_ms == 45000
+
+    let sugs = parse_yt_suggest(r#"window.google.ac.h(["rust",[["rust lang",0],["rust game",0]]])"#)
+    assert sugs.len() == 2 && sugs[0] == "rust lang"
+}

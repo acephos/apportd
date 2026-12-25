@@ -13,6 +13,7 @@ mod music;
 mod rules;
 mod system;
 mod update;
+mod youtube;
 
 use deck::DeckState;
 use deck_net::DeckNews;
@@ -44,6 +45,7 @@ pub enum Route {
     Home,
     Wall,
     Music,
+    YouTube,
     Doom,
     Host,
     Game,
@@ -80,7 +82,9 @@ pub struct Apportd {
     pub route: Route,
     pub deck: DeckState,
     pub music: music::Music,
+    pub yt: youtube::YouTube,
     pub doom: Doom,
+    last_vol_target: &'static str,
     pub rules: rules::Rules,
     pub game: game::Game,
     /// The page the one for gaming was opened from.
@@ -97,7 +101,7 @@ impl Default for Apportd {
         let mut doom = Doom::default();
         doom.leading = Some(deck::to_deck);
         let host = saved_host().unwrap_or_default();
-        Self { route: Route::Home, deck: DeckState::new(host), music: music::Music::default(), doom, rules: rules::Rules::default(), game: game::Game::default(), game_from: Route::Home, images: None, link: connect::Link::starting(), update: update::Updater::default(), wake: None }
+        Self { route: Route::Home, deck: DeckState::new(host), music: music::Music::default(), yt: youtube::YouTube::default(), doom, last_vol_target: "", rules: rules::Rules::default(), game: game::Game::default(), game_from: Route::Home, images: None, link: connect::Link::starting(), update: update::Updater::default(), wake: None }
     }
 }
 
@@ -146,7 +150,10 @@ impl Apportd {
         self.deck.host = host.clone();
         (self.link.answered, self.link.down_at) = (false, f64::INFINITY);
         self.connect_deck(host.clone());
-        if let Some(wake) = self.wake.clone() { self.music.connect(&host, wake); }
+        if let Some(wake) = self.wake.clone() {
+            self.music.connect(&host, wake.clone());
+            self.yt.connect(&host, wake);
+        }
         self.doom.follow(host);
     }
 
@@ -198,9 +205,22 @@ fn keep(dk: &DeckState, game: &game::Game) {
 fn on_focus(s: &mut Apportd, front: bool, _: &mut Tx) {
     s.send(if front { lane::FRONT } else { lane::BACK }.to_owned());
     s.music.front(front);
+    s.yt.front(front);
     s.doom.front(front);
     s.rules.front(front);
-    if !front && s.link.answered { keep(&s.deck, &s.game); }
+    if !front {
+        save_vol_target("");
+        s.last_vol_target = "";
+        if s.link.answered { keep(&s.deck, &s.game); }
+    }
+}
+
+fn save_vol_target(target: &str) {
+    if let Some(d) = rune::dirs::AppDirs::new(FOLDER) {
+        let p = d.data().join("vol_target");
+        let _ = p.parent().map(std::fs::create_dir_all);
+        let _ = std::fs::write(p, target);
+    }
 }
 
 fn host_file() -> Option<PathBuf> { Some(rune::dirs::AppDirs::new(FOLDER)?.data().join("address")) }
@@ -223,6 +243,7 @@ fn view(s: &Apportd, cx: &mut Cx<Apportd>) -> El {
         Route::Home => ("deck", deck::home_view(s, w, h)),
         Route::Wall => ("wall", deck::wall_view(s, w, h)),
         Route::Music => music::view(s, w, h, (cx.keyboard_inset() - bottom).max(0.0)),
+        Route::YouTube => youtube::view(s, w, h, (cx.keyboard_inset() - bottom).max(0.0)),
         Route::Host => ("host", deck::host_sheet(s, w, h)),
         Route::Game => ("game", game::view(s, w, h)),
         Route::Machines => machines::view(s, w, h),
@@ -243,7 +264,10 @@ fn setup(s: &mut Apportd, wake: Waker) {
     let host = s.deck.host.clone();
     if host.is_empty() { return; }
     s.connect_deck(host.clone());
-    if let Some(wake) = s.wake.clone() { s.music.connect(&host, wake); }
+    if let Some(wake) = s.wake.clone() {
+        s.music.connect(&host, wake.clone());
+        s.yt.connect(&host, wake);
+    }
     s.doom.follow(host);
 }
 
@@ -311,7 +335,19 @@ fn poll(s: &mut Apportd, clock: f64, tx: &mut Tx) -> bool {
     if s.deck.asked == 0 && s.game.said_wall != s.game.wall { s.game.wall.clone_from(&s.game.said_wall); changed = true; }
     changed |= s.poll_game(tx);
     changed |= s.pace_changes(tx);
+    let vt = match s.route {
+        Route::Music => "music",
+        Route::YouTube => "yt",
+        _ if s.yt.state.active && s.yt.state.playing => "yt",
+        _ if s.music.state.playing && !s.music.state.stopped => "music",
+        _ => "",
+    };
+    if vt != s.last_vol_target {
+        s.last_vol_target = vt;
+        save_vol_target(vt);
+    }
     changed |= s.music.poll(s.route == Route::Music, tx);
+    changed |= s.yt.poll(s.route == Route::YouTube, tx);
     // What waits is fetched before its page opens.
     if (s.route == Route::Rules || s.rules.told.is_some_and(|n| n > 0)) && s.link.answered && let Some(wake) = &s.wake { s.rules.connect(&s.deck.host, wake.clone()); }
     changed |= s.rules.poll(s.route == Route::Rules, tx);
@@ -327,9 +363,12 @@ fn poll(s: &mut Apportd, clock: f64, tx: &mut Tx) -> bool {
 /// Instagram and X links open in Doom on the monitor.
 fn on_share(s: &mut Apportd, content: rune::SharedContent, tx: &mut Tx) {
     let text = content.text.as_deref().unwrap_or_default();
-    if music::is_youtube_share(text) {
+    if music::is_ytm_share(text) {
         s.route = Route::Music;
         s.music.open_shared(text, tx);
+    } else if music::is_youtube_share(text) {
+        s.route = Route::YouTube;
+        s.yt.open_shared(text, tx);
     } else {
         s.route = Route::Doom;
         s.doom.open_shared(text, tx);
@@ -360,6 +399,7 @@ fn on_key(s: &mut Apportd, event: &KeyEvent, tx: &mut Tx) -> bool {
     match s.route {
         Route::Doom if doom_phone::on_key(&mut s.doom, event, tx) => true,
         Route::Music if event.key == Key::Escape && s.music.back(tx) => true,
+        Route::YouTube if event.key == Key::Escape && s.yt.back(tx) => true,
         Route::Home => false,
         Route::Rules if event.key == Key::Escape && s.rules.back(tx) => true,
         Route::Game if event.key == Key::Escape => { s.route = s.game_from; tx.instant(); true }

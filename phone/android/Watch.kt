@@ -234,7 +234,7 @@ class Watch : Service() {
     }
 
     private fun page(id: String?): PendingIntent {
-        val open = Intent(Intent.ACTION_VIEW).setClassName(this, "dev.rune.RuneActivity").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val open = Intent(Intent.ACTION_VIEW).setClassName(this, "dev.acephos.apportd.ApportdActivity").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             .setData(Uri.parse(if (id == null) "apportd:rules" else "apportd:review/$id"))
         return opens(open)
     }
@@ -307,7 +307,7 @@ class Watch : Service() {
     private fun say(what: JSONObject, silent: Boolean) {
         val game = what.optString("kind") == "game"
         val open = !getSystemService(KeyguardManager::class.java).isKeyguardLocked && getSystemService(PowerManager::class.java).isInteractive
-        val page = Intent(Intent.ACTION_VIEW).setClassName(this, "dev.rune.RuneActivity").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val page = Intent(Intent.ACTION_VIEW).setClassName(this, "dev.acephos.apportd.ApportdActivity").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             .setData(Uri.parse(if (game) "apportd:game" else "apportd:machines"))
         val b = Notification.Builder(this, if (game) GAMING else GUARD).setSmallIcon(if (game) iconGame else iconGuard).setContentIntent(opens(page)).setAutoCancel(true)
             .setShowWhen(true).setWhen(what.optLong("at") * 1000).setVisibility(Notification.VISIBILITY_PUBLIC).setGroup(if (game) "gaming" else "guard")

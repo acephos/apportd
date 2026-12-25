@@ -1,4 +1,4 @@
-//! Network thread for the Music mini-app (`apportd-music` on port 7667 over `lane`)
+//! Network thread for the Music mini-app (`apportd-music` on port 7670 over `lane`)
 //! plus a lightweight HTTP cover-art fetcher against omace's `/art` disk cache.
 
 use lane::{Event, Plan};
@@ -17,7 +17,9 @@ pub enum News {
     State(Value, Instant),
     Queue(Value),
     Home(Value),
+    Explore(Value),
     Playlists(Value),
+    RadioChips(Value),
     Answer(String, Value),
     Lyrics(String, Value),
     Error(String),
@@ -49,7 +51,7 @@ pub fn run(host: String, commands: Receiver<String>, news: Sender<News>, wake: W
 }
 
 fn keep(line: &str, age: Duration) -> bool {
-    !line.starts_with("PRELOAD ") && age < Duration::from_secs(12)
+    !line.starts_with("PRELOAD ") && !line.starts_with("SUGGEST ") && age < Duration::from_secs(12)
 }
 
 /// Keeps only the newest volume or seek value while dragging, preserving transport presses in order.
@@ -62,6 +64,8 @@ fn merge(lines: Vec<String>) -> Vec<String> {
             out.retain(|l| !l.starts_with("SEEK "));
         } else if line.starts_with("PRELOAD ") {
             out.retain(|l| !l.starts_with("PRELOAD "));
+        } else if line.starts_with("SUGGEST ") {
+            out.retain(|l| !l.starts_with("SUGGEST "));
         }
         out.push(line);
     }
@@ -74,7 +78,9 @@ fn read(line: &str) -> Option<News> {
         "P" => News::State(serde_json::from_str(rest).ok()?, Instant::now()),
         "Q" => News::Queue(serde_json::from_str(rest).ok()?),
         "H" => News::Home(serde_json::from_str(rest).ok()?),
+        "EX" => News::Explore(serde_json::from_str(rest).ok()?),
         "L" => News::Playlists(serde_json::from_str(rest).ok()?),
+        "RC" => News::RadioChips(serde_json::from_str(rest).ok()?),
         "A" => {
             let (id, body) = rest.split_once(' ')?;
             News::Answer(id.to_owned(), serde_json::from_str(body).ok()?)
@@ -88,7 +94,7 @@ fn read(line: &str) -> Option<News> {
     })
 }
 
-/// Background worker that downloads square JPEG cover art from `http://<host>:7667/art?u=...&s=...`.
+/// Background worker that downloads square JPEG cover art from `http://<host>:7670/art?u=...&s=...`.
 pub fn run_art(host: String, wants: Receiver<(String, u16)>, done: Sender<(String, Vec<u8>)>, wake: Waker) {
     let addr = host.split(':').next().unwrap_or(&host).to_owned();
     while let Ok((url, size)) = wants.recv() {

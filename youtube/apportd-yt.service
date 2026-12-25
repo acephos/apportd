@@ -1,0 +1,16 @@
+[Unit]
+Description=apportd YouTube server (omace and acephos video player)
+After=network-online.target graphical-session.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/home/acephos/.local/bin/apportd-yt
+Restart=always
+RestartSec=2
+CPUWeight=1000
+MemorySwapMax=0
+LimitMEMLOCK=8M
+
+[Install]
+WantedBy=default.target

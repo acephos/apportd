@@ -1,0 +1,478 @@
+/// Total YouTube JSON parsers (Home/Subs lockupViewModel, History/Search videoRenderer,
+/// Player adaptive video+audio+captions, Next chapters+related+subscribe, SponsorBlock, Autocomplete).
+namespace yt
+
+pub struct VideoCard {
+    id: str
+    title: str
+    channel: str = ""
+    views: str = ""
+    dur: str = ""
+    thumb: str = ""
+    kind: str = "video" // "video" or "playlist"
+}
+
+pub struct Chapter {
+    title: str
+    start_ms: i64 = 0
+}
+
+pub struct CaptionTrack {
+    lang: str
+    name: str
+    url: str
+}
+
+pub struct SponsorSeg {
+    cat: str
+    start_ms: i64 = 0
+    end_ms: i64 = 0
+}
+
+pub struct CipherPart {
+    base_url: str = ""
+    sp: str = "sig"
+    sig_val: str = ""
+    n_val: str = ""
+    itag: u32 = 0
+    height: u32 = 0
+    fps: u32 = 0
+    bitrate: u32 = 0
+    mime: str = ""
+}
+
+pub struct VideoResolve {
+    status: str = ""
+    reason: str = ""
+    title: str = ""
+    channel: str = ""
+    channel_id: str = ""
+    dur_s: u64 = 0
+    thumb: str = ""
+    video: Option<CipherPart> = .None
+    audio: Option<CipherPart> = .None
+    heights: Vec<u32> = []
+    captions: Vec<CaptionTrack> = []
+}
+
+pub struct NextInfo {
+    chapters: Vec<Chapter> = []
+    related: Vec<VideoCard> = []
+    channel_id: str = ""
+    subscribed: bool = false
+    liked: bool = false
+    disliked: bool = false
+    views: str = ""
+}
+
+// ---------------------------------------------------------------- JSON helpers
+
+fn jstr(v: std.json.Value) -> str {
+    match v { .Str { value } => value.clone(), _ => "" }
+}
+
+fn jbool(v: std.json.Value) -> bool {
+    match v { .Bool { value } => value, _ => false }
+}
+
+fn jnum(v: std.json.Value) -> i64 {
+    match v {
+        .Number { value } => {
+            let pi: Option<i64> = try std.num.parse_i64(value.text)
+            if pi is .Some(n) { return n }
+            let f = std.num.parse_f64(value.text) catch { _ => 0.0 }
+            f.to_i64()
+        },
+        .Str { value } => std.num.parse_i64(value) catch { _ => 0 },
+        _ => 0,
+    }
+}
+
+fn jfloat(v: std.json.Value) -> f64 {
+    match v {
+        .Number { value } => std.num.parse_f64(value.text) catch { _ => 0.0 },
+        .Str { value } => std.num.parse_f64(value) catch { _ => 0.0 },
+        _ => 0.0,
+    }
+}
+
+fn get_obj(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == key { return .Some(values[i].clone()) }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+fn path_get(root: std.json.Value, keys: [str]) -> Option<std.json.Value> {
+    let cur = root.clone()
+    for k in keys {
+        let .Some(next) = get_obj(cur, k) else { return .None }
+        cur = next
+    }
+    .Some(cur)
+}
+
+fn as_arr(v: std.json.Value) -> Vec<std.json.Value> {
+    match v {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(items[i].clone()) }
+            out
+        },
+        _ => [],
+    }
+}
+
+fn runs_text(v: std.json.Value) -> str {
+    if get_obj(v, "runs") is .Some(r) {
+        let out = std.bytes.Bytes.new()
+        for item in as_arr(r) {
+            if get_obj(item, "text") is .Some(t) { out.push_str(jstr(t)) }
+        }
+        return out.to_str() ?? ""
+    }
+    if get_obj(v, "simpleText") is .Some(t) { return jstr(t) }
+    if get_obj(v, "content") is .Some(t) { return jstr(t) }
+    ""
+}
+
+fn clean_thumb(url: str) -> str {
+    if url.starts_with("//") { "https:$url" } else { url.clone() }
+}
+
+fn pick_thumb(node: std.json.Value) -> str {
+    if path_get(node, ["thumbnail", "thumbnails"]) is .Some(arr) {
+        let list = as_arr(arr)
+        if !list.is_empty() {
+            if get_obj(list[list.len() - 1], "url") is .Some(u) { return clean_thumb(jstr(u)) }
+        }
+    }
+    if path_get(node, ["contentImage", "thumbnailViewModel", "image", "sources"]) is .Some(arr) {
+        let list = as_arr(arr)
+        if !list.is_empty() {
+            if get_obj(list[list.len() - 1], "url") is .Some(u) { return clean_thumb(jstr(u)) }
+        }
+    }
+    if path_get(node, ["contentImage", "collectionThumbnailViewModel", "primaryThumbnail", "thumbnailViewModel", "image", "sources"]) is .Some(arr) {
+        let list = as_arr(arr)
+        if !list.is_empty() {
+            if get_obj(list[list.len() - 1], "url") is .Some(u) { return clean_thumb(jstr(u)) }
+        }
+    }
+    ""
+}
+
+// ---------------------------------------------------------------- Video card extractors
+
+fn parse_lockup(lv: std.json.Value) -> Option<VideoCard> {
+    let cid = if get_obj(lv, "contentId") is .Some(x) { jstr(x) } else { "" }
+    if cid.is_empty() { return .None }
+    let ctype = if get_obj(lv, "contentType") is .Some(x) { jstr(x) } else { "" }
+    let kind = if ctype.contains("PLAYLIST") { "playlist" } else if is_video_id(cid) { "video" } else { return .None }
+    let title = if path_get(lv, ["metadata", "lockupMetadataViewModel", "title", "content"]) is .Some(t) { jstr(t) } else { "" }
+    if title.is_empty() { return .None }
+    let channel = ""
+    let views = ""
+    if path_get(lv, ["metadata", "lockupMetadataViewModel", "metadata", "contentMetadataViewModel", "metadataRows"]) is .Some(rows) {
+        let rlist = as_arr(rows)
+        for ri in 0..rlist.len() {
+            if get_obj(rlist[ri], "metadataParts") is .Some(parts) {
+                let plist = as_arr(parts)
+                for pi in 0..plist.len() {
+                    if path_get(plist[pi], ["text", "content"]) is .Some(tx) {
+                        let s = jstr(tx).trim()
+                        if s.is_empty() { continue }
+                        if ri == 0 && channel.is_empty() { channel = s }
+                        else if views.is_empty() { views = s }
+                        else { views = "$views · $s" }
+                    }
+                }
+            }
+        }
+    }
+    let dur = ""
+    if path_get(lv, ["contentImage", "thumbnailViewModel", "overlays"]) is .Some(ovs) {
+        for ov in as_arr(ovs) {
+            if path_get(ov, ["thumbnailOverlayBadgeViewModel", "thumbnailBadges"]) is .Some(bs) {
+                for b in as_arr(bs) {
+                    if path_get(b, ["thumbnailBadgeViewModel", "text"]) is .Some(tx) {
+                        let s = jstr(tx).trim()
+                        if !s.is_empty() && dur.is_empty() { dur = s }
+                    }
+                }
+            }
+        }
+    }
+    let thumb = pick_thumb(lv)
+    if thumb.is_empty() && kind == "video" { thumb = "https://i.ytimg.com/vi/$cid/hqdefault.jpg" }
+    .Some(VideoCard { id: cid, title, channel, views, dur, thumb, kind })
+}
+
+fn parse_video_renderer(vr: std.json.Value) -> Option<VideoCard> {
+    let vid = if get_obj(vr, "videoId") is .Some(x) { jstr(x) } else { "" }
+    if !is_video_id(vid) { return .None }
+    let title = if get_obj(vr, "title") is .Some(t) { runs_text(t) } else { "" }
+    if title.is_empty() { return .None }
+    let channel = if get_obj(vr, "ownerText") is .Some(t) { runs_text(t) }
+        else if get_obj(vr, "shortBylineText") is .Some(t) { runs_text(t) }
+        else if get_obj(vr, "longBylineText") is .Some(t) { runs_text(t) } else { "" }
+    let views = if get_obj(vr, "shortViewCountText") is .Some(t) { runs_text(t) }
+        else if get_obj(vr, "viewCountText") is .Some(t) { runs_text(t) } else { "" }
+    if get_obj(vr, "publishedTimeText") is .Some(pt) {
+        let pts = runs_text(pt)
+        if !pts.is_empty() { views = if views.is_empty() { pts } else { "$views · $pts" } }
+    }
+    let dur = if get_obj(vr, "lengthText") is .Some(t) { runs_text(t) } else { "" }
+    let thumb = pick_thumb(vr)
+    if thumb.is_empty() { thumb = "https://i.ytimg.com/vi/$vid/hqdefault.jpg" }
+    .Some(VideoCard { id: vid, title, channel, views, dur, thumb, kind: "video" })
+}
+
+fn collect_cards(v: std.json.Value, mut out: Vec<VideoCard>, depth: u32, limit: u64) {
+    if depth > 14 || out.len() >= limit { return }
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys[i]
+                if k == "lockupViewModel" {
+                    if parse_lockup(values[i]) is .Some(c) { push_unique_card(mut out, c) }
+                    return
+                }
+                if k == "videoRenderer" || k == "gridVideoRenderer" || k == "playlistVideoRenderer" || k == "compactVideoRenderer" {
+                    if parse_video_renderer(values[i]) is .Some(c) { push_unique_card(mut out, c) }
+                    return
+                }
+            }
+            for i in 0..values.len() { collect_cards(values[i], mut out, depth + 1, limit) }
+        },
+        .List { items } => {
+            for i in 0..items.len() { collect_cards(items[i], mut out, depth + 1, limit) }
+        },
+        _ => (),
+    }
+}
+
+fn push_unique_card(mut out: Vec<VideoCard>, c: VideoCard) {
+    for ex in out { if ex.id == c.id { return } }
+    out.push(c.clone())
+}
+
+pub fn parse_yt_feed(raw: str, limit: u64) -> Vec<VideoCard> {
+    let out: Vec<VideoCard> = []
+    let v = std.json.Value.parse(raw) catch { _ => return out }
+    collect_cards(v, mut out, 0, limit)
+    out
+}
+
+// ---------------------------------------------------------------- Next (chapters, related, subscribe)
+
+pub fn parse_yt_next(raw: str) -> NextInfo {
+    let info = NextInfo {}
+    let v = std.json.Value.parse(raw) catch { _ => return info }
+    collect_next_meta(v, mut info, 0)
+    collect_cards(v, mut info.related, 0, 20)
+    info
+}
+
+fn collect_next_meta(v: std.json.Value, mut info: NextInfo, depth: u32) {
+    if depth > 14 { return }
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys[i]
+                if k == "chapterRenderer" && info.chapters.len() < 60 {
+                    let ch = values[i]
+                    let title = if get_obj(ch, "title") is .Some(t) { runs_text(t) } else { "" }
+                    let start = if get_obj(ch, "timeRangeStartMillis") is .Some(x) { jnum(x) } else { 0 }
+                    if !title.is_empty() { info.chapters.push(Chapter { title, start_ms: start }) }
+                    return
+                }
+                if k == "subscribeButtonRenderer" && info.channel_id.is_empty() {
+                    if get_obj(values[i], "channelId") is .Some(c) { info.channel_id = jstr(c) }
+                    if get_obj(values[i], "subscribed") is .Some(sb) { info.subscribed = jbool(sb) }
+                }
+                if k == "segmentedLikeDislikeButtonViewModel" {
+                    if path_get(values[i], ["likeButtonViewModel", "likeButtonViewModel", "likeStatusEntity", "likeStatus"]) is .Some(ls) {
+                        let s = jstr(ls)
+                        info.liked = s == "LIKE"
+                        info.disliked = s == "DISLIKE"
+                    }
+                }
+            }
+            for i in 0..values.len() { collect_next_meta(values[i], mut info, depth + 1) }
+        },
+        .List { items } => {
+            for i in 0..items.len() { collect_next_meta(items[i], mut info, depth + 1) }
+        },
+        _ => (),
+    }
+}
+
+// ---------------------------------------------------------------- Player stream resolver
+
+fn extract_cipher_part(f: std.json.Value, height: u32, fps: u32, bitrate: u32, itag: u32, mime: str) -> Option<CipherPart> {
+    let url = if get_obj(f, "url") is .Some(x) { jstr(x) } else { "" }
+    if !url.is_empty() {
+        let n_val = get_query_param(url, "n")
+        return .Some(CipherPart { base_url: url, sp: "sig", sig_val: "", n_val, itag, height, fps, bitrate, mime: mime.clone() })
+    }
+    let sc = if get_obj(f, "signatureCipher") is .Some(x) { jstr(x) }
+        else if get_obj(f, "cipher") is .Some(x) { jstr(x) } else { "" }
+    if sc.is_empty() { return .None }
+    let base_url = get_query_param(sc, "url")
+    if base_url.is_empty() { return .None }
+    let sig_val = get_query_param(sc, "s")
+    let sp = get_query_param(sc, "sp")
+    if sp.is_empty() { sp = "sig" }
+    let n_val = get_query_param(base_url, "n")
+    .Some(CipherPart { base_url, sp, sig_val, n_val, itag, height, fps, bitrate, mime: mime.clone() })
+}
+
+/// Parses WEB_REMIX `player` response for a YouTube video, picking the best adaptive video <= `max_height`
+/// (preferring VP9/H264 hwdec-friendly streams) + best Opus audio + caption tracks.
+pub fn parse_yt_player(raw: str, video_id: str, max_height: u32) -> VideoResolve {
+    let res = VideoResolve {}
+    let v = std.json.Value.parse(raw) catch { _ => { res.status = "BAD_JSON"; return res } }
+    if get_obj(v, "playabilityStatus") is .Some(ps) {
+        if get_obj(ps, "status") is .Some(s) { res.status = jstr(s) }
+        if get_obj(ps, "reason") is .Some(r) { res.reason = jstr(r) }
+    }
+    if get_obj(v, "videoDetails") is .Some(vd) {
+        if get_obj(vd, "title") is .Some(x) { res.title = jstr(x) }
+        if get_obj(vd, "author") is .Some(x) { res.channel = jstr(x) }
+        if get_obj(vd, "channelId") is .Some(x) { res.channel_id = jstr(x) }
+        if get_obj(vd, "lengthSeconds") is .Some(x) { res.dur_s = jnum(x).to_u64() }
+        res.thumb = pick_thumb(vd)
+    }
+    if res.thumb.is_empty() { res.thumb = "https://i.ytimg.com/vi/$video_id/hqdefault.jpg" }
+    // Captions
+    if path_get(v, ["captions", "playerCaptionsTracklistRenderer", "captionTracks"]) is .Some(cts) {
+        for ct in as_arr(cts) {
+            let lang = if get_obj(ct, "languageCode") is .Some(x) { jstr(x) } else { "" }
+            let name = if get_obj(ct, "name") is .Some(x) { runs_text(x) } else { lang.clone() }
+            let base = if get_obj(ct, "baseUrl") is .Some(x) { jstr(x) } else { "" }
+            if !base.is_empty() && res.captions.len() < 12 {
+                let vtt_url = if base.contains("fmt=") { base } else { "$base&fmt=vtt" }
+                res.captions.push(CaptionTrack { lang, name, url: vtt_url })
+            }
+        }
+    }
+    if res.status != "OK" { return res }
+
+    let cap_h: u32 = if max_height == 0 { 1440 } else { max_height }
+    let best_v_score: u64 = 0
+    let best_a_score: u64 = 0
+    let fallback_v_score: u64 = 0
+    let fallback_v: Option<CipherPart> = .None
+
+    if path_get(v, ["streamingData", "adaptiveFormats"]) is .Some(fmts) {
+        for f in as_arr(fmts) {
+            let mime = if get_obj(f, "mimeType") is .Some(x) { jstr(x) } else { "" }
+            let itag = if get_obj(f, "itag") is .Some(x) { jnum(x).to_u32() } else { 0 }
+            let bitrate = if get_obj(f, "bitrate") is .Some(x) { (jnum(x) / 1000).to_u32() } else { 0 }
+            let short_mime = if lane.split(mime, ";") is .Some((m, _)) { m.trim() } else { mime.clone() }
+
+            if mime.starts_with("video/") {
+                let h = if get_obj(f, "height") is .Some(x) { jnum(x).to_u32() } else { 0 }
+                let fps = if get_obj(f, "fps") is .Some(x) { jnum(x).to_u32() } else { 30 }
+                if h == 0 { continue }
+                let .Some(part) = extract_cipher_part(f, h, fps, bitrate, itag, short_mime) else { continue }
+                if !res.heights.contains(h) && (h == 2160 || h == 1440 || h == 1080 || h == 720 || h == 480 || h == 360) {
+                    res.heights.push(h)
+                }
+                // Codec preference: VP9/H264 preferred over AV1 for silky 0-drop hwdec on both omace and acephos
+                let codec_bonus: u64 = if mime.contains("vp9") { 3000 } else if mime.contains("avc1") { 2500 } else { 500 }
+                let sc: u64 = h.to_u64() * 100000 + fps.to_u64() * 200 + codec_bonus + std.num.min(bitrate.to_u64(), 9999)
+                if h <= cap_h && sc > best_v_score {
+                    best_v_score = sc
+                    res.video = .Some(part.clone())
+                }
+                if fallback_v is .None || (h < 2160 && sc > fallback_v_score) {
+                    fallback_v_score = sc
+                    fallback_v = .Some(part)
+                }
+            } else if mime.starts_with("audio/") {
+                let .Some(part) = extract_cipher_part(f, 0, 0, bitrate, itag, short_mime) else { continue }
+                let is_opus = mime.contains("opus") || mime.contains("webm")
+                let sc: u64 = if itag == 251 { 500000 } else if itag == 774 { 600000 }
+                    else if itag == 140 { 300000 }
+                    else { (if is_opus { 100000u64 } else { 0u64 }) + bitrate.to_u64() }
+                if sc > best_a_score {
+                    best_a_score = sc
+                    res.audio = .Some(part)
+                }
+            }
+        }
+    }
+    if res.video is .None { res.video = fallback_v }
+    res
+}
+
+// ---------------------------------------------------------------- SponsorBlock & Suggestions
+
+pub fn parse_sponsorblock(raw: str) -> Vec<SponsorSeg> {
+    let out: Vec<SponsorSeg> = []
+    let v = std.json.Value.parse(raw) catch { _ => return out }
+    for item in as_arr(v) {
+        let cat = if get_obj(item, "category") is .Some(c) { jstr(c) } else { "sponsor" }
+        if get_obj(item, "segment") is .Some(seg) {
+            let pair = as_arr(seg)
+            if pair.len() >= 2 {
+                let a = (jfloat(pair[0]) * 1000.0).to_i64()
+                let b = (jfloat(pair[1]) * 1000.0).to_i64()
+                if b > a + 500 { out.push(SponsorSeg { cat, start_ms: a, end_ms: b }) }
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_yt_suggest(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    // YouTube returns either JSON array `["q",[["s1",0],...]]` or JSONP `window.google.ac.h([...])`
+    let start = raw.find("[") catch { NotFound {} => raw.len() }
+    if start >= raw.len() { return out }
+    let end = raw.len()
+    let b: [u8] = raw
+    while end > start && b[end - 1] != ']' { end -= 1 }
+    if end <= start { return out }
+    let v = std.json.Value.parse(raw[start..end].clone()) catch { _ => return out }
+    let top = as_arr(v)
+    if top.len() < 2 { return out }
+    for item in as_arr(top[1]) {
+        let s = match item {
+            .Str { value } => value.clone(),
+            .List { items } => if items.len() > 0 { jstr(items[0]) } else { "" },
+            _ => "",
+        }
+        if !s.is_empty() && !out.contains(s) && out.len() < 8 { out.push(s) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- Wire JSON helpers
+
+pub fn write_card_json(mut out: std.bytes.Bytes, c: VideoCard) {
+    out.push_str("{\"id\":"); lane.quote(mut out, c.id)
+    out.push_str(",\"title\":"); lane.quote(mut out, c.title)
+    out.push_str(",\"channel\":"); lane.quote(mut out, c.channel)
+    out.push_str(",\"views\":"); lane.quote(mut out, c.views)
+    out.push_str(",\"dur\":"); lane.quote(mut out, c.dur)
+    out.push_str(",\"thumb\":"); lane.quote(mut out, c.thumb)
+    out.push_str(",\"kind\":"); lane.quote(mut out, c.kind)
+    out.push_byte('}')
+}
+
+pub fn write_cards_json(mut out: std.bytes.Bytes, cards: Vec<VideoCard>) {
+    out.push_byte('[')
+    for i in 0..cards.len() {
+        if i > 0 { out.push_byte(',') }
+        write_card_json(mut out, cards[i])
+    }
+    out.push_byte(']')
+}

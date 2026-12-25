@@ -1,10 +1,11 @@
 /// Persistent `mpv --idle` audio backend over Unix JSON IPC socket inside epoll.
-/// Zero cold-start delay once running, gapless append support, and `--ao=null` for silent tests.
+/// Zero cold-start delay once running, true gapless append support, loudness normalization,
+/// and `--ao=null` for silent tests.
 namespace music
 
 pub struct MpvEvent {
-    kind: u8 // 1 = pos, 2 = dur, 3 = pause, 4 = idle, 5 = eof, 6 = end_file, 7 = start_file, 8 = connected
-    num: i64 = 0 // ms for pos/dur, reason code for end_file
+    kind: u8 // 1 = pos, 2 = dur, 3 = pause, 4 = idle, 5 = eof, 6 = end_file, 7 = start_file, 8 = connected, 9 = playlist_pos
+    num: i64 = 0 // ms for pos/dur, reason code for end_file, index for playlist_pos
     flag: bool = false
 }
 
@@ -81,6 +82,7 @@ pub fn Mpv.try_connect(mut m: Mpv, now: i64) -> bool needs { lane.C } {
     m.send_raw("{\"command\":[\"observe_property\",3,\"duration\"]}\n")
     m.send_raw("{\"command\":[\"observe_property\",4,\"idle-active\"]}\n")
     m.send_raw("{\"command\":[\"observe_property\",5,\"eof-reached\"]}\n")
+    m.send_raw("{\"command\":[\"observe_property\",6,\"playlist-pos\"]}\n")
     let queued = std.mem.take(mut m.pending_cmds)
     for c in queued { m.send_raw(c) }
     m.events.push(MpvEvent { kind: 8 })
@@ -142,6 +144,21 @@ pub fn Mpv.stop(mut m: Mpv) needs { lane.C } {
     m.send_raw("{\"command\":[\"stop\"]}\n")
 }
 
+/// Applies loudness normalization gain in dB (clamped to [-14, +6] dB), or clears filter when 0.
+pub fn Mpv.set_gain_db(mut m: Mpv, db_tenths: i64) needs { lane.C } {
+    if db_tenths == 0 {
+        m.send_raw("{\"command\":[\"set_property\",\"af\",\"\"]}\n")
+        return
+    }
+    let clamped = std.num.clamp(db_tenths, -140, 60)
+    let neg = clamped < 0
+    let abs_t = if neg { -clamped } else { clamped }
+    let w = abs_t / 10
+    let f = abs_t % 10
+    let sign = if neg { "-" } else { "" }
+    m.send_raw("{\"command\":[\"set_property\",\"af\",\"lavfi=[volume=${sign}${w}.${f}dB]\"]}\n")
+}
+
 pub fn Mpv.seek_ms(mut m: Mpv, ms: i64) needs { lane.C } {
     let secs = ms / 1000
     let rem = std.num.max(ms % 1000, 0)
@@ -194,6 +211,16 @@ fn parse_float_ms(v: [u8]) -> i64 {
     if neg { -ms } else { ms }
 }
 
+fn parse_signed_int(v: [u8]) -> i64 {
+    if v.len() == 0 || v[0] == 'n' { return -1 }
+    let neg = false
+    let i: u64 = 0
+    if v[0] == '-' { neg = true; i = 1 }
+    let n: i64 = 0
+    while i < v.len() && lane.digit(v[i]) { n = n * 10 + (v[i] - '0').to_i64(); i += 1 }
+    if neg { -n } else { n }
+}
+
 fn Mpv.parse_line(mut m: Mpv, line: str) {
     let b: [u8] = line
     if !lane.is_object(b) { return }
@@ -214,6 +241,9 @@ fn Mpv.parse_line(mut m: Mpv, line: str) {
             m.events.push(MpvEvent { kind: 4, flag: lane.is_true(data) })
         } else if id == 5 { // eof-reached
             if lane.is_true(data) { m.events.push(MpvEvent { kind: 5, flag: true }) }
+        } else if id == 6 { // playlist-pos
+            let pos = parse_signed_int(data)
+            m.events.push(MpvEvent { kind: 9, num: pos })
         }
     } else if ev_s == "end-file" {
         let reason = std.text.from_utf8_slice(lane.inside(lane.field(b, "reason"))) ?? ""
