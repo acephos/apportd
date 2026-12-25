@@ -239,10 +239,11 @@ fn Server.ensure_display_player(mut s: Server) needs { lane.C, Net } {
         }
         if s.remote_mpv_kid == 0 {
             let args: Vec<str> = [
-                "ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15",
-                "acephos", acephos_bridge_cmd(),
+                "ssh", "-o", "BatchMode=yes", "-o", "ControlMaster=no", "-o", "ControlPath=none",
+                "-o", "ServerAliveInterval=15", "acephos", acephos_bridge_cmd(),
             ]
-            s.remote_mpv_kid = s.kids.run(args, KidAbout { kind: .RemoteMpv }, true, true, s.now, lane.NEVER)
+            s.remote_mpv_kid = s.kids.run(args, KidAbout { kind: .RemoteMpv }, true, false, s.now, lane.NEVER)
+            lane.log("yt: started remote mpv on acephos (kid=${s.remote_mpv_kid})")
         }
     } else {
         if s.remote_mpv_kid != 0 {
@@ -252,8 +253,9 @@ fn Server.ensure_display_player(mut s: Server) needs { lane.C, Net } {
         }
         if s.local_mpv_kid == 0 {
             Net.unlink(lane.z(s.local_mpv.sock_path))
-            s.local_mpv_kid = s.kids.run(local_mpv_argv(s.local_mpv.sock_path, s.test_mode), KidAbout { kind: .LocalMpvProc }, false, true, s.now, lane.NEVER)
+            s.local_mpv_kid = s.kids.run(local_mpv_argv(s.local_mpv.sock_path, s.test_mode), KidAbout { kind: .LocalMpvProc }, false, false, s.now, lane.NEVER)
             s.local_mpv.connect_at = s.now + 50 * lane.MS
+            lane.log("yt: started local mpv on omace (kid=${s.local_mpv_kid})")
         }
     }
 }
@@ -593,11 +595,13 @@ fn Server.on_kid(mut s: Server, at: u64, fd: i32, what: u32) needs { lane.C, Net
                 }
             },
             .LocalMpvProc => {
+                lane.log("yt: local mpv ended (ok=$ok)")
                 s.local_mpv_kid = 0
                 s.local_mpv.close()
                 if s.display == "omace" && s.active { s.active = false; s.playing = false; s.broadcast_state() }
             },
             .RemoteMpv => {
+                lane.log("yt: remote mpv on acephos ended (ok=$ok)")
                 s.remote_mpv_kid = 0
                 if s.display == "acephos" && s.active { s.active = false; s.playing = false; s.broadcast_state() }
             },
@@ -725,13 +729,18 @@ fn Server.act(mut s: Server, i: u64, line: str) needs { lane.C, Net } {
         let target = line[8..line.len()].trim()
         if (target == "omace" || target == "acephos") && target != s.display {
             s.display = target
-            if s.active && !s.cur_video_url.is_empty() {
+            if !s.video_id.is_empty() && !s.cur_video_url.is_empty() {
                 let resume_ms = s.pos_ms
                 s.stop_all_players()
                 let v = s.cur_video_url.clone()
                 let a = s.cur_audio_url.clone()
                 let ua = s.cur_ua.clone()
                 s.launch_and_load(v, a, ua, resume_ms)
+            } else if !s.video_id.is_empty() {
+                let vid = s.video_id.clone()
+                let at = s.pos_ms
+                s.stop_all_players()
+                s.play_video(vid, at, true)
             } else {
                 s.broadcast_state()
             }
