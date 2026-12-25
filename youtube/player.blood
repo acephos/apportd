@@ -10,38 +10,10 @@ pub struct PlayerEvent {
     flag: bool = false
 }
 
-/// Python one-liner run over `ssh acephos` that owns remote `mpv` on `acephos`'s Wayland display
-/// and bridges stdin/stdout JSON IPC directly to mpv's Unix socket (killing mpv cleanly on EOF!).
-pub fn acephos_bridge_script() -> str {
-    let b = std.bytes.Bytes.with_capacity(1024)
-    b.push_str("import os,sys,time,socket,select,subprocess\n")
-    b.push_str("env=os.environ.copy(); env['WAYLAND_DISPLAY']='wayland-1'; env['XDG_RUNTIME_DIR']='/run/user/1000'\n")
-    b.push_str("sock=f'/run/user/1000/apportd-yt-mpv-{os.getpid()}.sock'\n")
-    b.push_str("if os.path.exists(sock): os.unlink(sock)\n")
-    b.push_str("p=subprocess.Popen(['mpv','--idle=yes','--fs','--hwdec=auto-safe','--ytdl=no','--force-window=yes','--keep-open=yes','--terminal=no','--no-config','--cache=yes','--demuxer-max-bytes=64MiB',f'--input-ipc-server={sock}'],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)\n")
-    b.push_str("s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)\n")
-    b.push_str("for _ in range(80):\n")
-    b.push_str("  try: s.connect(sock); break\n")
-    b.push_str("  except Exception: time.sleep(0.05)\n")
-    b.push_str("s.setblocking(False); os.set_blocking(0,False)\n")
-    b.push_str("for c in [b'{\"command\":[\"observe_property\",1,\"pause\"]}\\n',b'{\"command\":[\"observe_property\",2,\"time-pos\"]}\\n',b'{\"command\":[\"observe_property\",3,\"duration\"]}\\n']: s.sendall(c)\n")
-    b.push_str("try:\n")
-    b.push_str("  while p.poll() is None:\n")
-    b.push_str("    r,_,_=select.select([0,s],[],[],1.0)\n")
-    b.push_str("    if 0 in r:\n")
-    b.push_str("      d=os.read(0,65536)\n")
-    b.push_str("      if not d: break\n")
-    b.push_str("      s.sendall(d)\n")
-    b.push_str("    if s in r:\n")
-    b.push_str("      d=s.recv(65536)\n")
-    b.push_str("      if not d: break\n")
-    b.push_str("      os.write(1,d)\n")
-    b.push_str("finally:\n")
-    b.push_str("  p.terminate()\n")
-    b.push_str("  try: p.wait(timeout=2)\n")
-    b.push_str("  except Exception: p.kill()\n")
-    b.push_str("  if os.path.exists(sock): os.unlink(sock)\n")
-    b.to_str() ?? ""
+/// Shell-safe single remote command run over `ssh acephos` that launches `mpv` on `acephos`'s
+/// `wayland-1` display and bridges stdin/stdout JSON IPC cleanly to mpv's Unix socket (killing mpv on EOF).
+pub fn acephos_bridge_cmd() -> str {
+    "python3 -u -c 'import base64;exec(base64.b64decode(\"aW1wb3J0IG9zLHN5cyx0aW1lLHNvY2tldCxzZWxlY3Qsc3VicHJvY2VzcwplbnY9b3MuZW52aXJvbi5jb3B5KCkKZW52WydXQVlMQU5EX0RJU1BMQVknXT0nd2F5bGFuZC0xJwplbnZbJ1hER19SVU5USU1FX0RJUiddPScvcnVuL3VzZXIvMTAwMCcKc29jaz1mJy9ydW4vdXNlci8xMDAwL2FwcG9ydGQteXQtbXB2LXtvcy5nZXRwaWQoKX0uc29jaycKaWYgb3MucGF0aC5leGlzdHMoc29jayk6IG9zLnVubGluayhzb2NrKQp0ZXN0PSctLXRlc3QnIGluIHN5cy5hcmd2CmFyZ3M9WydtcHYnLCctLWlkbGU9eWVzJywnLS15dGRsPW5vJywnLS10ZXJtaW5hbD1ubycsJy0tbm8tY29uZmlnJywnLS1jYWNoZT15ZXMnLCctLWRlbXV4ZXItbWF4LWJ5dGVzPTY0TWlCJyxmJy0taW5wdXQtaXBjLXNlcnZlcj17c29ja30nXQppZiB0ZXN0OgogIGFyZ3MrPVsnLS12bz1udWxsJywnLS1hbz1udWxsJywnLS1mb3JjZS13aW5kb3c9bm8nXQplbHNlOgogIGFyZ3MrPVsnLS1mcycsJy0taHdkZWM9YXV0by1zYWZlJywnLS1mb3JjZS13aW5kb3c9eWVzJywnLS1rZWVwLW9wZW49eWVzJ10KcD1zdWJwcm9jZXNzLlBvcGVuKGFyZ3MsZW52PWVudixzdGRvdXQ9c3VicHJvY2Vzcy5ERVZOVUxMLHN0ZGVycj1zdWJwcm9jZXNzLkRFVk5VTEwpCnM9c29ja2V0LnNvY2tldChzb2NrZXQuQUZfVU5JWCxzb2NrZXQuU09DS19TVFJFQU0pCmZvciBfIGluIHJhbmdlKDgwKToKICB0cnk6IHMuY29ubmVjdChzb2NrKTsgYnJlYWsKICBleGNlcHQgRXhjZXB0aW9uOiB0aW1lLnNsZWVwKDAuMDUpCnMuc2V0YmxvY2tpbmcoRmFsc2UpOyBvcy5zZXRfYmxvY2tpbmcoMCxGYWxzZSkKZm9yIGMgaW4gW2IneyJjb21tYW5kIjpbIm9ic2VydmVfcHJvcGVydHkiLDEsInBhdXNlIl19XG4nLGIneyJjb21tYW5kIjpbIm9ic2VydmVfcHJvcGVydHkiLDIsInRpbWUtcG9zIl19XG4nLGIneyJjb21tYW5kIjpbIm9ic2VydmVfcHJvcGVydHkiLDMsImR1cmF0aW9uIl19XG4nXToKICBzLnNlbmRhbGwoYykKdHJ5OgogIHdoaWxlIHAucG9sbCgpIGlzIE5vbmU6CiAgICByLF8sXz1zZWxlY3Quc2VsZWN0KFswLHNdLFtdLFtdLDEuMCkKICAgIGlmIDAgaW4gcjoKICAgICAgZD1vcy5yZWFkKDAsNjU1MzYpCiAgICAgIGlmIG5vdCBkOiBicmVhawogICAgICBzLnNlbmRhbGwoZCkKICAgIGlmIHMgaW4gcjoKICAgICAgZD1zLnJlY3YoNjU1MzYpCiAgICAgIGlmIG5vdCBkOiBicmVhawogICAgICBvcy53cml0ZSgxLGQpCmZpbmFsbHk6CiAgcC50ZXJtaW5hdGUoKQogIHRyeTogcC53YWl0KHRpbWVvdXQ9MikKICBleGNlcHQgRXhjZXB0aW9uOiBwLmtpbGwoKQogIGlmIG9zLnBhdGguZXhpc3RzKHNvY2spOiBvcy51bmxpbmsoc29jaykK\"))'"
 }
 
 /// Command-line args for local `mpv` on omace (or silent `--vo=null --ao=null` in test mode).

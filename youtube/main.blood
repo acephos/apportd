@@ -238,10 +238,9 @@ fn Server.ensure_display_player(mut s: Server) needs { lane.C, Net } {
             s.local_mpv_kid = 0
         }
         if s.remote_mpv_kid == 0 {
-            let script = acephos_bridge_script()
             let args: Vec<str> = [
                 "ssh", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15",
-                "acephos", "python3", "-u", "-c", script,
+                "acephos", acephos_bridge_cmd(),
             ]
             s.remote_mpv_kid = s.kids.run(args, KidAbout { kind: .RemoteMpv }, true, true, s.now, lane.NEVER)
         }
