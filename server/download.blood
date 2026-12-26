@@ -13,77 +13,104 @@ struct App {
 
 /// The versionCode phone/build.sh wrote next to the app.
 fn App.code(a: App) -> Option<u64> needs { lane.C } {
-    if lane.slurp("${a.path}.version") is .Some(v) { lane.number(v.trim()) } else { .None }
+    lane.number(lane.rest(lane.slurp(lane.joined(a.path, ".version", "")) ?? "", 0))
 }
 
+fn App.file(a: App) -> str { lane.joined(a.path, ".apk", "\0") }
+
 /// The offset of a `Range: bytes=N-` header line; other ranges are served whole.
-fn range_from(line: str) -> Option<u64> {
-    let .Some((name, value)) = lane.split(line, ":") else { return .None }
-    if std.text.ascii_lower_str(name.trim()) != "range" { return .None }
-    let v = value.trim()
-    if !v.starts_with("bytes=") || !v.ends_with("-") || v.len() < 8 { return .None }
+@inline(never) fn range_from(line: [u8]) -> Option<u64> {
+    let at: u64 = 0
+    let name = lane.rest(lane.part(line, mut at, ':'), 0)
+    let v = lane.rest(line, at)
+    if name.len() != 5 || !lane.begins_like(name, "range") || !lane.begins(v, "bytes=") || v.len() < 8 || v[v.len() - 1] != '-' { return .None }
     lane.number(v[6..v.len() - 1])
 }
 
 const JSON: str = "application/json"
+const OK: str = "200 OK"
+const NOT_FOUND: str = "404 Not Found"
+
+/// One whole answer over HTTP.
+@inline(never) fn Server.respond(mut s: Server, i: u64, status: str, kind: str, body: str, head_only: bool) needs { lane.C } {
+    s.port.conns[i].respond(lane.page(status, kind, body, head_only), s.now)
+}
 
 /// Answers what is asked for.
-fn Server.serve(mut s: Server, i: u64, asked: str) needs { lane.C } {
-    let lines = asked.split("\n")
-    let first = lines[0].split(" ")
-    let path = if first.len() > 1 { first[1].trim() } else { "/" }
-    let head_only = first[0] == "HEAD"
-    if path == "/health" { s.port.conns[i].respond(lane.page("200 OK", JSON, "{\"ok\":true,\"look\":\"${s.look}\"}\n", head_only), s.now); return }
-    if path == "/apportd.json" { s.describe(i); return }
-    if path != "/" && !path.starts_with("/apportd.apk") { s.port.conns[i].respond(lane.page("404 Not Found", "text/plain", "", true), s.now); return }
+@inline(never) fn Server.serve(mut s: Server, i: u64, asked: [u8]) needs { lane.C } {
+    let at: u64 = 0
+    let first = lane.part(asked, mut at, '\n')
+    let w: u64 = 0
+    let head_only = std.bytes.eq(lane.part(first, mut w, ' '), "HEAD")
+    let path: [u8] = if w > first.len() { "/" } else { lane.rest(lane.part(first, mut w, ' '), 0) }
+    if std.bytes.eq(path, "/health") { s.respond(i, OK, JSON, lane.joined("{\"ok\":true,\"look\":\"", s.look, "\"}\n"), head_only); return }
+    if std.bytes.eq(path, "/apportd.json") { s.describe(i); return }
+    if !std.bytes.eq(path, "/") && !lane.begins(path, "/apportd.apk") { s.respond(i, NOT_FOUND, "text/plain", "", true); return }
     let from: Option<u64> = .None
-    for l in lines { if from.is_none() { from = range_from(l) } }
-    let file = lane.C.open(lane.z("${s.app.path}.apk"), lane.READ, 0)
-    if file < 0 { s.port.conns[i].respond(lane.page("404 Not Found", "text/plain", "apportd.apk not built yet\n", head_only), s.now); return }
+    while from.is_none() && at < asked.len() { from = range_from(lane.part(asked, mut at, '\n')) }
+    let file = lane.C.open(s.app.file(), lane.READ, 0)
+    if file < 0 { s.respond(i, NOT_FOUND, "text/plain", "apportd.apk not built yet\n", head_only); return }
     let len = std.num.max(lane.C.seek(file, 0, 2), 0).to_u64()
-    let at = from ?? 0
-    if at > len || (from.is_some() && at == len && len > 0) {
+    let begin = from ?? 0
+    let out = std.bytes.Bytes.new()
+    if begin > len || (from.is_some() && begin == len && len > 0) {
         lane.C.close(file)
-        s.port.conns[i].respond("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */$len\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", s.now)
-        return
+        lane.put(mut out, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */")
+        lane.put_number(mut out, len)
+        lane.put(mut out, "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    } else {
+        lane.C.seek(file, begin.to_i64(), 0)
+        lane.add(mut out, "HTTP/1.1 ", if from.is_some() { "206 Partial Content" } else { OK }, "\r\nContent-Type: application/vnd.android.package-archive\r\nContent-Disposition: attachment; filename=\"apportd.apk\"\r\nAccept-Ranges: bytes\r\n")
+        if from.is_some() {
+            lane.put(mut out, "Content-Range: bytes ")
+            lane.put_number(mut out, begin)
+            lane.put(mut out, "-")
+            lane.put_number(mut out, if len > 0 { len - 1 } else { 0 })
+            lane.put(mut out, "/")
+            lane.put_number(mut out, len)
+            lane.put(mut out, "\r\n")
+        }
+        lane.put(mut out, "Content-Length: ")
+        lane.put_number(mut out, len - begin)
+        lane.put(mut out, "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")
+        s.port.conns[i].send_file(file, if head_only { 0 } else { len - begin })
     }
-    lane.C.seek(file, at.to_i64(), 0)
-    let status = if from.is_some() { "206 Partial Content" } else { "200 OK" }
-    let range = if from.is_some() { "Content-Range: bytes $at-${if len > 0 { len - 1 } else { 0 }}/$len\r\n" } else { "" }
-    s.port.conns[i].file = file
-    s.port.conns[i].left = if head_only { 0 } else { len - at }
-    s.port.conns[i].respond("HTTP/1.1 $status\r\nContent-Type: application/vnd.android.package-archive\r\nContent-Disposition: attachment; filename=\"apportd.apk\"\r\nAccept-Ranges: bytes\r\n${range}Content-Length: ${len - at}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", s.now)
+    s.port.conns[i].respond(out, s.now)
 }
 
 /// `{"code":N,"size":N,"sha256":"hex"}`. The file is read once for each build, by a program of its own.
-fn Server.describe(mut s: Server, i: u64) needs { lane.C } {
-    let head_only = s.port.conns[i].got.view_of()[0] == 'H'
+@inline(never) fn Server.describe(mut s: Server, i: u64) needs { lane.C } {
+    let head_only = lane.begins(s.port.conns[i].got, "H")
     let is = lane.Stat { w: [0; 18] }
-    if lane.C.stat(lane.z("${s.app.path}.apk"), mut is) != 0 { s.port.conns[i].respond(lane.page("404 Not Found", JSON, "{}\n", head_only), s.now); return }
-    if !s.app.hash.is_empty() && s.app.size == is.w[6] && s.app.at == is.w[11] * 1000000000 + is.w[12] {
-        let code = if s.app.code() is .Some(n) { "$n" } else { "null" }
-        s.port.conns[i].respond(lane.page("200 OK", JSON, "{\"code\":$code,\"sha256\":\"${s.app.hash}\",\"size\":${s.app.size}}\n", head_only), s.now)
-        return
-    }
-    s.read_app(is)
+    if lane.C.stat(s.app.file(), mut is) != 0 { s.respond(i, NOT_FOUND, JSON, "{}\n", head_only); return }
+    if s.app.hash.is_empty() || s.app.size != is.w[6] || s.app.at != changed_at(is) { s.read_app(is); return }
+    let out = std.bytes.Bytes.new()
+    lane.put(mut out, "{\"code\":")
+    if s.app.code() is .Some(n) { lane.put_number(mut out, n) } else { lane.put(mut out, "null") }
+    lane.add(mut out, ",\"sha256\":\"", s.app.hash, "\",\"size\":")
+    lane.put_number(mut out, s.app.size.to_u64())
+    lane.put(mut out, "}\n")
+    s.respond(i, OK, JSON, lane.text(out), head_only)
 }
 
-fn Server.read_app(mut s: Server, is: lane.Stat) needs { lane.C } {
+fn changed_at(is: lane.Stat) -> i64 { is.w[11] * 1000000000 + is.w[12] }
+
+@inline(never) fn Server.read_app(mut s: Server, is: lane.Stat) needs { lane.C } {
     if s.app.reading { return }
     s.app.size = is.w[6]
-    s.app.at = is.w[11] * 1000000000 + is.w[12]
+    s.app.at = changed_at(is)
     s.app.hash = ""
-    s.app.reading = s.run_for(["sha256sum", "${s.app.path}.apk"], About { job: .Reading }, 60 * lane.SECOND) != 0
+    s.app.reading = s.run_for(lane.joined("sha256sum\0", s.app.file(), ""), About { job: .Reading }, 60 * lane.SECOND) != 0
     if !s.app.reading { s.app_read("") }
 }
 
 /// The file has been read: answers whoever waits. A file that changed meanwhile is read again.
-fn Server.app_read(mut s: Server, said: str) needs { lane.C } {
+@inline(never) fn Server.app_read(mut s: Server, said: [u8]) needs { lane.C } {
     s.app.reading = false
     let ok = said.len() > 64
-    if ok { s.app.hash = said[0..64].clone() } else { s.app.size = -1 }
+    if ok { s.app.hash = lane.text(said[0..64]) } else { s.app.size = -1 }
     for i in 0..s.port.conns.len() {
         if s.port.conns[i].over || s.port.conns[i].kind != .Held { continue }
-        if ok { s.describe(i) } else { s.port.conns[i].respond(lane.page("404 Not Found", JSON, "{}\n", false), s.now) }
+        if ok { s.describe(i) } else { s.respond(i, NOT_FOUND, JSON, "{}\n", false) }
     }
 }

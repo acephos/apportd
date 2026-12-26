@@ -27,7 +27,8 @@ test "the look goes into wall.json and nothing else changes" {
 test "only fixed words become controls" {
     for ok in ["both volume 40", "acephos brightness 1", "omace media next", "omace fans 0", "both fans 100", "acephos laptop-screen on", "acephos laptop-screen off", "omace mute on"] {
         let w = ok.split(" ")
-        assert control(w[0], w[1], w[2]).is_some()
+        let .Some(set) = control(w[0], w[1], w[2]) else { assert false; return }
+        assert lane.text(set.line()) == "$ok\n"
     }
     for no in ["omace laptop-screen off", "both laptop-screen off", "acephos laptop-screen toggle", "omace volume 101", "omace volume -1", "omace volume 4O"
         "omace brightness 0", "omace fans 101", "omace fans max", "omace fans 7.5", "omace mute yes", "omace wall restart", "omace power off"
@@ -37,39 +38,40 @@ test "only fixed words become controls" {
     }
 }
 
-fn wish(v: str) -> Wish { Wish { who: "both", what: "fans", value: v.clone() } }
+fn wish(v: u8) -> Wish { Wish { who: BOTH, what: FANS, value: v } }
+fn seen(state: str, full: bool, changes: Vec<Change>, began: i64) -> str { lane.text(shown(state, full, changes, began)) }
 
 test "a state never undoes a later change" {
     let state = "{\"machines\":[{\"name\":\"omace\",\"settings\":{\"fans\":100,\"volume\":50}},{\"name\":\"acephos\",\"settings\":{\"fans\":100}},{\"name\":\"x\",\"settings\":{}}]}"
     let s = System {}
-    for v in ["10", "20", "30"] { s.note(wish(v), 1000) }
+    for v in [10u8, 20, 30] { s.note(wish(v), 1000) }
     // 10 was being made, 20 was replaced and has no answer, 30 is the newest.
-    assert !s.answered("both", "fans", true, 2000)
+    assert !s.answered(BOTH, FANS, true, 2000)
     assert s.settles() == 2000 + UNANSWERED
-    assert s.answered("both", "fans", true, 3000)
+    assert s.answered(BOTH, FANS, true, 3000)
     assert s.settles() == 3000 + SETTLED
     s.forget(500, 4000)
-    assert shown(state, true, s.changes, 500)? == "{\"machines\":[{\"name\":\"omace\",\"settings\":{\"fans\":30,\"volume\":50}},{\"name\":\"acephos\",\"settings\":{\"fans\":30}},{\"name\":\"x\",\"settings\":{}}],\"full\":true}"
+    assert seen(state, true, s.changes, 500) == "{\"machines\":[{\"name\":\"omace\",\"settings\":{\"fans\":30,\"volume\":50}},{\"name\":\"acephos\",\"settings\":{\"fans\":30}},{\"name\":\"x\",\"settings\":{}}],\"full\":true}"
     // One read after the change is right as it is.
     s.forget(5000, 6000)
     assert s.changes.is_empty()
     // A change that failed shows what the computer says.
-    s.note(wish("40"), 7000)
-    assert s.answered("both", "fans", false, 8000)
-    assert shown(state, false, s.changes, 6500)?.contains("\"fans\":100,\"volume\":50")
+    s.note(wish(40), 7000)
+    assert s.answered(BOTH, FANS, false, 8000)
+    assert seen(state, false, s.changes, 6500).contains("\"fans\":100,\"volume\":50")
 }
 
 test "every media press is answered" {
     let s = System {}
-    for _ in 0..3u64 { s.note(Wish { who: "omace", what: "media", value: "next" }, 1) }
-    assert !s.answered("omace", "media", true, 2)
-    assert !s.answered("omace", "media", true, 2)
-    assert s.answered("omace", "media", true, 2)
+    for _ in 0..3u64 { s.note(Wish { who: OMACE, what: MEDIA, value: 104 }, 1) }
+    assert !s.answered(OMACE, MEDIA, true, 2)
+    assert !s.answered(OMACE, MEDIA, true, 2)
+    assert s.answered(OMACE, MEDIA, true, 2)
 }
 
 test "changes nobody answers are given up once" {
     let s = System {}
-    s.note(wish("1"), 1)
+    s.note(wish(1), 1)
     assert s.give_up(2).len() == 1
     assert s.give_up(3).is_empty()
 }
@@ -91,11 +93,10 @@ test "the state keeps what the phone shows" {
     let recent = ""
     for i in 0..9u64 { recent.push("${if i > 0 { "," } else { "" }}{\"id\":\"$i\"}") }
     let state = "{\"devices\":[],\"machines\":[{\"name\":\"omace\",\"about\":\"x\",\"slots\":{},\"projects\":[],\"load\":1.50,\"jobs\":[{\"id\":\"a\",\"project\":\"p\",\"cmd\":\"$cmd\"}],\"recent\":[$recent]}]}"
-    let ids = job_ids(state)?
-    assert ids.len() == 10
-    assert ids[0].running
-    assert !ids[1].running
-    let out = shown(state, true, [], 0)?
+    let ids = std.bytes.Bytes.new()
+    job_ids(state, mut ids)
+    assert lane.text(ids) == "+a\n-0\n-1\n-2\n-3\n-4\n-5\n-6\n-7\n-8\n"
+    let out = seen(state, true, [], 0)
     assert out.contains("\"load\":1.50")
     assert !out.contains("devices")
     assert !out.contains("about")
@@ -103,11 +104,12 @@ test "the state keeps what the phone shows" {
     assert !out.contains("{\"id\":\"2\"}")
     assert out.contains("[{\"id\":\"3\"}")
     assert short(cmd, 160).len() == 323
-    assert shown(out, true, [], 0)? == out
+    assert seen(out, true, [], 0) == out
 }
 
 test "a job is one the last state listed" {
-    let s = System { jobs: [Finished { id: "a.b-1", running: true }, Finished { id: "old", running: false }, Finished { id: "-x", running: true }] }
+    let s = System {}
+    lane.put(mut s.jobs, "+a.b-1\n-old\n+-x\n-a.b-1\n")
     assert s.knows("a.b-1", true)
     assert s.knows("old", false)
     assert !s.knows("old", true)
@@ -119,8 +121,8 @@ test "reading is told from deciding" {
     for r in ["{\"read\":\"rule:a\"}", "{\"files\":1,\"on\":\"omace\",\"n\":4}", "{}"] { assert reads_only(r) == .Some(true) }
     for d in ["{\"approve\":\"c1\",\"version\":\"v1\"}", "{\"commit\":[]}", "{\"undo\":\"c1\"}", "{\"read\":\"a\",\"approve\":\"c1\"}", "{\"\\u0061pprove\":\"c1\"}", "{\"something\":\"new\"}"] { assert reads_only(d) == .Some(false) }
     for no in ["", "[]", "{\"read\":\"a\"} {\"approve\":\"b\"}", "{\"read\":}", "text"] { assert reads_only(no) == .None }
-    assert with_number("{\"n\":9,\"read\":\"a\\nb\"}", 12) == "{\"read\":\"a\\nb\",\"n\":12}\n"
-    assert with_number("{}", 1) == "{\"n\":1}\n"
+    assert lane.text(with_number("{\"\\u006e\":9,\"n\":9,\"read\":\"a\\nb\"}", 12)) == "{\"read\":\"a\\nb\",\"n\":12}\n"
+    assert lane.text(with_number("{}", 1)) == "{\"n\":1}\n"
 }
 
 fn peer(ip: str, os: str, user: u64) -> str { "{\"TailscaleIPs\":[\"$ip\",\"fd7a::9\"],\"OS\":\"$os\",\"UserID\":$user}" }
@@ -134,7 +136,7 @@ test "a phone is known by its address, its kind and its owner" {
 
 test "what waits is told without the reason" {
     let all = "[{\"id\":\"c1\",\"version\":\"v1\",\"state\":\"waiting\",\"title\":\"T\",\"why\":\"secret words\"},{\"id\":\"c0\",\"state\":\"applied\"},{\"id\":\"c2\",\"state\":\"waiting\",\"title\":\"U\"}]"
-    assert waiting(std.json.Cursor.new(all))? == "[{\"id\":\"c1\",\"title\":\"T\",\"version\":\"v1\"},{\"id\":\"c2\",\"title\":\"U\",\"version\":null}]"
+    assert waiting(all) == "[{\"id\":\"c1\",\"title\":\"T\",\"version\":\"v1\"},{\"id\":\"c2\",\"title\":\"U\",\"version\":null}]"
 }
 
 test "the state of gaming is taken in" {
@@ -144,7 +146,8 @@ test "the state of gaming is taken in" {
     assert g.home
     assert g.read("{\"state\":\"gaming\",\"since\":1798040000,\"why\":\"old\",\"walls\":[\"arcade\",\"../x\",3,\"two words\"]}")
     assert !g.home
-    assert g.walls.len() == 1
+    assert g.has_wall("arcade")
+    for no in ["../x", "3", "two words", "", "arcad"] { assert !g.has_wall(no) }
     assert g.why == ""
     assert g.read("{\"state\":\"home\",\"since\":1798040100.0,\"why\":\"Windows did not \\\"start\\\"\"}")
     assert g.home
@@ -164,4 +167,50 @@ test "a notice's words are cut and quoted" {
     assert guard_note("5-1.json", 5, "{\"tell\":true,\"text\":\"a\"}") == ""
     assert guard_note("5-1.json", 5, "{\"title\":\"a\"}") == ""
     assert guard_note("5-1.json", 5, "[") == ""
+}
+
+/// The way it was read before, piece by piece, to compare with.
+fn tail_before(all: str) -> str {
+    let clean = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let log: [u8] = all
+    while i < log.len() {
+        let c = log[i]
+        i += 1
+        if c == 27 {
+            if i < log.len() && log[i] == '[' {
+                i += 1
+                while i < log.len() && !(log[i] >= '@' && log[i] <= '~') { i += 1 }
+                i += 1
+            }
+        } else if c == 0xC2 && i < log.len() && log[i] < 0xA0 { i += 1 }
+        else if (c >= 32 && c != 127) || c == '\n' || c == '\r' || c == '\t' { clean.push_byte(c) }
+    }
+    let lines = (clean.to_str() ?? "").split("\n")
+    if lines[lines.len() - 1].is_empty() { lines.pop() catch { _ => return "?" }; () }
+    let out: Vec<str> = []
+    for l in lines {
+        let one = l.clone()
+        while one.ends_with("\r") { one = one[0..one.len() - 1].clone() }
+        let parts = one.split("\r")
+        out.push(parts[parts.len() - 1].clone())
+    }
+    while out.len() > LOG_LINES { out.remove(0) catch { _ => return "?" }; () }
+    let s = std.text.join(out, "\n")
+    let cut = if s.len() > LOG_BYTES { s.len() - LOG_BYTES } else { 0 }
+    while !s.is_char_boundary(cut) { cut += 1 }
+    s[cut..s.len()].clone()
+}
+
+test "the end of a log is what it was" {
+    let bits = ["a", "\r", "\n", "\u{1b}[31m", "word ", "é", "\u{85}", "\t", "\u{7f}", "\u{1b}", "\n\n", "long line of words, and more of them "]
+    let seed: u64 = 88172645463325252
+    for round in 0..300u64 {
+        let log = ""
+        for _ in 0..(round * 3) {
+            seed = seed ^ ((seed & 0x7FFFFFFFFFFFF) << 13); seed = seed ^ (seed >> 7); seed = seed ^ ((seed & 0x7FFFFFFFFFFF) << 17)
+            log.push(bits[(seed >> 9) % bits.len()])
+        }
+        assert tail(log) == tail_before(log)
+    }
 }

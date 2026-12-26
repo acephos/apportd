@@ -19,32 +19,52 @@ struct Notes {
 }
 
 /// The unix second a notice's name begins with: `<seconds>-<id>.json`.
-fn noted_at(name: str) -> Option<u64> {
-    if !name.ends_with(".json") || name.len() > 80 { return .None }
-    let .Some((at, id)) = lane.split(name[0..name.len() - 5], "-") else { return .None }
-    if !is_name(id) { return .None }
-    lane.number(at)
+@inline(never) fn noted_at(name: [u8]) -> Option<u64> {
+    if name.len() < 5 || name.len() > 80 || !lane.begins(name[name.len() - 5..name.len()], ".json") { return .None }
+    let at: u64 = 0
+    let when = lane.part(name[0..name.len() - 5], mut at, '-')
+    if at > name.len() - 5 || !is_name(name[at..name.len() - 5]) { return .None }
+    lane.number(when)
+}
+
+/// `{"id":"..","kind":"..","title":"..","text":"..","at":N}`
+@inline(never) fn note_of(id: [u8], kind: [u8], title: [u8], words: [u8], at: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    lane.put(mut out, "{\"id\":")
+    lane.quote(mut out, id)
+    lane.add(mut out, ",\"kind\":\"", kind, "\",\"title\":")
+    lane.quote(mut out, title)
+    lane.put(mut out, ",\"text\":")
+    lane.quote(mut out, words)
+    lane.put(mut out, ",\"at\":")
+    lane.put_number(mut out, at)
+    lane.put(mut out, "}")
+    lane.text(out)
 }
 
 /// One notice of the guard. Its words come from outside: they are cut, and only ever shown as plain text.
-fn guard_note(name: str, at: u64, words: str) -> str {
-    let c = std.json.Cursor.new(words)
+@inline(never) fn guard_note(name: [u8], at: u64, file: [u8]) -> str {
+    let c = lane.whole(file)
     // The guard notes every change, an agent's installs too. Only what it marks is worth a phone that rings.
-    let tell = c.bool_or("tell", false) catch { _ => false }
+    if !lane.is_true(lane.field(c, "tell")) { return "" }
     let title = short(word(c, "title"), 80)
-    if !tell || title.is_empty() { return "" }
-    "{\"id\":${lane.quoted("guard-${name[0..name.len() - 5]}")},\"kind\":\"guard\",\"title\":${lane.quoted(title)},\"text\":${lane.quoted(short(word(c, "text"), 400))},\"at\":$at}"
+    if title.is_empty() { return "" }
+    note_of(lane.joined("guard-", name[0..name.len() - 5], ""), "guard", title, short(word(c, "text"), 400), at)
 }
 
-fn game_note(g: Game) -> str {
+@inline(never) fn game_note(g: Game) -> str {
     if g.why.is_empty() { return "" }
-    "{\"id\":\"game-${g.since}-${name_of(g.why)}\",\"kind\":\"game\",\"title\":\"Gaming on acephos\",\"text\":${lane.quoted(short(g.why, 400))},\"at\":${g.since}}"
+    let id = std.bytes.Bytes.new()
+    lane.put(mut id, "game-")
+    lane.put_number(mut id, g.since)
+    lane.add(mut id, "-", name_of(g.why), "")
+    note_of(id, "game", "Gaming on acephos", short(g.why, 400), g.since)
 }
 
 // What the server does with it
 
 /// Keeps an ear on the guard's folder. Gives when to look again.
-fn Server.tend_notes(mut s: Server) -> i64 needs { lane.C } {
+@inline(never) fn Server.tend_notes(mut s: Server) -> i64 needs { lane.C } {
     if s.notes.ear >= 0 { return lane.NEVER }
     if s.notes.try_at > s.now { return s.notes.try_at }
     let ear = lane.C.ear(lane.APART)
@@ -59,47 +79,47 @@ fn Server.tend_notes(mut s: Server) -> i64 needs { lane.C } {
     lane.NEVER
 }
 
-fn Server.on_ear(mut s: Server) needs { lane.C } {
+@inline(never) fn Server.on_ear(mut s: Server) needs { lane.C } {
     let buf: [u8; 4096] = [0; 4096]
-    let n = lane.C.read(s.notes.ear, mut buf)
-    while n > 0 { n = lane.C.read(s.notes.ear, mut buf) }
+    while lane.C.read(s.notes.ear, mut buf) > 0 { }
     s.read_guard()
     // The folder itself may have been made anew; then the ear hears nothing more.
     if lane.real(s.notes.folder).is_empty() { lane.C.close(s.notes.ear); s.notes.ear = -1; s.notes.try_at = s.now + lane.SECOND }
 }
 
-fn Server.read_guard(mut s: Server) needs { lane.C } {
+@inline(never) fn Server.read_guard(mut s: Server) needs { lane.C } {
     let now = lane.unix()
     if lane.real(s.notes.folder).is_empty() { return }
     let found: Vec<Note> = []
     for name in lane.names_in(s.notes.folder) {
         let .Some(at) = noted_at(name) else { continue }
         if at + RECENTLY < now { continue }
-        let known = false
-        for o in s.notes.guard { if o.name == name { found.push(Note { name: o.name.clone(), at: o.at, words: o.words.clone() }); known = true } }
-        if known { continue }
-        let words = guard_note(name, at, lane.slurp("${s.notes.folder}/$name") ?? "")
-        if !words.is_empty() { found.push(Note { name: name.clone(), at, words }) }
+        let words = ""
+        for o in s.notes.guard { if o.name == name { words = o.words.clone() } }
+        if words.is_empty() { words = guard_note(name, at, lane.slurp(lane.joined(s.notes.folder, "/", name)) ?? "") }
+        if words.is_empty() { continue }
+        // The newest first.
+        let i = found.len()
+        while i > 0 && found[i - 1].at < at { i -= 1 }
+        found.insert(i, Note { name: name.clone(), at, words }) catch { _ => return }
     }
-    found.sort_by { a, b => b.at.cmp(a.at) }
     found.truncate(NOTES)
     s.notes.guard = found
     s.tell_notes()
 }
 
 /// Everything recent goes to whoever waits for it, when it is not what they have.
-fn Server.tell_notes(mut s: Server) needs { lane.C } {
+@inline(never) fn Server.tell_notes(mut s: Server) needs { lane.C } {
     let now = lane.unix()
-    let all = "["
-    let add = game_note(s.game)
-    if !add.is_empty() { all.push(add) }
+    let all = std.bytes.Bytes.new()
+    lane.add(mut all, "[", game_note(s.game), "")
     for g in s.notes.guard {
         if g.at + RECENTLY < now { continue }
-        if all.len() > 1 { all.push(",") }
-        all.push(g.words)
+        lane.comma(mut all)
+        lane.put(mut all, g.words)
     }
-    all.push("]")
-    if all == s.notes.told { return }
-    s.notes.told = all
-    for c in mut s.port.conns { if c.more.notes { c.say("F ${s.notes.told}", s.now) } }
+    lane.put(mut all, "]")
+    if std.bytes.eq(all, s.notes.told) { return }
+    s.notes.told = lane.text(all)
+    s.tell(NEWS, "F ", all)
 }

@@ -14,7 +14,7 @@ cd .work
 "$blood" test
 [[ ${1:-} != test ]] || exit 0
 # --strip-blame leaves out where in the source a check stopped it; build without it to know.
-"$blood" build apportd.main --release --opt s --strip-blame -o apportd-server
+"$blood" build apportd.main --release --opt z --strip-blame -o apportd-server
 strip apportd-server
 mv apportd-server ../apportd-server
 ls -l ../apportd-server

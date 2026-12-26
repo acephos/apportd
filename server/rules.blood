@@ -17,8 +17,9 @@ const NOT_YOU: str = "Only your phone can decide about rules. This came from a c
 const UNSURE: str = "omace could not check that this comes from your phone, so nothing was done. Try again."
 
 struct Asked { n: u64, id: str, conn: u64, at: i64 }
-/// One of the owner's decisions by the phone's own number for it, so one asked twice happens once.
-struct Decided { id: str, answer: Option<str> = .None }
+/// One of the owner's decisions by the phone's own number for it, so one asked twice happens once. The answer is ""
+/// until there is one.
+struct Decided { id: str, answer: str = "" }
 
 struct Rules {
     program: str
@@ -31,85 +32,95 @@ struct Rules {
     asked: Vec<Asked> = []
     decided: Vec<Decided> = []
     hash: str = ""
-    docs: str = ""
-    changes: str = ""
+    docs: std.bytes.Bytes = std.bytes.Bytes.new()
+    changes: std.bytes.Bytes = std.bytes.Bytes.new()
     waiting: str = "[]"
 }
 
 /// Whether a request only reads: nothing else is in it than what reading takes. None when it is no request.
-fn reads_only(request: str) -> Option<bool> {
-    try {
-        std.json.Value.parse(request)? // all of it, to its end
-        let all = std.json.Cursor.new(request)
-        if !(all.kind()? is .Object) { return .None }
-        let only = true
-        while all.next_field()? is .Some(f) {
-            let k = f.key_str()?
-            if !(k == "files" || k == "read" || k == "path" || k == "on" || k == "versions" || k == "find" || k == "change" || k == "n") { only = false }
-        }
-        .Some(only)
-    } catch { _ => .None }
+@inline(never) fn reads_only(request: [u8]) -> Option<bool> {
+    let all = lane.whole(request)
+    if all.len() == 0 || all[0] != '{' || !lane.is_json(request) { return .None }
+    let at: u64 = 0
+    while lane.next_entry(all, mut at) is .Some(e) {
+        // Written any other way than this, it counts as deciding.
+        let k = all[e.k0..e.k1]
+        let reads = k == b"files" || k == b"read" || k == b"path" || k == b"on" || k == b"versions" || k == b"find" || k == b"change" || k == b"n"
+        if !reads { return .Some(false) }
+    }
+    .Some(true)
 }
 
 /// The request with our number in it.
-fn with_number(request: str, n: u64) -> str {
-    try {
-        let out = std.bytes.Bytes.with_capacity(request.len() + 32)
-        out.push_byte('{')
-        let all = std.json.Cursor.new(request)
-        while all.next_field()? is .Some(f) {
-            if f.key_str()? == "n" { continue }
-            put_key(mut out, f)
-            out.push_bytes(f.value.raw()?)
-        }
-        if out.len() > 1 { out.push_byte(',') }
-        out.push_str("\"n\":$n}\n")
-        out.to_str()?
-    } catch { _ => "" }
-}
-
-/// What waits for the owner, without the reasons: a notice may show on a locked screen.
-fn waiting(changes: std.json.Cursor) -> str fails { std.json.Bad } {
-    let out = "["
-    let all = changes
-    while all.next_elem()? is .Some(c) {
-        if word(c, "state") != "waiting" { continue }
-        if out.len() > 1 { out.push(",") }
-        let says = if word(c, "says").is_empty() { "title" } else { "says" } // the plain sentence, where there is one
-        out.push("{\"id\":${raw(c, "id")},\"title\":${raw(c, says)},\"version\":${raw(c, "version")}}")
+@inline(never) fn with_number(request: [u8], n: u64) -> std.bytes.Bytes {
+    let all = lane.whole(request)
+    let out = std.bytes.Bytes.with_capacity(request.len() + 32)
+    lane.put(mut out, "{")
+    let at: u64 = 0
+    while lane.next_entry(all, mut at) is .Some(e) {
+        if !lane.is_name(all[e.k0..e.k1], "n") { lane.put_field(mut out, all[e.k0..e.k1], all[e.v0..e.v1]) }
     }
-    out.push("]")
+    lane.put_field(mut out, "n", "")
+    lane.put_number(mut out, n)
+    lane.put(mut out, "}\n")
     out
 }
 
+/// What waits for the owner, without the reasons: a notice may show on a locked screen.
+@inline(never) fn waiting(changes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    lane.put(mut out, "[")
+    let at: u64 = 0
+    while lane.next_entry(changes, mut at) is .Some(e) {
+        let c = changes[e.v0..e.v1]
+        if lane.inside(lane.field(c, "state")) != b"waiting" { continue }
+        let says = lane.field(c, "says") // the plain sentence, where there is one
+        lane.comma(mut out)
+        lane.put(mut out, "{")
+        lane.put_field(mut out, "id", or_null(lane.field(c, "id")))
+        lane.put_field(mut out, "title", or_null(if lane.says(says) { says } else { lane.field(c, "title") }))
+        lane.put_field(mut out, "version", or_null(lane.field(c, "version")))
+        lane.put(mut out, "}")
+    }
+    lane.put(mut out, "]")
+    lane.text(out)
+}
+
 /// Whether Tailscale knows this address as a phone or tablet of the user this computer belongs to.
-fn among(status: str, ip: str) -> bool {
-    try {
-        let all = std.json.Cursor.new(status)
-        let owner = all.field("Self")?.field("UserID")?.as_u64()?
-        let peers = all.field("Peer")?
-        while peers.next_field()? is .Some(f) {
-            let p = f.value
-            let os = word(p, "OS")
-            if os != "android" && os != "iOS" { continue }
-            let .Some(user) = p.opt_u64("UserID")? else { continue }
-            let .Some(ips) = p.get_field("TailscaleIPs")? else { continue }
-            if user != owner || !(ips.kind()? is .Array) { continue }
-            while ips.next_elem()? is .Some(one) { if one.kind()? is .Str && one.as_str()? == ip { return true } }
-        }
-        false
-    } catch { _ => false }
+@inline(never) fn among(status: [u8], ip: [u8]) -> bool {
+    let all = lane.whole(status)
+    let owner = lane.count(lane.field(lane.field(all, "Self"), "UserID"))
+    if owner == 0 { return false }
+    let peers = lane.field(all, "Peer")
+    let at: u64 = 0
+    while lane.next_entry(peers, mut at) is .Some(e) {
+        let p = peers[e.v0..e.v1]
+        let os = lane.inside(lane.field(p, "OS"))
+        if (os != b"android" && os != b"iOS") || lane.count(lane.field(p, "UserID")) != owner { continue }
+        let ips = lane.field(p, "TailscaleIPs")
+        let k: u64 = 0
+        while lane.next_entry(ips, mut k) is .Some(one) { if std.bytes.eq(lane.inside(ips[one.v0..one.v1]), ip) { return true } }
+    }
+    false
 }
 
 /// Whether this is the owner's own program `name`, whatever way leads to it. Their home comes from the system's
 /// list of users: a test may say it is elsewhere.
-fn is_real(program: str, home: str, name: str) -> bool needs { lane.C } {
+@inline(never) fn is_real(program: str, home: str, name: str) -> bool needs { lane.C } {
     let it = lane.real(program)
-    if it.is_empty() || it == lane.real("$home/.local/bin/$name") { return true }
-    let me = "${lane.C.uid()}"
-    for line in (lane.slurp("/etc/passwd") ?? "").split("\n") {
-        let u = line.split(":")
-        if u.len() > 5 && u[2] == me && it == lane.real("${u[5]}/.local/bin/$name") { return true }
+    if it.is_empty() || it == lane.real(lane.joined(home, "/.local/bin/", name)) { return true }
+    let users = lane.slurp("/etc/passwd") ?? ""
+    let at: u64 = 0
+    while at < users.len() {
+        // name:password:number:group:about:home:shell
+        let u = lane.part(users, mut at, '\n')
+        let f: u64 = 0
+        lane.part(u, mut f, ':')
+        lane.part(u, mut f, ':')
+        let me = lane.number(lane.part(u, mut f, ':')) == .Some(lane.C.uid().to_u64())
+        lane.part(u, mut f, ':')
+        lane.part(u, mut f, ':')
+        if me && f <= u.len() && it == lane.real(lane.joined(lane.part(u, mut f, ':'), "/.local/bin/", name)) { return true }
     }
     false
 }
@@ -121,133 +132,163 @@ fn Server.tend_rules(mut s: Server) -> i64 needs { lane.C } {
     if s.rules.kid != 0 { return lane.NEVER }
     if s.rules.start_at > s.now { return s.rules.start_at }
     s.rules.began = s.now
-    s.rules.kid = s.run([s.rules.program.clone(), "app"], .Rules, lane.NEVER)
-    if s.rules.kid == 0 {
-        lane.log("${s.rules.program} did not start")
-        s.rules_ended()
-        return s.rules.start_at
-    }
-    lane.NEVER
+    s.rules.kid = s.run_for(lane.joined(s.rules.program, "\0app\0", ""), About { job: .Rules }, lane.NEVER)
+    if s.rules.kid != 0 { return lane.NEVER }
+    lane.note(s.rules.program, " did not start", "", "")
+    s.rules_ended()
+    s.rules.start_at
 }
 
-fn Server.rules_ended(mut s: Server) needs { lane.C } {
+/// How long to wait before a program that ended is started again: longer each time, unless it had run for a while.
+fn waits(before: i64, ran: i64) -> i64 { if ran > 60 * lane.SECOND { lane.SECOND } else { std.num.min(before * 2, 60 * lane.SECOND) } }
+
+@inline(never) fn Server.rules_ended(mut s: Server) needs { lane.C } {
     s.rules.kid = 0
     let lost = std.mem.take(mut s.rules.asked)
-    for a in lost { s.answer(a, refusal(STOPPED)) }
-    for c in mut s.port.conns { if c.more.reads { c.say("E $MISSING", s.now) } }
-    s.rules.wait = if s.now - s.rules.began > 60 * lane.SECOND { lane.SECOND } else { std.num.min(s.rules.wait * 2, 60 * lane.SECOND) }
+    for a in lost { s.answer('A', a, refusal(STOPPED)) }
+    s.tell(READS, "E ", MISSING)
+    s.rules.wait = waits(s.rules.wait, s.now - s.rules.began)
     s.rules.start_at = s.now + s.rules.wait
 }
 
 /// A phone opened its line for the Rules pages. `has` names the list it kept.
-fn Server.join_rules(mut s: Server, i: u64, has: str) needs { lane.C } {
+@inline(never) fn Server.join_rules(mut s: Server, i: u64, has: [u8]) needs { lane.C } {
     if !s.rules.hash.is_empty() {
-        s.port.conns[i].say(if s.rules.hash == has { "D $has" } else { "D ${s.rules.hash} ${s.rules.docs}" }, s.now)
+        let out = std.bytes.Bytes.new()
+        lane.add(mut out, "D ", s.rules.hash, "")
+        if !std.bytes.eq(s.rules.hash, has) { lane.add(mut out, " ", s.rules.docs, "") }
+        s.say(i, "", out)
     }
-    if !s.rules.changes.is_empty() { s.port.conns[i].say("C ${s.rules.changes}", s.now) }
-    if s.rules.kid == 0 { s.port.conns[i].say("E $MISSING", s.now) }
-    s.port.conns[i].more.reads = true
+    if !s.rules.changes.is_empty() { s.say(i, "C ", s.rules.changes) }
+    if s.rules.kid == 0 { s.say(i, "E ", MISSING) }
+    s.port.conns[i].more.hears(READS)
 }
 
 /// Tells a phone what waits for the owner, now and on every change.
 fn Server.await_news(mut s: Server, i: u64) needs { lane.C } {
-    if !s.rules.changes.is_empty() { s.port.conns[i].say("N ${s.rules.waiting}", s.now) }
-    s.port.conns[i].more.waits = true
+    if !s.rules.changes.is_empty() { s.say(i, "N ", s.rules.waiting) }
+    s.port.conns[i].more.hears(WAITS)
 }
 
 /// `ID {request}` from a phone.
-fn Server.ask_rules(mut s: Server, i: u64, words: str) needs { lane.C } {
-    let .Some((id, request)) = lane.split(words, " ") else { return }
+@inline(never) fn Server.ask_rules(mut s: Server, i: u64, words: [u8]) needs { lane.C } {
+    let at: u64 = 0
+    let id = lane.part(words, mut at, ' ')
+    if at > words.len() { return }
+    let request = words[at..words.len()]
     let .Some(only) = reads_only(request) else { return }
     let conn = s.port.conns[i].id
     if only || s.rules.pretend { s.pass(conn, id, request, !only); return }
-    if (s.port.conns[i].from & 255) == 127 { s.say_to(conn, "A $id ${refusal(NOT_YOU)}"); return }
+    if (s.port.conns[i].from & 255) == 127 { s.refuse(conn, 'A', id, NOT_YOU); return }
     // Tailscale is asked who this is; everything else goes on meanwhile.
-    if s.run_for(["tailscale", "status", "--json"], About { job: .Knowing, id: id.clone(), conn, words: request }, 3 * lane.SECOND) == 0 { s.say_to(conn, "A $id ${refusal(UNSURE)}") }
+    s.ask_who(About { job: .Knowing, id: lane.text(id), conn, words: lane.text(request) })
 }
 
-fn is_object(s: str) -> bool { try { std.json.Value.parse(s)?.is_object() } catch { _ => false } }
+/// Asks Tailscale whose this connection is.
+@inline(never) fn Server.ask_who(mut s: Server, move k: About) needs { lane.C } {
+    let (conn, id) = (k.conn, k.id.clone())
+    let verb: u8 = if k.full { 'Y' } else { 'A' }
+    if s.run_for("tailscale\0status\0--json\0", k, 3 * lane.SECOND) == 0 { s.refuse(conn, verb, id, UNSURE) }
+}
 
 @derive(Copy, Eq) enum Who { Owner, Other, Unsure, Gone }
 
 /// Tailscale has said who is there.
-fn Server.known(mut s: Server, k: About, status: str) needs { lane.C } {
+@inline(never) fn Server.known(mut s: Server, k: About, status: [u8]) needs { lane.C } {
     let from: u32 = 0
     for c in s.port.conns { if c.id == k.conn { from = c.from } }
     let who = if from == 0 { Who.Gone } // it asks again when it is back
-        else if !is_object(status) { Who.Unsure }
+        else if !lane.begins(lane.whole(status), "{") || !lane.is_json(status) { Who.Unsure }
         else if among(status, dotted(from)) { Who.Owner } else { Who.Other }
     if k.full { s.known_wish(k, who); return }
     match who {
         .Gone => (),
-        .Unsure => s.say_to(k.conn, "A ${k.id} ${refusal(UNSURE)}"),
-        .Other => s.say_to(k.conn, "A ${k.id} ${refusal(NOT_YOU)}"),
+        .Unsure => s.refuse(k.conn, 'A', k.id, UNSURE),
+        .Other => s.refuse(k.conn, 'A', k.id, NOT_YOU),
         .Owner => s.pass(k.conn, k.id, k.words, true),
     }
 }
 
-/// Hands a request on. One asked again after a drop is not done again.
-fn Server.pass(mut s: Server, conn: u64, id: str, request: str, decides: bool) needs { lane.C } {
-    for a in mut s.rules.asked { if a.id == id { a.conn = conn; return } }
+/// Whether this was asked before: then it is answered as it was, or will be, and not done again.
+@inline(never) fn asked_before(mut asked: Vec<Asked>, decided: Vec<Decided>, id: [u8], conn: u64) -> Option<str> {
+    for a in mut asked { if std.bytes.eq(a.id, id) { a.conn = conn; return .Some("") } }
     let before: Option<str> = .None
-    for d in s.rules.decided { if d.id == id { before = d.answer.clone() } }
-    if before is .Some(answer) { s.say_to(conn, "A $id $answer"); return }
-    if s.rules.kid == 0 { s.say_to(conn, "A $id ${refusal(MISSING)}"); return }
+    for d in decided { if std.bytes.eq(d.id, id) && !d.answer.is_empty() { before = .Some(d.answer.clone()) } }
+    before
+}
+
+/// Keeps in mind that this is being decided.
+@inline(never) fn deciding(mut decided: Vec<Decided>, id: [u8]) {
+    decided.retain { d => !std.bytes.eq(d.id, id) }
+    decided.push(Decided { id: lane.text(id) })
+    if decided.len() > DECISIONS { decided.drop_front(1) }
+}
+
+/// Hands a request on. One asked again after a drop is not done again.
+@inline(never) fn Server.pass(mut s: Server, conn: u64, id: [u8], request: [u8], decides: bool) needs { lane.C } {
+    if asked_before(mut s.rules.asked, s.rules.decided, id, conn) is .Some(answer) {
+        if !answer.is_empty() { s.say_to(conn, 'A', id, answer) }
+        return
+    }
+    if s.rules.kid == 0 { s.refuse(conn, 'A', id, MISSING); return }
     let hangs = false
     for a in s.rules.asked { if s.now - a.at > HUNG { hangs = true } }
     if hangs { s.kids.stop(s.rules.kid) }
-    if decides {
-        s.rules.decided.retain { d => d.id != id }
-        s.rules.decided.push(Decided { id: id.clone() })
-        if s.rules.decided.len() > DECISIONS { s.rules.decided.remove(0) catch { _ => return } }
-    }
+    if decides { deciding(mut s.rules.decided, id) }
     s.rules.n += 1
-    s.rules.asked.push(Asked { n: s.rules.n, id: id.clone(), conn, at: s.now })
+    s.rules.asked.push(Asked { n: s.rules.n, id: lane.text(id), conn, at: s.now })
     s.kids.tell(s.rules.kid, with_number(request, s.rules.n)) // when it has ended, that is seen soon, and answered
     ()
 }
 
-fn Server.answer(mut s: Server, to: Asked, words: str) needs { lane.C } {
-    for d in mut s.rules.decided { if d.id == to.id { d.answer = .Some(words.clone()) } }
-    s.say_to(to.conn, "A ${to.id} $words")
+/// Answers a request about rules, `A`, or a wish about gaming, `Y`.
+@inline(never) fn Server.answer(mut s: Server, verb: u8, to: Asked, words: [u8]) needs { lane.C } {
+    if verb == 'A' { for d in mut s.rules.decided { if d.id == to.id { d.answer = lane.text(words) } } }
+    else { for d in mut s.game.decided { if d.id == to.id { d.answer = lane.text(words) } } }
+    s.say_to(to.conn, verb, to.id, words)
+}
+
+/// Takes the request with this number out of those that wait.
+@inline(never) fn taken(mut asked: Vec<Asked>, n: u64) -> Option<Asked> {
+    for i in 0..asked.len() { if asked[i].n == n { return try { .Some(asked.remove(i)?) } catch { _ => .None } } }
+    .None
 }
 
 /// One line from `rules app`.
-fn Server.rules_said(mut s: Server, line: str) needs { lane.C } {
-    try {
-        let said = std.json.Cursor.new(line)
-        if !(said.kind()? is .Object) { return }
-        if said.get_field("n")? is .Some(n) {
-            let k = n.as_u64()?
-            for i in 0..s.rules.asked.len() {
-                if s.rules.asked[i].n != k { continue }
-                let to = s.rules.asked.remove(i) catch { _ => return }
-                s.answer(to, line)
-                return
-            }
-            return
+@inline(never) fn Server.rules_said(mut s: Server, line: [u8]) needs { lane.C } {
+    let said = lane.whole(line)
+    let n = lane.field(said, "n")
+    if n.len() > 0 {
+        if lane.number(n) is .Some(k) { if taken(mut s.rules.asked, k) is .Some(to) { s.answer('A', to, line) } }
+        return
+    }
+    let docs = lane.field(said, "docs")
+    if lane.begins(docs, "[") {
+        let hash = name_of(docs)
+        let new = hash != s.rules.hash
+        if new {
+            s.rules.docs = std.bytes.Bytes.with_capacity(docs.len())
+            lane.put(mut s.rules.docs, docs)
+            s.spare = true
         }
-        if said.get_field("docs")? is .Some(docs) {
-            if docs.kind()? is .Array {
-                let words = docs.raw()?
-                let hash = name_of(words)
-                let new = hash != s.rules.hash
-                if new { s.rules.docs = std.text.from_utf8_slice(words)?; s.rules.hash = hash.clone() }
-                let tells = if new { "D $hash ${s.rules.docs}" } else { "D $hash" } // the short one also says that the program is back
-                for c in mut s.port.conns { if c.more.reads { c.say(tells, s.now) } }
-            }
+        for i in 0..s.port.conns.len() {
+            if !s.port.conns[i].more.has(READS) { continue }
+            let tells = std.bytes.Bytes.new()
+            lane.add(mut tells, hash, if new { " " } else { "" }, if new { docs } else { "" }) // the short one also says that the program is back
+            s.say(i, "D ", tells)
         }
-        if said.get_field("changes")? is .Some(changes) {
-            if changes.kind()? is .Array {
-                let first = s.rules.changes.is_empty()
-                s.rules.changes = std.text.from_utf8_slice(changes.raw()?)?
-                let now = waiting(changes)?
-                for c in mut s.port.conns { if c.more.reads { c.say("C ${s.rules.changes}", s.now) } }
-                if first || now != s.rules.waiting {
-                    for c in mut s.port.conns { if c.more.waits { c.say("N $now", s.now) } }
-                    s.rules.waiting = now
-                }
-            }
+        if new { s.rules.hash = hash }
+    }
+    let changes = lane.field(said, "changes")
+    if lane.begins(changes, "[") {
+        let first = s.rules.changes.is_empty()
+        s.rules.changes.clear()
+        lane.put(mut s.rules.changes, changes)
+        s.tell(READS, "C ", changes)
+        let now = waiting(changes)
+        if first || now != s.rules.waiting {
+            s.tell(WAITS, "N ", now)
+            s.rules.waiting = now
         }
-    } catch { _ => () } // not for us
+    }
 }

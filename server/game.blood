@@ -24,35 +24,30 @@ struct Game {
     decided: Vec<Decided> = []
     state: str = "" // the last line, as it came
     home: bool = true
-    walls: Vec<str> = []
     why: str = ""
     since: u64 = 0
 }
 
-fn is_wish(w: str) -> bool { w == "go" || w == "now" || w == "after" || w == "cancel" || w == "home" }
+fn is_wish(w: [u8]) -> bool { w == b"go" || w == b"now" || w == b"after" || w == b"cancel" || w == b"home" }
 
 /// Takes in a line of the program. False when it is no state.
-fn Game.read(mut g: Game, line: str) -> bool {
-    try {
-        std.json.Value.parse(line)?
-        let all = std.json.Cursor.new(line)
-        if !(all.kind()? is .Object) { return false }
-        let state = word(all, "state")
-        if state.is_empty() { return false }
-        let walls: Vec<str> = []
-        if all.get_field("walls")? is .Some(found) {
-            let list = found
-            if list.kind()? is .Array {
-                while list.next_elem()? is .Some(w) { if w.kind()? is .Str { if is_name(w.as_str()?) { walls.push(w.as_str()?.clone()) } } }
-            }
-        }
-        g.walls = walls
-        g.home = state == "home"
-        g.why = if g.home { word(all, "why") } else { "" }
-        g.since = lane.number(raw(all, "since")) ?? 0
-        g.state = line.clone()
-        true
-    } catch { _ => false }
+@inline(never) fn Game.read(mut g: Game, line: [u8]) -> bool {
+    let all = lane.whole(line)
+    let state = lane.field(all, "state")
+    if !lane.says(state) || !lane.is_json(line) { return false }
+    g.home = lane.inside(state) == b"home"
+    g.why = if g.home { word(all, "why") } else { "" }
+    g.since = lane.count(lane.field(all, "since"))
+    g.state = lane.text(line)
+    true
+}
+
+/// Whether this is one of the walls for gaming.
+@inline(never) fn Game.has_wall(g: Game, name: [u8]) -> bool {
+    let walls = lane.field(lane.whole(g.state), "walls")
+    let at: u64 = 0
+    while is_name(name) && lane.next_entry(walls, mut at) is .Some(e) { if std.bytes.eq(lane.inside(walls[e.v0..e.v1]), name) { return true } }
+    false
 }
 
 // What the server does with it
@@ -68,86 +63,93 @@ fn Server.tend_game(mut s: Server) -> i64 needs { lane.C } {
     }
     if s.game.start_at > s.now { return s.game.start_at }
     s.game.began = s.now
-    if s.has_game() { s.game.kid = s.run([s.game.program.clone(), "app"], .Game, lane.NEVER) }
-    if s.game.kid == 0 { s.game_ended(); return s.game.start_at }
-    lane.NEVER
+    if s.has_game() { s.game.kid = s.run_for(lane.joined(s.game.program, "\0app\0", ""), About { job: .Game }, lane.NEVER) }
+    if s.game.kid != 0 { return lane.NEVER }
+    s.game_ended()
+    s.game.start_at
 }
 
 fn Server.has_game(s: Server) -> bool needs { lane.C } { !lane.real(s.game.program).is_empty() }
 
-fn Server.game_ended(mut s: Server) needs { lane.C } {
-    s.game.kid = 0
-    let lost = std.mem.take(mut s.game.asked)
-    for a in lost { s.answer_wish(a, refusal(GAME_STOPPED)) }
-    s.game.wait = if s.now - s.game.began > 60 * lane.SECOND { lane.SECOND } else { std.num.min(s.game.wait * 2, 60 * lane.SECOND) }
-    s.game.start_at = s.now + s.game.wait
-    // One that is back within seconds was never away.
-    if s.game.wait == 4 * lane.SECOND && s.has_game() { for c in mut s.port.conns { if c.more.looks { c.say("M ${lane.unix()} null", s.now) } } }
+/// `M NOW STATE`; without a state the program does not run.
+@inline(never) fn game_line(state: [u8]) -> std.bytes.Bytes needs { lane.C } {
+    let out = std.bytes.Bytes.new()
+    lane.put(mut out, "M ")
+    lane.put_number(mut out, lane.unix())
+    lane.add(mut out, " ", or_null(state), "")
+    out
 }
 
-fn Server.greet_game(mut s: Server, i: u64) needs { lane.C } {
-    if s.game.kid == 0 && s.game.wait >= 4 * lane.SECOND {
-        if s.has_game() { s.port.conns[i].say("M ${lane.unix()} null", s.now) }
-    } else if !s.game.state.is_empty() { s.port.conns[i].say("M ${lane.unix()} ${s.game.state}", s.now) }
+@inline(never) fn Server.game_ended(mut s: Server) needs { lane.C } {
+    s.game.kid = 0
+    let lost = std.mem.take(mut s.game.asked)
+    for a in lost { s.answer('Y', a, refusal(GAME_STOPPED)) }
+    s.game.wait = waits(s.game.wait, s.now - s.game.began)
+    s.game.start_at = s.now + s.game.wait
+    // One that is back within seconds was never away.
+    if s.game.wait == 4 * lane.SECOND && s.has_game() { s.tell(LOOKS, "", game_line("")) }
+}
+
+@inline(never) fn Server.greet_game(mut s: Server, i: u64) needs { lane.C } {
+    let away = s.game.kid == 0 && s.game.wait >= 4 * lane.SECOND
+    if if away { s.has_game() } else { !s.game.state.is_empty() } { s.say(i, "", game_line(if away { "" } else { s.game.state })) }
 }
 
 /// `ID WISH` from a phone.
-fn Server.wish(mut s: Server, i: u64, words: str) needs { lane.C } {
-    let .Some((id, wish)) = lane.split(words, " ") else { return }
+@inline(never) fn Server.wish(mut s: Server, i: u64, words: [u8]) needs { lane.C } {
+    let at: u64 = 0
+    let id = lane.part(words, mut at, ' ')
+    if at > words.len() { return }
+    let wish = words[at..words.len()]
     if !is_wish(wish) || !is_name(id) || id.len() > 48 { return }
     let conn = s.port.conns[i].id
-    if s.game.pretend || s.port.conns[i].more.owners { s.pass_wish(conn, id, wish); return }
-    if (s.port.conns[i].from & 255) == 127 { s.say_to(conn, "Y $id ${refusal(GAME_NOT_YOU)}"); return }
+    if s.game.pretend || s.port.conns[i].more.has(OWNER) { s.pass_wish(conn, id, wish); return }
+    if (s.port.conns[i].from & 255) == 127 { s.refuse(conn, 'Y', id, GAME_NOT_YOU); return }
     // Those that come while it is asked who this is wait their turn: a cancel must not overtake its go.
-    for k in mut s.kids.all { if k.job.job == .Knowing && k.job.full && k.job.conn == conn { k.job.words.push("\n$id $wish"); return } }
-    if s.run_for(["tailscale", "status", "--json"], About { job: .Knowing, id: id.clone(), conn, full: true, words: "$id $wish" }, 3 * lane.SECOND) == 0 { s.say_to(conn, "Y $id ${refusal(UNSURE)}") }
+    for k in mut s.kids.all { if k.job.job == .Knowing && k.job.full && k.job.conn == conn { k.job.words = lane.joined(k.job.words, "\n", words); return } }
+    s.ask_who(About { job: .Knowing, id: lane.text(id), conn, full: true, words: lane.text(words) })
 }
 
 /// Tailscale has said who wishes.
-fn Server.known_wish(mut s: Server, k: About, who: Who) needs { lane.C } {
+@inline(never) fn Server.known_wish(mut s: Server, k: About, who: Who) needs { lane.C } {
     if who == .Gone { return }
-    if who == .Owner { for c in mut s.port.conns { if c.id == k.conn { c.more.owners = true } } }
-    for l in k.words.split("\n") {
-        let .Some((id, wish)) = lane.split(l, " ") else { continue }
-        if who == .Owner { s.pass_wish(k.conn, id, wish) }
-        else { s.say_to(k.conn, "Y $id ${refusal(if who == .Unsure { UNSURE } else { GAME_NOT_YOU })}") }
+    if who == .Owner { for c in mut s.port.conns { if c.id == k.conn { c.more.hears(OWNER) } } }
+    let from: u64 = 0
+    while from < k.words.len() {
+        let l = lane.part(k.words, mut from, '\n')
+        let at: u64 = 0
+        let id = lane.part(l, mut at, ' ')
+        if who == .Owner { s.pass_wish(k.conn, id, l[at..l.len()]) }
+        else { s.refuse(k.conn, 'Y', id, if who == .Unsure { UNSURE } else { GAME_NOT_YOU }) }
     }
 }
 
-fn Server.pass_wish(mut s: Server, conn: u64, id: str, wish: str) needs { lane.C } {
-    for a in mut s.game.asked { if a.id == id { a.conn = conn; return } }
-    let before: Option<str> = .None
-    for d in s.game.decided { if d.id == id { before = d.answer.clone() } }
-    if before is .Some(answer) { s.say_to(conn, "Y $id $answer"); return }
-    if s.game.kid == 0 { s.say_to(conn, "Y $id ${refusal(GAME_MISSING)}"); return }
-    s.game.decided.push(Decided { id: id.clone() })
-    if s.game.decided.len() > DECISIONS { s.game.decided.remove(0) catch { _ => return } }
+@inline(never) fn Server.pass_wish(mut s: Server, conn: u64, id: [u8], wish: [u8]) needs { lane.C } {
+    if asked_before(mut s.game.asked, s.game.decided, id, conn) is .Some(answer) {
+        if !answer.is_empty() { s.say_to(conn, 'Y', id, answer) }
+        return
+    }
+    if s.game.kid == 0 { s.refuse(conn, 'Y', id, GAME_MISSING); return }
+    deciding(mut s.game.decided, id)
     s.game.n += 1
-    s.game.asked.push(Asked { n: s.game.n, id: id.clone(), conn, at: s.now })
-    s.kids.tell(s.game.kid, "{\"id\":${s.game.n},\"do\":\"$wish\"}\n") // when it has ended, that is seen soon, and answered
+    s.game.asked.push(Asked { n: s.game.n, id: lane.text(id), conn, at: s.now })
+    let out = std.bytes.Bytes.new()
+    lane.put(mut out, "{\"id\":")
+    lane.put_number(mut out, s.game.n)
+    lane.add(mut out, ",\"do\":\"", wish, "\"}\n")
+    s.kids.tell(s.game.kid, out) // when it has ended, that is seen soon, and answered
     ()
 }
 
-fn Server.answer_wish(mut s: Server, to: Asked, words: str) needs { lane.C } {
-    for d in mut s.game.decided { if d.id == to.id { d.answer = .Some(words.clone()) } }
-    s.say_to(to.conn, "Y ${to.id} $words")
-}
-
 /// One line from `game app`: an answer has our number, anything else is its state.
-fn Server.game_said(mut s: Server, line: str) needs { lane.C } {
-    let id = lane.number(raw(std.json.Cursor.new(line), "id"))
-    if id is .Some(n) {
-        for i in 0..s.game.asked.len() {
-            if s.game.asked[i].n != n { continue }
-            let to = s.game.asked.remove(i) catch { _ => return }
-            s.answer_wish(to, line)
-            return
-        }
+@inline(never) fn Server.game_said(mut s: Server, line: [u8]) needs { lane.C } {
+    if lane.number(lane.field(lane.whole(line), "id")) is .Some(n) {
+        if taken(mut s.game.asked, n) is .Some(to) { s.answer('Y', to, line) }
         return
     }
-    if line == s.game.state && s.game.wait < 4 * lane.SECOND { return }
+    if std.bytes.eq(line, s.game.state) && s.game.wait < 4 * lane.SECOND { return }
     if !s.game.read(line) { return }
     s.game.wait = lane.SECOND
-    for c in mut s.port.conns { if c.more.looks { c.say("M ${lane.unix()} $line", s.now) } }
+    s.tell(LOOKS, "", game_line(line))
     s.tell_notes()
 }

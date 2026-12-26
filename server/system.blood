@@ -13,7 +13,34 @@ const UNANSWERED: i64 = 8000000 // a change with no answer this long is given up
 const LINGER: i64 = 60000000 // how long `duo controls` stays open once no phone watches
 const LAST: i64 = 600000000 // how old a state may be that a page starts with
 
-@derive(Eq) struct Wish { who: str, what: str, value: str }
+/// What can be asked of a control, as numbers; the words for them are below. A value is 0 to 100, or one of the words
+/// from `ON` on.
+@derive(Copy, Eq) struct Wish { who: u8, what: u8, value: u8 }
+
+const OMACE: u8 = 0
+const ACEPHOS: u8 = 1
+const BOTH: u8 = 2
+const VOLUME: u8 = 0
+const FANS: u8 = 1
+const BRIGHTNESS: u8 = 2
+const MUTE: u8 = 3
+const SCREEN: u8 = 4
+const LAPTOP: u8 = 5
+const MEDIA: u8 = 6
+const ON: u8 = 101
+const OFF: u8 = 102
+const NONE: u8 = 255
+
+fn who_word(i: u8) -> view str { match i { 0 => "omace", 1 => "acephos", 2 => "both", _ => "" } }
+fn what_word(i: u8) -> view str { match i { 0 => "volume", 1 => "fans", 2 => "brightness", 3 => "mute", 4 => "screen", 5 => "laptop-screen", 6 => "media", _ => "" } }
+fn value_word(i: u8) -> view str { match i { 101 => "on", 102 => "off", 103 => "play-pause", 104 => "next", 105 => "previous", _ => "" } }
+
+/// Which number stands for this word, from `from` on; `NONE` when it isn't there.
+@inline(never) fn number_for(w: [u8], from: u8, name: fn(u8) -> view str) -> u8 {
+    let i = from
+    while name(i).len() > 0 { if std.bytes.eq(name(i), w) { return i }; i += 1 }
+    NONE
+}
 
 /// The newest value asked of one control, and what is known about it.
 struct Change {
@@ -23,7 +50,6 @@ struct Change {
     at: i64 // when it was last asked or answered
 }
 
-struct Finished { id: str, running: bool }
 struct Wanted { conn: u64, id: str }
 
 struct System {
@@ -35,46 +61,58 @@ struct System {
     busy: bool = false // one of our `duo` calls runs
     asked: i64 = -3000000
     seen: i64 = 0 // when a phone last watched
-    jobs: Vec<Finished> = [] // those in the last state
-    last: str = "" // the last state, and when reading it began
+    jobs: std.bytes.Bytes = std.bytes.Bytes.new() // those in the last state, a line for each: `+ID` runs or waits, `-ID` has ended
+    last: std.bytes.Bytes = std.bytes.Bytes.new() // the last state, and when reading it began
+    last_full: bool = false
     last_at: i64 = 0
     controls: u64 = 0 // the open `duo controls`, 0 when there is none
     opened: i64 = 0
 }
 
 /// The phone's control, checked word by word.
-fn control(who: str, what: str, value: str) -> Option<Wish> {
-    if who != "omace" && who != "acephos" && who != "both" { return .None }
-    let on_off = value == "on" || value == "off"
-    let n = if value.len() <= 3 { lane.number(value) ?? 999 } else { 999 }
-    let fits = if what == "volume" || what == "fans" { n <= 100 }
-        else if what == "brightness" { n >= 1 && n <= 100 }
-        else if what == "mute" || what == "screen" { on_off }
-        else if what == "laptop-screen" { who == "acephos" && on_off }
-        else if what == "media" { value == "play-pause" || value == "next" || value == "previous" }
-        else { false }
-    if fits { .Some(Wish { who: who.clone(), what: what.clone(), value: value.clone() }) } else { .None }
+@inline(never) fn control(who: [u8], what: [u8], value: [u8]) -> Option<Wish> {
+    let (w, k) = (number_for(who, OMACE, who_word), number_for(what, VOLUME, what_word))
+    let v = if value.len() <= 3 && lane.number(value) is .Some(n) { if n <= 100 { n.to_u8() } else { NONE } } else { number_for(value, ON, value_word) }
+    let fits = match k {
+        VOLUME | FANS => v <= 100,
+        BRIGHTNESS => v >= 1 && v <= 100,
+        MUTE | SCREEN => v == ON || v == OFF,
+        LAPTOP => w == ACEPHOS && (v == ON || v == OFF),
+        MEDIA => v > OFF && v != NONE,
+        _ => false,
+    }
+    if fits && w != NONE { .Some(Wish { who: w, what: k, value: v }) } else { .None }
 }
 
-fn System.note(mut s: System, set: Wish, now: i64) {
+/// `WHO WHAT VALUE`, the way `duo` takes it.
+@inline(never) fn Wish.line(w: Wish) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    lane.add(mut out, who_word(w.who), " ", what_word(w.what))
+    lane.put(mut out, " ")
+    if w.value <= 100 { lane.put_number(mut out, w.value.to_u64()) } else { lane.put(mut out, value_word(w.value)) }
+    lane.put(mut out, "\n")
+    out
+}
+
+@inline(never) fn System.note(mut s: System, set: Wish, now: i64) {
     for c in mut s.changes {
         if c.set.who == set.who && c.set.what == set.what {
-            c.set = set.clone()
+            c.set = set
             c.waiting += 1
             c.failed = false
             c.at = now
             return
         }
     }
-    s.changes.push(Change { set: set.clone(), waiting: 1, at: now })
+    s.changes.push(Change { set, waiting: 1, at: now })
 }
 
 /// Whether this answers the newest value of that control.
-fn System.answered(mut s: System, who: str, what: str, ok: bool, now: i64) -> bool {
+@inline(never) fn System.answered(mut s: System, who: u8, what: u8, ok: bool, now: i64) -> bool {
     for c in mut s.changes {
         if c.set.who == who && c.set.what == what {
             // Every media press is answered. Of other values only the one being made and the newest are left.
-            if what != "media" && c.waiting > 2 { c.waiting = 2 }
+            if what != MEDIA && c.waiting > 2 { c.waiting = 2 }
             if c.waiting > 0 { c.waiting -= 1 }
             c.failed = !ok
             c.at = now
@@ -85,14 +123,14 @@ fn System.answered(mut s: System, who: str, what: str, ok: bool, now: i64) -> bo
 }
 
 /// Nothing more will be answered: the changes still waiting have failed.
-fn System.give_up(mut s: System, now: i64) -> Vec<Wish> {
+@inline(never) fn System.give_up(mut s: System, now: i64) -> Vec<Wish> {
     let lost: Vec<Wish> = []
     for c in mut s.changes {
         if c.waiting > 0 {
             c.waiting = 0
             c.failed = true
             c.at = now
-            lost.push(c.set.clone())
+            lost.push(c.set)
         }
     }
     lost
@@ -111,143 +149,133 @@ fn System.forget(mut s: System, began: i64, now: i64) {
 }
 
 /// A job the last state listed; `active` asks for one that is still running or waiting.
-fn System.knows(s: System, id: str, active: bool) -> bool {
-    if id.len() > 48 { return false }
-    for j in s.jobs { if j.id == id && (j.running || !active) { return is_name(id) } }
+@inline(never) fn System.knows(s: System, id: [u8], active: bool) -> bool {
+    if id.len() > 48 || !is_name(id) { return false }
+    let at: u64 = 0
+    while lane.next_line(s.jobs, mut at) is .Some(l) { if std.bytes.eq(l[1..l.len()], id) { return !active || l[0] == '+' } }
     false
 }
 
-fn is_name(id: str) -> bool {
-    let b: [u8] = id
-    for i in 0..b.len() {
-        let c = b[i]
-        if !(lane.digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_' || c == '.') { return false }
-    }
-    b.len() > 0 && b[0] != '-'
-}
-
-fn job_ids(state: str) -> Vec<Finished> fails { std.json.Bad } {
-    let out: Vec<Finished> = []
-    let seen: std.Set<str> = std.Set.new()
-    let all = std.json.Cursor.new(state)
-    let .Some(machines) = all.get_field("machines")? else { return out }
-    while machines.next_elem()? is .Some(m) {
-        for list in ["jobs", "recent"] {
-            let .Some(jobs) = m.get_field(list)? else { continue }
-            if !(jobs.kind()? is .Array) { continue }
-            while jobs.next_elem()? is .Some(j) {
-                let id = word(j, "id")
-                if !id.is_empty() && seen.insert(id.clone()) { out.push(Finished { id, running: list == "jobs" }) }
+/// The jobs of a state, for `System.jobs`.
+@inline(never) fn job_ids(state: [u8], mut out: std.bytes.Bytes) {
+    out.clear()
+    let machines = lane.field(state, "machines")
+    let at: u64 = 0
+    while lane.next_entry(machines, mut at) is .Some(e) {
+        for ended in [false, true] {
+            let jobs = lane.field(machines[e.v0..e.v1], if ended { "recent" } else { "jobs" })
+            let k: u64 = 0
+            while lane.next_entry(jobs, mut k) is .Some(j) {
+                let id = lane.inside(lane.field(jobs[j.v0..j.v1], "id"))
+                if id.len() > 0 { lane.add(mut out, if ended { "-" } else { "+" }, id, "\n") }
             }
         }
     }
-    out
+}
+
+/// The value asked for this control since the state was read, or nothing.
+@inline(never) fn wanted(changes: Vec<Change>, machine: u8, what: [u8], began: i64) -> Option<u8> {
+    let v: Option<u8> = .None
+    for c in changes {
+        if !c.failed && (c.at >= began || c.waiting > 0) && (c.set.who == BOTH || c.set.who == machine) && std.bytes.eq(what_word(c.set.what), what) { v = .Some(c.set.value) }
+    }
+    v
 }
 
 /// The state with only what the phone shows, and the values asked for since it was read: it may have looked before
-/// a later change was made.
-fn shown(state: str, full: bool, changes: Vec<Change>, began: i64) -> str fails { std.json.Bad, std.Malformed } {
-    let out = std.bytes.Bytes.with_capacity(state.len() + 64)
-    out.push_byte('{')
-    let all = std.json.Cursor.new(state)
-    while all.next_field()? is .Some(f) {
-        if f.key_eq("devices") || f.key_eq("full") { continue }
-        put_key(mut out, f)
-        if f.key_eq("machines") && f.value.kind()? is .Array {
-            out.push_byte('[')
-            let machines = f.value
-            let n: u64 = 0
-            while machines.next_elem()? is .Some(m) {
-                if n > 0 { out.push_byte(',') }
-                n += 1
-                put_machine(mut out, m, changes, began)?
-            }
-            out.push_byte(']')
-        } else { out.push_bytes(f.value.raw()?) }
+/// a later change was made. Nothing when it is no state.
+@inline(never) fn shown(state: [u8], full: bool, changes: Vec<Change>, began: i64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let all = lane.whole(state)
+    if !lane.begins(all, "{") { return out }
+    out.reserve(all.len() + 64)
+    lane.put(mut out, "{")
+    let at: u64 = 0
+    while lane.next_entry(all, mut at) is .Some(e) {
+        let (k, v) = (all[e.k0..e.k1], all[e.v0..e.v1])
+        if k == b"devices" || k == b"full" { continue }
+        let machines = k == b"machines" && v[0] == '['
+        lane.put_field(mut out, k, if machines { "[" } else { v })
+        if !machines { continue }
+        let m: u64 = 0
+        while lane.next_entry(v, mut m) is .Some(one) { put_machine(mut out, v[one.v0..one.v1], changes, began) }
+        lane.put(mut out, "]")
     }
-    if out.len() > 1 { out.push_byte(',') }
-    out.push_str(if full { "\"full\":true}" } else { "\"full\":false}" })
-    out.to_str()?
+    lane.put_field(mut out, "full", if full { "true}" } else { "false}" })
+    out
 }
 
-fn put_key(mut out: std.bytes.Bytes, f: std.json.Field) {
-    if out.view_of()[out.len() - 1] != '{' { out.push_byte(',') }
-    out.push_byte('"')
-    out.push_bytes(f.key_raw)
-    out.push_str("\":")
-}
-
-fn put_machine(mut out: std.bytes.Bytes, m: std.json.Cursor, changes: Vec<Change>, began: i64) fails { std.json.Bad, std.Malformed } {
-    let name = word(m, "name")
-    out.push_byte('{')
-    let all = m
-    while all.next_field()? is .Some(f) {
-        if f.key_eq("about") || f.key_eq("projects") || f.key_eq("slots") { continue }
-        put_key(mut out, f)
-        let kind = f.value.kind()?
-        if f.key_eq("jobs") && kind is .Array { put_jobs(mut out, f.value, 0)? }
-        else if f.key_eq("recent") && kind is .Array {
-            let n: u64 = 0
-            let count = f.value
-            while count.next_elem()? is .Some(_) { n += 1 }
-            put_jobs(mut out, f.value, if n > RECENT { n - RECENT } else { 0 })?
-        } else if f.key_eq("settings") && kind is .Object {
-            out.push_byte('{')
-            let settings = f.value
-            while settings.next_field()? is .Some(s) {
-                put_key(mut out, s)
-                let asked = ""
-                for c in changes {
-                    if !c.failed && (c.at >= began || c.waiting > 0) && (c.set.who == "both" || c.set.who == name) && s.key_eq(c.set.what) {
-                        asked = if lane.number(c.set.value) is .Some(_) { c.set.value.clone() } else { lane.quoted(c.set.value) }
-                    }
-                }
-                if asked.is_empty() { out.push_bytes(s.value.raw()?) } else { out.push_str(asked) }
+@inline(never) fn put_machine(mut out: std.bytes.Bytes, m: [u8], changes: Vec<Change>, began: i64) {
+    let name = number_for(lane.inside(lane.field(m, "name")), OMACE, who_word)
+    lane.comma(mut out)
+    lane.put(mut out, "{")
+    let at: u64 = 0
+    while lane.next_entry(m, mut at) is .Some(e) {
+        let (k, v) = (m[e.k0..e.k1], m[e.v0..e.v1])
+        if k == b"about" || k == b"projects" || k == b"slots" { continue }
+        if v[0] == '[' && (k == b"jobs" || k == b"recent") {
+            lane.put_field(mut out, k, "[")
+            put_jobs(mut out, v, k == b"recent")
+        } else if v[0] == '{' && k == b"settings" {
+            lane.put_field(mut out, k, "{")
+            let i: u64 = 0
+            while lane.next_entry(v, mut i) is .Some(s) {
+                let asked = wanted(changes, name, v[s.k0..s.k1], began)
+                lane.put_field(mut out, v[s.k0..s.k1], if asked.is_some() { "" } else { v[s.v0..s.v1] })
+                if asked is .Some(n) { if n <= 100 { lane.put_number(mut out, n.to_u64()) } else { lane.quote(mut out, value_word(n)) } }
             }
-            out.push_byte('}')
-        } else { out.push_bytes(f.value.raw()?) }
+            lane.put(mut out, "}")
+        } else { lane.put_field(mut out, k, v) }
     }
-    out.push_byte('}')
+    lane.put(mut out, "}")
 }
 
-fn put_jobs(mut out: std.bytes.Bytes, list: std.json.Cursor, skip: u64) fails { std.json.Bad, std.Malformed } {
-    out.push_byte('[')
-    let all = list
-    let n: u64 = 0
-    while all.next_elem()? is .Some(j) {
-        n += 1
-        if n <= skip { continue }
-        if n > skip + 1 { out.push_byte(',') }
-        if !(j.kind()? is .Object) { out.push_bytes(j.raw()?); continue }
-        out.push_byte('{')
-        let job = j
-        while job.next_field()? is .Some(f) {
-            if f.key_eq("project") { continue }
-            put_key(mut out, f)
-            if f.key_eq("cmd") && f.value.kind()? is .Str { lane.quote(mut out, short(f.value.as_str()?, 160)) } else { out.push_bytes(f.value.raw()?) }
+/// The jobs of a list, of those that ended only the last few, and the closing bracket.
+@inline(never) fn put_jobs(mut out: std.bytes.Bytes, list: [u8], ended: bool) {
+    let (at, skip) = (0u64, 0u64)
+    if ended {
+        let n: u64 = 0
+        while lane.next_entry(list, mut at) is .Some(_) { n += 1 }
+        if n > RECENT { skip = n - RECENT }
+        at = 0
+    }
+    while lane.next_entry(list, mut at) is .Some(e) {
+        if skip > 0 { skip -= 1; continue }
+        lane.comma(mut out)
+        let j = list[e.v0..e.v1]
+        if j[0] != '{' { lane.put(mut out, j); continue }
+        lane.put(mut out, "{")
+        let i: u64 = 0
+        while lane.next_entry(j, mut i) is .Some(f) {
+            let (k, v) = (j[f.k0..f.k1], j[f.v0..f.v1])
+            if k == b"project" { continue }
+            let command = k == b"cmd" && v[0] == '"'
+            lane.put_field(mut out, k, if command { "" } else { v })
+            if command { lane.quote(mut out, short(lane.words(v), 160)) }
         }
-        out.push_byte('}')
+        lane.put(mut out, "}")
     }
-    out.push_byte(']')
+    lane.put(mut out, "]")
 }
 
 /// The first `most` characters, and an ellipsis for the rest.
-fn short(s: str, most: u64) -> str {
-    let b: [u8] = s
+@inline(never) fn short(s: [u8], most: u64) -> str {
     let chars: u64 = 0
-    for i in 0..b.len() {
-        if (b[i] & 0xC0) == 0x80 { continue }
-        if chars == most { return "${s[0..i]}…" }
+    for i in 0..s.len() {
+        if (s[i] & 0xC0) == 0x80 { continue }
+        if chars == most { return lane.joined(s[0..i], "…", "") }
         chars += 1
     }
-    s.clone()
+    lane.text(s)
 }
 
 /// The end of a log, as plain text: no colour codes, and a line redrawn in place shows only its last drawing.
-fn tail(all: [u8]) -> str {
+@inline(never) fn tail(all: [u8]) -> str {
     let log = all[if all.len() > 200000 { all.len() - 200000 } else { 0 }..all.len()] // more would hold up a tap
-    let clean = std.bytes.Bytes.with_capacity(log.len())
+    let out = std.bytes.Bytes.with_capacity(log.len())
     let i: u64 = 0
+    let line: u64 = 0 // where the line being written begins
+    let anew = false // it is drawn again from its beginning, when more comes
     while i < log.len() {
         let c = log[i]
         i += 1
@@ -258,78 +286,100 @@ fn tail(all: [u8]) -> str {
                 i += 1
             }
         } else if c == 0xC2 && i < log.len() && log[i] < 0xA0 { i += 1 } // a control character of two bytes
-        else if (c >= 32 && c != 127) || c == '\n' || c == '\r' || c == '\t' { clean.push_byte(c) }
+        else if c == '\r' { anew = true }
+        else if (c >= 32 && c != 127) || c == '\n' || c == '\t' {
+            if anew && c != '\n' { out.truncate(line) }
+            anew = false
+            out.push_byte(c)
+            if c == '\n' { line = out.len() }
+        }
     }
-    if !clean.is_empty() && clean.view_of()[clean.len() - 1] != '\n' { clean.push_byte('\n') }
-    let lines: Vec<std.bytes.Bytes> = []
-    let at: u64 = 0
-    while lane.next_line(clean, mut at) is .Some(l) {
-        let end = l.len()
-        while end > 0 && l[end - 1] == '\r' { end -= 1 }
-        let from = end
-        while from > 0 && l[from - 1] != '\r' { from -= 1 }
-        let one = std.bytes.Bytes.new()
-        one.push_bytes(l[from..end])
-        lines.push(one)
+    let b = out.view_of()
+    let end = if b.len() > 0 && line == b.len() && !anew { b.len() - 1 } else { b.len() }
+    let from = end
+    let lines: u64 = 0
+    while from > 0 && end - from < LOG_BYTES {
+        if b[from - 1] == '\n' { lines += 1; if lines == LOG_LINES { break } }
+        from -= 1
     }
-    let out = std.bytes.Bytes.new()
-    let first = if lines.len() > LOG_LINES { lines.len() - LOG_LINES } else { 0 }
-    for k in first..lines.len() {
-        if k > first { out.push_byte('\n') }
-        out.push_bytes(lines[k])
-    }
-    let cut = if out.len() > LOG_BYTES { out.len() - LOG_BYTES } else { 0 }
-    while cut < out.len() && (out.view_of()[cut] & 0xC0) == 0x80 { cut += 1 }
-    std.text.from_utf8_lossy(out.view_of()[cut..out.len()])
+    while from < end && (b[from] & 0xC0) == 0x80 { from += 1 }
+    lane.sound(b[from..end])
 }
 
 // What the server does with it
 
 /// One line from a phone. Nothing happens when it is not a system verb.
-fn Server.system_line(mut s: Server, i: u64, line: str) needs { lane.C } {
-    let w: Vec<str> = []
-    for one in line.split(" ") { if !one.is_empty() { w.push(one.clone()) } }
-    if w.len() == 2 && w[0] == "W" {
-        if w[1] == "0" { s.port.conns[i].more.system = 0; return }
-        if w[1] != "1" && w[1] != "2" { return }
-        // What was last read shows at once; a fresh state is on its way.
-        if s.port.conns[i].more.system == 0 && s.last_state(LAST) is .Some(state) { s.port.conns[i].say("D $state", s.now) }
-        s.port.conns[i].more.system = if w[1] == "2" { 2 } else { 1 }
-        s.system.fresh = true
-        s.open_controls()
-    } else if w.len() == 4 && w[0] == "C" {
-        if control(w[1], w[2], w[3]) is .Some(set) { s.change(set) }
-    } else if w.len() == 2 && w[0] == "X" {
-        if s.system.knows(w[1], true) && !s.system.stops.contains(w[1]) { s.system.stops.push(w[1].clone()) }
-    } else if w.len() == 2 && w[0] == "G" && s.system.knows(w[1], false) {
+@inline(never) fn Server.system_line(mut s: Server, i: u64, line: [u8]) needs { lane.C } {
+    // Up to four words, with any blanks between them.
+    let w: [lane.Entry; 5] = [lane.Entry {}; 5]
+    let (n, at) = (0u64, 0u64)
+    while at < line.len() && n < 5 {
+        let from = at
+        let one = lane.part(line, mut at, ' ')
+        if one.len() > 0 { w[n] = lane.Entry { v0: from, v1: from + one.len() }; n += 1 }
+    }
+    if n < 2 || w[0].v1 - w[0].v0 != 1 { return }
+    let verb = line[w[0].v0]
+    let one = line[w[1].v0..w[1].v1]
+    if n == 4 && verb == 'C' {
+        if control(one, line[w[2].v0..w[2].v1], line[w[3].v0..w[3].v1]) is .Some(set) { s.change(set) }
+        return
+    }
+    if n != 2 { return }
+    if verb == 'W' {
+        if one.len() == 1 && one[0] >= '0' && one[0] <= '2' { s.watch(i, one[0] - '0') }
+    } else if verb == 'X' {
+        if s.system.knows(one, true) {
+            for x in s.system.stops { if std.bytes.eq(x, one) { return } }
+            s.system.stops.push(lane.text(one))
+        }
+    } else if verb == 'G' && s.system.knows(one, false) {
         let conn = s.port.conns[i].id
         s.system.logs.retain { l => l.conn != conn }
-        s.system.logs.push(Wanted { conn, id: w[1].clone() })
+        s.system.logs.push(Wanted { conn, id: lane.text(one) })
     }
 }
 
+/// A phone opens a system page, or leaves it.
+@inline(never) fn Server.watch(mut s: Server, i: u64, how: u8) needs { lane.C } {
+    let before = s.port.conns[i].more.system
+    // What was last read shows at once; a fresh state is on its way.
+    if how > 0 && before == 0 && s.is_young(LAST) { s.say(i, "D ", s.last_state()) }
+    s.port.conns[i].more.system = how
+    if how == 0 { return }
+    s.system.fresh = true
+    s.open_controls()
+}
+
 /// Hands a change to `duo controls` at once.
-fn Server.change(mut s: Server, set: Wish) needs { lane.C } {
-    let line = "${set.who} ${set.what} ${set.value}\n"
+@inline(never) fn Server.change(mut s: Server, set: Wish) needs { lane.C } {
+    let line = set.line()
     let lost: Vec<Wish> = []
     for again in 0..2u64 {
         s.open_controls()
         if s.kids.tell(s.system.controls, line) { s.system.note(set, s.now); break }
-        for l in s.system.give_up(s.now) { lost.push(l.clone()) }
+        for l in s.system.give_up(s.now) { lost.push(l) }
         s.close_controls()
-        if again == 1 { lost.push(set.clone()) }
+        if again == 1 { lost.push(set) }
     }
     s.failed(lost)
 }
 
-fn Server.failed(mut s: Server, lost: Vec<Wish>) needs { lane.C } {
-    for l in lost { s.say_watchers("R ${l.who} ${l.what} no") }
-    if !lost.is_empty() { s.system.fresh = true }
+/// `R WHO WHAT ok|no`
+@inline(never) fn Server.say_result(mut s: Server, who: [u8], what: [u8], ok: bool) needs { lane.C } {
+    let out = std.bytes.Bytes.new()
+    lane.add(mut out, who, " ", what)
+    lane.put(mut out, if ok { " ok" } else { " no" })
+    s.tell(WATCHES, "R ", out)
 }
 
-fn Server.open_controls(mut s: Server) needs { lane.C } {
+@inline(never) fn Server.failed(mut s: Server, lost: Vec<Wish>) needs { lane.C } {
+    for l in lost { s.say_result(who_word(l.who), what_word(l.what), false); s.system.fresh = true }
+}
+
+@inline(never) fn Server.open_controls(mut s: Server) needs { lane.C } {
     if s.system.controls != 0 { return }
-    s.system.controls = s.run(["duo", "controls"], .Controls, lane.NEVER)
+    s.system.controls = s.run_for("duo\0controls\0", About { job: .Controls }, lane.NEVER)
     s.system.opened = s.now
 }
 
@@ -337,115 +387,103 @@ fn Server.open_controls(mut s: Server) needs { lane.C } {
 fn Server.close_controls(mut s: Server) needs { lane.C } {
     s.kids.leave(s.system.controls, s.now)
     s.system.controls = 0
+    s.spare = true
 }
 
 /// It ended by itself. What it still had to do is asked once more of a new one, except a media press, which may have
 /// been made: a second one would undo it. One that ends at once is broken.
-fn Server.controls_ended(mut s: Server) needs { lane.C } {
+@inline(never) fn Server.controls_ended(mut s: Server) needs { lane.C } {
     s.system.controls = 0
     let works = s.now - s.system.opened > 2 * lane.SECOND
     if works && s.watched() > 0 { s.open_controls() }
     let again: Vec<Wish> = []
     let lost: Vec<Wish> = []
-    for l in s.system.give_up(s.now) { if works && l.what != "media" { again.push(l.clone()) } else { lost.push(l.clone()) } }
+    for l in s.system.give_up(s.now) { if works && l.what != MEDIA { again.push(l) } else { lost.push(l) } }
     s.failed(lost)
     for a in again { s.change(a) }
 }
 
 /// `WHO WHAT ok|no` from `duo controls`.
-fn Server.controls_said(mut s: Server, line: str) needs { lane.C } {
-    let w = line.split(" ")
-    if w.len() < 3 { return }
-    let ok = w[2] == "ok"
-    if s.system.answered(w[0], w[1], ok, s.now) {
-        s.say_watchers("R ${w[0]} ${w[1]} ${if ok { "ok" } else { "no" }}")
+@inline(never) fn Server.controls_said(mut s: Server, line: [u8]) needs { lane.C } {
+    let at: u64 = 0
+    let who = lane.part(line, mut at, ' ')
+    let what = lane.part(line, mut at, ' ')
+    if at > line.len() { return }
+    let ok = std.bytes.eq(lane.part(line, mut at, ' '), "ok")
+    if s.system.answered(number_for(who, OMACE, who_word), number_for(what, VOLUME, what_word), ok, s.now) {
+        s.say_result(who, what, ok)
         s.system.fresh = true
     }
 }
 
 /// 0 while nobody looks at a system page, 2 when somebody wants every reading. A page may stay open in an app that has
 /// left the screen; the state comes again as soon as that is back.
-fn Server.watched(s: Server) -> u8 {
+@inline(never) fn Server.watched(s: Server) -> u8 {
     let most: u8 = 0
     for c in s.port.conns { if !c.over && c.more.system > most && c.lane.looked_at(s.now) { most = c.more.system } }
     most
 }
 
-fn Server.say_watchers(mut s: Server, line: str) needs { lane.C } {
-    for c in mut s.port.conns { if c.more.system > 0 { c.say(line, s.now) } }
-}
+fn Server.is_young(s: Server, age: i64) -> bool { !s.system.last.is_empty() && s.now - s.system.last_at < age }
 
-/// The last state if it is young enough, with the changes made since.
-fn Server.last_state(s: Server, age: i64) -> Option<str> {
-    if s.system.last.is_empty() || s.now - s.system.last_at >= age { return .None }
-    let full = std.json.Cursor.new(s.system.last).bool_or("full", false) ?? false
-    try { .Some(shown(s.system.last, full, s.system.changes, s.system.last_at)?) } catch { _ => .None }
-}
+/// The last state, with the changes made since.
+fn Server.last_state(s: Server) -> std.bytes.Bytes { shown(s.system.last, s.system.last_full, s.system.changes, s.system.last_at) }
 
 /// Starts what is next when nothing runs. Gives when to look again.
-fn Server.tend_system(mut s: Server) -> i64 needs { lane.C } {
+@inline(never) fn Server.tend_system(mut s: Server) -> i64 needs { lane.C } {
     if s.system.busy { return lane.NEVER }
-    if !s.system.stops.is_empty() {
-        let id = s.system.stops.pop() ?? ""
-        s.system.busy = true
-        s.run_for(["duo", "stop", id.clone()], About { job: .Stop, id }, 15 * lane.SECOND)
-        return lane.NEVER
-    }
-    if !s.system.logs.is_empty() {
-        let l = s.system.logs.pop() ?? Wanted { conn: 0, id: "" }
-        s.system.busy = true
-        s.run_for(["duo", "log", l.id.clone()], About { job: .Log, id: l.id, conn: l.conn }, 8 * lane.SECOND)
-        return lane.NEVER
-    }
+    if !s.system.stops.is_empty() { let id = s.system.stops.pop() ?? ""; s.do_job("stop", 15 * lane.SECOND, About { job: .Stop, id }); return lane.NEVER }
+    if !s.system.logs.is_empty() { let l = s.system.logs.pop() ?? Wanted { conn: 0, id: "" }; s.do_job("log", 8 * lane.SECOND, About { job: .Log, id: l.id, conn: l.conn }); return lane.NEVER }
     let watched = s.watched()
     let warm = s.system.warm
     s.system.warm = false
-    if watched == 0 && warm { s.read_state(true); return lane.NEVER }
     if watched > 0 {
         s.system.seen = s.now
         let due = s.system.asked + if watched == 2 { EVERY_FULL } else { EVERY }
         if s.system.fresh { due = std.num.min(due, s.system.settles()) }
         if due > s.now { return due }
         s.system.fresh = false
-        s.read_state(watched == 2)
-        return lane.NEVER
-    }
-    if s.system.controls != 0 {
+    } else if !warm {
+        if s.system.controls == 0 { return lane.NEVER }
         let until = s.system.seen + LINGER
         if until > s.now { return until }
         s.close_controls()
+        return lane.NEVER
     }
+    s.system.asked = s.now
+    s.system.busy = true
+    s.ask_state(watched != 1)
     lane.NEVER
 }
 
-fn Server.read_state(mut s: Server, full: bool) needs { lane.C } {
-    s.system.asked = s.now
+/// `duo stop` or `duo log` for one job.
+@inline(never) fn Server.do_job(mut s: Server, verb: [u8], limit: i64, move k: About) needs { lane.C } {
     s.system.busy = true
-    s.ask_state(full)
-}
-
-fn Server.ask_state(mut s: Server, full: bool) needs { lane.C } {
-    let words: Vec<str> = ["duo", "status", "--json"]
-    if full { words.push("--full") }
-    s.run_for(words, About { job: .State, full }, 20 * lane.SECOND)
+    let words = std.bytes.Bytes.new()
+    lane.add(mut words, "duo\0", verb, "\0")
+    lane.add(mut words, k.id, "\0", "")
+    s.run_for(words, k, limit)
     ()
 }
 
-fn Server.state_read(mut s: Server, full: bool, state: str) needs { lane.C } {
-    let line = try {
-        let jobs = job_ids(state)?
-        s.system.forget(s.system.asked, s.now)
-        let line = shown(state, full, s.system.changes, s.system.asked)?
-        s.system.jobs = jobs
-        line
-    } catch { _ => "" }
-    if line.is_empty() {
+@inline(never) fn Server.ask_state(mut s: Server, full: bool) needs { lane.C } {
+    s.run_for(if full { "duo\0status\0--json\0--full\0" } else { "duo\0status\0--json\0" }, About { job: .State, full }, 20 * lane.SECOND)
+    ()
+}
+
+@inline(never) fn Server.state_read(mut s: Server, full: bool, said: [u8]) needs { lane.C } {
+    let state = if lane.is_utf8(said) { lane.whole(said) } else { said[0..0] }
+    let machines = lane.field(state, "machines")
+    if state.len() == 0 || (machines.len() > 0 && machines[0] != '[') {
         if full { s.ask_state(false); return } // an older duo doesn't know `--full`
-        s.say_watchers("E duo didn't answer")
+        s.tell(WATCHES, "E ", "duo didn't answer")
     } else {
-        for c in mut s.port.conns { if c.more.system > 0 && c.lane.looked_at(s.now) { c.say("D $line", s.now) } }
-        s.system.last = line
+        s.system.forget(s.system.asked, s.now)
+        s.system.last = shown(state, full, s.system.changes, s.system.asked)
+        s.system.last_full = full
         s.system.last_at = s.system.asked
+        job_ids(state, mut s.system.jobs)
+        for i in 0..s.port.conns.len() { if s.port.conns[i].more.has(WATCHES) && s.port.conns[i].lane.looked_at(s.now) { s.say(i, "D ", s.system.last) } }
     }
     s.system.busy = false
 }

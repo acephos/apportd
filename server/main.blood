@@ -23,13 +23,19 @@ namespace apportd
 
 /// What is known of a connection besides its line.
 struct Phone {
-    looks: bool = false // hears which look is on
-    waits: bool = false // hears what waits for the owner
-    reads: bool = false // has the Rules pages open
-    notes: bool = false // hears what else happened
-    owners: bool = false // Tailscale said that it comes from the owner's phone
+    about: u8 = 0 // what it hears of, and whose it is
     system: u8 = 0 // has a system page open: 1, or 2 for every reading
 }
+const LOOKS: u8 = 1 // hears which look is on
+const WAITS: u8 = 2 // hears what waits for the owner
+const READS: u8 = 4 // has the Rules pages open
+const NEWS: u8 = 8 // hears what else happened
+const OWNER: u8 = 16 // Tailscale said that it comes from the owner's phone
+const WATCHES: u8 = 32 // has a system page open
+
+fn Phone.has(p: Phone, what: u8) -> bool { if what == WATCHES { p.system > 0 } else { (p.about & what) != 0 } }
+fn Phone.hears(mut p: Phone, what: u8) { p.about = p.about | what }
+fn Phone.leaves(mut p: Phone, what: u8) { p.about = p.about & ~what }
 
 @derive(Copy, Eq) enum Job {
     Addressing // tailscale ip -4
@@ -51,7 +57,7 @@ fn stays(job: Job) -> bool { job == .Controls || job == .Rules || job == .Game }
 
 const WATCHER: i64 = 2700000000 // the part of the phone app that only waits for a review may be silent for 45 minutes
 
-struct Wall { at: lane.Address, fd: i32 = -1, out: std.bytes.Bytes, tries: u64 = 0 }
+struct Wall { at: lane.Address, fd: i32 = -1, out: std.bytes.Bytes, tries: u64 = 0, waits: bool = false }
 
 struct Server {
     now: i64
@@ -60,6 +66,7 @@ struct Server {
     kids: lane.Kids<About>
     find_at: i64 = 0 // when to ask Tailscale for our address, NEVER once it is known
     look: str
+    spare: bool = false // something large was let go: its memory goes back once there is nothing else to do
     keep: bool = false // the look is still to be written down
     conf: str
     wall: Wall
@@ -70,47 +77,53 @@ struct Server {
     notes: Notes
 }
 
-fn is_look(s: str) -> bool {
-    s == "calm" || s == "eyes" || s == "ribbons" || s == "clockwork" || s == "prism" || s == "mercury" || s == "tectonic" || s == "synapse"
+@inline(never) fn is_look(s: [u8]) -> bool {
+    let all = "calm eyes ribbons clockwork prism mercury tectonic synapse"
+    let at: u64 = 0
+    while at < all.len() { if std.bytes.eq(lane.part(all, mut at, ' '), s) { return true } }
+    false
 }
 
 /// Where the value of "look" stands in wall.json: from its first to its last quote.
-fn look_at(conf: str) -> Option<(u64, u64)> {
-    let b: [u8] = conf
-    let key = "\"look\""
-    let i = try { conf.find(key)? + key.len() } catch { NotFound {} => return .None }
-    while i < b.len() && (b[i] == ' ' || b[i] == '\n' || b[i] == '\t' || b[i] == '\r' || b[i] == ':') { i += 1 }
+@inline(never) fn look_at(b: [u8]) -> Option<(u64, u64)> {
+    let key = b"\"look\""
+    let i = lane.seek(b, key) + key.len()
+    while i < b.len() && (b[i] <= ' ' || b[i] == ':') { i += 1 }
     if i >= b.len() || b[i] != '"' { return .None }
     let end = std.bytes.find_byte(b, i + 1, b.len(), '"')
     if end >= b.len() { .None } else { .Some((i, end)) }
 }
 
 /// wall.json with another look in it.
-fn with_look(conf: str, look: str) -> str {
-    if look_at(conf) is .Some((from, to)) { return "${conf[0..from]}\"$look${conf[to..conf.len()]}" }
+@inline(never) fn with_look(conf: str, look: str) -> str {
     let b: [u8] = conf
+    let out = std.bytes.Bytes.new()
+    if look_at(b) is .Some((from, to)) { lane.add(mut out, b[0..from + 1], look, b[to..b.len()]); return lane.text(out) }
     let brace = b.len()
     while brace > 0 && b[brace - 1] != '}' { brace -= 1 }
-    if brace == 0 || conf.contains("\"look\"") { return conf.clone() }
-    let head = conf[0..brace - 1].trim_end()
-    "$head${if head.ends_with("{") { "" } else { "," }}\"look\":\"$look\"}"
+    if brace == 0 || lane.seek(b, "\"look\"") < b.len() { return conf.clone() }
+    let head = std.bytes.trim_ascii_end(b[0..brace - 1])
+    lane.put(mut out, head)
+    lane.put_field(mut out, "look", "\"")
+    lane.add(mut out, look, "\"}", "")
+    lane.text(out)
 }
 
-fn Server.set_look(mut s: Server, look: str) needs { lane.C } {
-    let plays = !s.game.home && is_name(look) && s.game.walls.contains(look)
+@inline(never) fn Server.set_look(mut s: Server, look: [u8]) needs { lane.C } {
+    let plays = !s.game.home && s.game.has_wall(look)
     if !is_look(look) && !plays { return }
     // The wall for gaming is the wall's own to remember: afterwards this one is back.
-    if !plays { s.look = look.clone(); s.keep = true }
+    if !plays { s.look = lane.text(look); s.keep = true }
     s.wall.out.clear() // only the last one counts
-    s.wall.out.push_str("L $look\n")
+    lane.add(mut s.wall.out, "L ", look, "\n")
     s.wall.tries = 2
     s.reach_wall()
-    for c in mut s.port.conns { if c.more.looks { c.say("L $look", s.now) } }
+    s.tell(LOOKS, "L ", look)
 }
 
 /// Sends the look to the wall's program, over a line that stays open. That may have been started anew, so a line that
 /// broke is tried once more; if it is away, it finds the look in wall.json when it starts.
-fn Server.reach_wall(mut s: Server) needs { lane.C } {
+@inline(never) fn Server.reach_wall(mut s: Server) needs { lane.C } {
     while !s.wall.out.is_empty() {
         if s.wall.fd < 0 {
             if s.wall.tries == 0 { s.wall.out.clear(); return }
@@ -119,43 +132,47 @@ fn Server.reach_wall(mut s: Server) needs { lane.C } {
             lane.yes(s.wall.fd, 6, 1) // TCP_NODELAY
             lane.C.connect(s.wall.fd, s.wall.at, 16)
             lane.C.watch(s.ep, 1, s.wall.fd, lane.Event { what: lane.IN | lane.OUT, fd: s.wall.fd })
+            s.wall.waits = true
         }
-        let n: i64 = try { lane.C.send(s.wall.fd, s.wall.out, lane.QUIETLY)? } catch {
-            std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { 0 } else { -1 }
-        }
-        if n == 0 { lane.C.watch(s.ep, 3, s.wall.fd, lane.Event { what: lane.IN | lane.OUT, fd: s.wall.fd }); return } // still connecting: it says when it is there
-        if n > 0 { s.wall.out.consume(n.to_u64()) } else { s.leave_wall() }
+        let n = lane.push(s.wall.fd, s.wall.out)
+        if n < 0 { s.leave_wall(); continue }
+        if n == 0 { break } // still connecting: it says when it is there
+        s.wall.out.consume(n.to_u64())
     }
-    if s.wall.fd >= 0 { lane.C.watch(s.ep, 3, s.wall.fd, lane.Event { what: lane.IN, fd: s.wall.fd }); () }
+    let waits = !s.wall.out.is_empty()
+    if s.wall.fd >= 0 && s.wall.waits != waits {
+        s.wall.waits = waits
+        lane.C.watch(s.ep, 3, s.wall.fd, lane.Event { what: if waits { lane.IN | lane.OUT } else { lane.IN }, fd: s.wall.fd })
+        ()
+    }
 }
 
 fn Server.leave_wall(mut s: Server) needs { lane.C } {
     if s.wall.fd >= 0 { lane.C.close(s.wall.fd); s.wall.fd = -1 }
 }
 
-fn Server.on_wall(mut s: Server, what: u32) needs { lane.C } {
+@inline(never) fn Server.on_wall(mut s: Server, what: u32) needs { lane.C } {
     if (what & (lane.IN | lane.GONE)) != 0 {
-        let buf: [u8; 256] = [0; 256]
-        let n: i64 = try { lane.C.recv(s.wall.fd, mut buf, 0)? } catch {
-            std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { 1 } else { -1 }
-        }
-        if n <= 0 { s.leave_wall() }
+        let more = false
+        let said = std.bytes.Bytes.new() // nothing we need
+        if !lane.pull(s.wall.fd, mut s.port.room, mut said, mut more) { s.leave_wall() }
     }
     s.reach_wall()
 }
 
 // The programs we run
 
-fn Server.run(mut s: Server, words: Vec<str>, job: Job, limit: i64) -> u64 needs { lane.C } { s.run_for(words, About { job }, limit) }
-
-/// Starts a program; its number, or 0 when it did not start. That is told to `finished` like any other end.
-fn Server.run_for(mut s: Server, words: Vec<str>, move about: About, limit: i64) -> u64 needs { lane.C } {
-    let n = s.kids.run(words, about.clone(), stays(about.job), words[0] == "duo", s.now, limit)
-    if n == 0 && !stays(about.job) && about.job != .Knowing && about.job != .Reading { s.finished(0, about, "", false) }
+/// Starts a program with these words, each closed by a zero; its number, or 0 when it did not start. That is told to
+/// `finished` like any other end.
+@inline(never) fn Server.run_for(mut s: Server, words: [u8], move about: About, limit: i64) -> u64 needs { lane.C } {
+    let job = about.job
+    let again = About { job, id: about.id.clone(), conn: about.conn, full: about.full }
+    let n = s.kids.go(words, about, stays(job), lane.begins(words, "duo\0"), s.now, limit)
+    if n == 0 && !stays(job) && job != .Knowing && job != .Reading { s.finished(0, again, "", false) }
     n
 }
 
-fn Server.on_kid(mut s: Server, at: u64, fd: i32, what: u32) needs { lane.C } {
+@inline(never) fn Server.on_kid(mut s: Server, at: u64, fd: i32, what: u32) needs { lane.C } {
     let did = s.kids.on(at, fd, what)
     // A program that stays open speaks in lines. It may be told to leave, or a new one started, because of one.
     let job = s.kids.all[at].job.job
@@ -163,7 +180,7 @@ fn Server.on_kid(mut s: Server, at: u64, fd: i32, what: u32) needs { lane.C } {
         let got = std.mem.replace(mut s.kids.all[at].got, move std.bytes.Bytes.new())
         let from: u64 = 0
         while lane.next_line(got, mut from) is .Some(l) {
-            let line = std.text.from_utf8_lossy(l)
+            let line = lane.sound(l)
             if job == .Rules { s.rules_said(line) } else if job == .Game { s.game_said(line) } else { s.controls_said(line) }
         }
         lane.consume(mut got, from)
@@ -174,50 +191,80 @@ fn Server.on_kid(mut s: Server, at: u64, fd: i32, what: u32) needs { lane.C } {
     }
 }
 
-/// `said` is all that it wrote.
-fn Server.finished(mut s: Server, number: u64, k: About, said: [u8], ok: bool) needs { lane.C } {
+/// `wrote` is all that it wrote.
+@inline(never) fn Server.finished(mut s: Server, number: u64, k: About, wrote: [u8], ok: bool) needs { lane.C } {
+    let said = if ok { wrote } else { wrote[0..0] }
     match k.job {
         .Controls => if number == s.system.controls { s.controls_ended() },
         .Rules => if number == s.rules.kid { s.rules_ended() },
         .Game => if number == s.game.kid { s.game_ended() },
-        .State => s.state_read(k.full, if ok { text(said) } else { "" }),
-        .Knowing => s.known(k, if ok { text(said) } else { "" }),
-        .Reading => s.app_read(if ok { text(said) } else { "" }),
+        .State => s.state_read(k.full, said),
+        .Knowing => s.known(k, said),
+        .Reading => s.app_read(said),
         .Stop => {
-            s.say_watchers("K ${k.id} ${if ok { "ok" } else { "no" }}")
+            s.tell(WATCHES, "K ", lane.joined(k.id, if ok { " ok" } else { " no" }, ""))
             s.system.busy = false
             s.system.fresh = true
         },
         .Log => {
-            let words = "O {\"id\":${lane.quoted(k.id)},\"log\":${lane.quoted(if ok { tail(said) } else { "" })}}"
-            for c in mut s.port.conns { if c.id == k.conn && c.more.system > 0 { c.say(words, s.now) } }
+            let out = std.bytes.Bytes.new()
+            lane.put(mut out, "O {\"id\":")
+            lane.quote(mut out, k.id)
+            lane.put(mut out, ",\"log\":")
+            lane.quote(mut out, tail(said))
+            lane.put(mut out, "}")
+            for c in mut s.port.conns { if c.id == k.conn && c.more.system > 0 { c.say(out, s.now) } }
             s.system.busy = false
         },
         .Addressing => {
-            let ip = text(said).split("\n")[0].trim()
-            if ok && lane.address("$ip:7668") is .Some(at) { s.port.doors.push(lane.Door { at, name: "$ip:7668" }) } else { s.find_at = s.now + 2 * lane.SECOND }
+            let at: u64 = 0
+            let ip = lane.rest(lane.part(said, mut at, '\n'), 0)
+            if !s.open_door(lane.joined(ip, ":7668", "")) { s.find_at = s.now + 2 * lane.SECOND }
         },
     }
 }
 
-fn text(said: [u8]) -> str { std.text.from_utf8_slice(said) ?? "" }
+@inline(never) fn Server.open_door(mut s: Server, name: str) -> bool {
+    let .Some(at) = lane.address(name) else { return false }
+    s.port.doors.push(lane.Door { at, name: name.clone() })
+    true
+}
 
 // The phones
 
-fn Server.say_to(mut s: Server, conn: u64, line: str) needs { lane.C } {
+/// Says a line to one of them, in two pieces.
+@inline(never) fn Server.say(mut s: Server, i: u64, a: [u8], b: [u8]) needs { lane.C } {
+    if a.len() == 0 { s.port.conns[i].say(b, s.now); return }
+    let line = std.bytes.Bytes.with_capacity(a.len() + b.len())
+    lane.add(mut line, a, b, "")
+    s.port.conns[i].say(line, s.now)
+}
+
+/// Says it to all that hear of `what`.
+@inline(never) fn Server.tell(mut s: Server, what: u8, a: [u8], b: [u8]) needs { lane.C } {
+    for i in 0..s.port.conns.len() { if s.port.conns[i].more.has(what) { s.say(i, a, b) } }
+}
+
+/// `VERB ID WORDS` for one connection, if that is still there.
+@inline(never) fn Server.say_to(mut s: Server, conn: u64, verb: u8, id: [u8], words: [u8]) needs { lane.C } {
+    let line = std.bytes.Bytes.new()
+    lane.add(mut line, [verb, ' '], id, " ")
+    lane.put(mut line, words)
     for c in mut s.port.conns { if c.id == conn { c.say(line, s.now) } }
 }
 
+@inline(never) fn Server.refuse(mut s: Server, conn: u64, verb: u8, id: [u8], why: [u8]) needs { lane.C } { s.say_to(conn, verb, id, refusal(why)) }
+
 /// Does what has come in, then says that it is here.
-fn Server.take(mut s: Server) needs { lane.C } {
+@inline(never) fn Server.take(mut s: Server) needs { lane.C } {
     let news = std.mem.take(mut s.port.inbox)
     for n in news {
         for i in 0..s.port.conns.len() {
             if s.port.conns[i].id != n.conn { continue }
             match n.what {
                 .Joined => {
-                    s.port.conns[i].more.looks = true
-                    if s.last_state(EVERY_FULL).is_none() { s.system.warm = true }
+                    s.port.conns[i].more.hears(LOOKS)
+                    if !s.is_young(EVERY_FULL) { s.system.warm = true }
                 },
                 .Line => s.act(i, n.line),
                 .Request => s.serve(i, n.line),
@@ -230,30 +277,35 @@ fn Server.take(mut s: Server) needs { lane.C } {
 }
 
 /// One line from a phone.
-fn Server.act(mut s: Server, i: u64, line: str) needs { lane.C } {
-    if line.starts_with("L ") { s.set_look(line[2..line.len()].trim()) }
-    else if line.starts_with("look ") { s.set_look(line[5..line.len()].trim()) }
-    else if line == "S" || line == "status" {
-        s.port.conns[i].say("L ${s.look}", s.now)
-        if s.app.code() is .Some(v) { s.port.conns[i].say("V $v", s.now) }
+@inline(never) fn Server.act(mut s: Server, i: u64, line: [u8]) needs { lane.C } {
+    let of = lane.rest(line, 2)
+    if lane.begins(line, "L ") { s.set_look(of) }
+    else if lane.begins(line, "look ") { s.set_look(lane.rest(line, 5)) }
+    else if line == b"S" || line == b"status" {
+        s.say(i, "L ", s.look)
+        if s.app.code() is .Some(v) {
+            let n = std.bytes.Bytes.new()
+            lane.put_number(mut n, v)
+            s.say(i, "V ", n)
+        }
         s.greet_game(i)
         s.await_news(i)
     }
-    else if line.starts_with("Q ") { s.ask_rules(i, line[2..line.len()]) }
-    else if line.starts_with("R ") {
-        s.port.conns[i].more.looks = false
+    else if lane.begins(line, "Q ") { s.ask_rules(i, line[2..line.len()]) }
+    else if lane.begins(line, "R ") {
+        s.port.conns[i].more.leaves(LOOKS)
         s.join_rules(i, line[2..line.len()])
     }
-    else if line.starts_with("M ") { s.wish(i, line[2..line.len()]) }
-    else if line == "N" || line == "N 2" {
-        s.port.conns[i].more.looks = false
+    else if lane.begins(line, "M ") { s.wish(i, line[2..line.len()]) }
+    else if line == b"N" || line == b"N 2" {
+        s.port.conns[i].more.leaves(LOOKS)
         // It only waits for news, and a sleeping phone is not woken to say it is there.
         s.port.conns[i].patience = WATCHER
         s.port.conns[i].quiet = s.now + WATCHER
         s.await_news(i)
-        if line == "N 2" { s.port.conns[i].more.notes = true; s.port.conns[i].say("F ${s.notes.told}", s.now) }
+        if line.len() > 1 { s.port.conns[i].more.hears(NEWS); s.say(i, "F ", s.notes.told) }
     }
-    else if line == "P" || line == "ping" { s.port.conns[i].say("P", s.now) }
+    else if line == b"P" || line == b"ping" { s.say(i, "", "P") }
     else { s.system_line(i, line) }
 }
 
@@ -267,58 +319,60 @@ fn Server.on(mut s: Server, fd: i32, what: u32) needs { lane.C } {
 }
 
 /// Does what is due. Gives when something will be next.
-fn Server.tend(mut s: Server) -> i64 needs { lane.C } {
-    let next = lane.NEVER
+@inline(never) fn Server.tend(mut s: Server) -> i64 needs { lane.C } {
     if s.find_at <= s.now {
         s.find_at = lane.NEVER
-        if s.run(["tailscale", "ip", "-4"], .Addressing, 5 * lane.SECOND) == 0 { s.find_at = s.now + 2 * lane.SECOND }
+        if s.run_for("tailscale\0ip\0-4\0", About { job: .Addressing }, 5 * lane.SECOND) == 0 { s.find_at = s.now + 2 * lane.SECOND }
     }
-    next = std.num.min(next, s.find_at)
-    next = std.num.min(next, s.port.tend(s.now))
+    let next = std.num.min(s.find_at, s.port.tend(s.now))
     if !s.port.inbox.is_empty() || !s.port.gone.is_empty() { s.take() }
     next = std.num.min(next, s.tend_rules())
     next = std.num.min(next, s.tend_game())
     next = std.num.min(next, s.tend_notes())
     next = std.num.min(next, s.tend_system())
-    std.num.min(next, s.kids.tend(s.now))
+    next = std.num.min(next, s.kids.tend(s.now))
+    if s.spare && next > s.now { s.spare = false; lane.C.give_back(0); () }
+    next
 }
 
+@inline(never) fn given(env: [u8], name: [u8], usual: [u8]) -> str { lane.value_of(env, name) ?? lane.text(usual) }
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, lane.C } {
+    provide { lane.C } {
         lane.stay_in_memory()
-        let env = [std.text.from_utf8_lossy(e) for e in std.os.environ_bytes()]
-        let home = std.sys.Env.var("HOME") ?? "/home/acephos"
-        let conf = "$home/.config/omarchy/wall.json"
+        let env = lane.surroundings()
+        let home = given(env, "HOME", "/home/acephos")
+        let conf = lane.joined(home, "/.config/omarchy/wall.json", "")
         let look = "ribbons"
-        if lane.slurp(conf) is .Some(words) {
-            if look_at(words) is .Some((from, to)) { if is_look(words[from + 1..to]) { look = words[from + 1..to].clone() } }
-        }
-        let program = std.sys.Env.var("APPORTD_RULES") ?? ""
+        let words = lane.slurp(conf) ?? ""
+        if look_at(words) is .Some((from, to)) { let l: [u8] = words; if is_look(l[from + 1..to]) { look = lane.text(l[from + 1..to]) } }
+        let program = given(env, "APPORTD_RULES", "")
         let pretend = !program.is_empty() && !is_real(program, home, "rules")
-        let games = std.sys.Env.var("APPORTD_GAME") ?? ""
+        if !pretend { program = lane.joined(home, "/.local/bin/rules", "") }
+        let games = given(env, "APPORTD_GAME", "")
         let makes_up = !games.is_empty() && !is_real(games, home, "game")
-        let wall = "127.0.0.1:${std.sys.Env.var("APPORTD_WALL") ?? "7669"}"
-        let .Some(wall_at) = lane.address(wall) else { lane.log("APPORTD_WALL is no port"); return 1 }
+        if !makes_up { games = lane.joined(home, "/.local/bin/game", "") }
+        let .Some(wall_at) = lane.address(lane.joined("127.0.0.1:", given(env, "APPORTD_WALL", "7669"), "")) else { lane.log("APPORTD_WALL is no port"); return 1 }
+        let bind = given(env, "APPORTD_BIND", "")
         let ep = lane.C.epoll(0x80000)
         let s = Server {
             now: lane.us(), ep, look, conf
             port: lane.Port { ep, name: "apportd-server" }
-            kids: lane.Kids { ep, env }
             wall: Wall { at: wall_at, out: std.bytes.Bytes.new() }
-            app: App { path: "$home/.local/share/apportd/apportd" }
+            app: App { path: lane.joined(home, "/.local/share/apportd/apportd", "") }
             system: System {}
-            rules: Rules { program: if pretend { program } else { "$home/.local/bin/rules" }, pretend }
-            game: Game { program: if makes_up { games } else { "$home/.local/bin/game" }, pretend: makes_up }
-            notes: Notes { folder: std.sys.Env.var("APPORTD_GUARD") ?? GUARD }
+            rules: Rules { program, pretend }
+            game: Game { program: games, pretend: makes_up }
+            notes: Notes { folder: given(env, "APPORTD_GUARD", GUARD) }
+            kids: lane.Kids { ep, environ: env }
         }
-        if std.sys.Env.var("APPORTD_BIND") is .Some(bind) {
-            let .Some(at) = lane.address(bind) else { lane.log("APPORTD_BIND is no address"); return 1 }
-            s.port.doors.push(lane.Door { at, name: bind })
+        if !bind.is_empty() {
+            if !s.open_door(bind) { lane.log("APPORTD_BIND is no address"); return 1 }
             s.find_at = lane.NEVER
         }
-        s.port.doors.push(lane.Door { at: lane.Address { port: 0xF41D, ip: 0x0100007F }, name: "127.0.0.1:7668" })
+        s.open_door("127.0.0.1:7668")
         let is = lane.Stat { w: [0; 18] }
-        if lane.C.stat(lane.z("${s.app.path}.apk"), mut is) == 0 { s.read_app(is) }
+        if lane.C.stat(s.app.file(), mut is) == 0 { s.read_app(is) }
         let on = lane.Events { at: [lane.Event {}; 64] }
         while true {
             s.now = lane.us()
@@ -327,12 +381,8 @@ pub fn main() -> u8 {
                 // After everybody has been told: writing takes longer.
                 s.keep = false
                 if lane.slurp(s.conf) is .Some(words) { lane.replace(s.conf, with_look(words, s.look)) }
-                s.now = lane.us()
             }
-            let left = std.num.min(std.num.max(next - s.now, 0), 3600 * lane.SECOND)
-            let n = lane.C.wait(s.ep, mut on, 64, ((left + 999) / 1000).to_i32())
-            s.now = lane.us()
-            for i in 0..std.num.max(n, 0).to_u64() { s.on(on.at[i].fd, on.at[i].what) }
+            for i in 0..lane.sleep(s.ep, next, mut s.now, mut on) { s.on(on.at[i].fd, on.at[i].what) }
         }
         0
     }
