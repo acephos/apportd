@@ -1,101 +1,125 @@
-/// Unit tests for apportd-music (pure Blood, 0 unsafe).
+/// What has to hold, without the network.
 namespace music
 
-test "sha1 and sapisidhash match known vector" {
+test "signs in the way YouTube wants it" {
     provide { Net } {
         assert sha1_hex("abc") == "a9993e364706816aba3e25717850c26c9cd0d89d"
-        let h = sapisid_hash("MY_SAPISID", "https://music.youtube.com", 1700000000)
+        let h = sapisid_hash("MY_SAPISID", 1700000000)
         assert h.starts_with("SAPISIDHASH 1700000000_")
         assert h.len() == 23 + 40
     }
+    assert text_of(cookie("HSID=1; SAPISID=abc/def; SSID=2", "SAPISID") ?? b"") == "abc/def"
+    assert cookie("XSAPISID=abc", "SAPISID") is .None
+    assert clean_cookie("SAPISID=x; HSID=y").contains("SOCS=CAI")
 }
 
-test "dns query encoding and reply decoding" {
-    let q = encode_dns_query(0x1234, "music.youtube.com")
+test "asks for names and reads what comes back" {
+    let query = dns_query(0x1234, "music.youtube.com")
+    let q = query.view_of()
     assert q.len() > 16
-    assert q[0] == 0x12 && q[1] == 0x34
-    assert q[12] == 5
+    assert q[0] == 0x12 && q[1] == 0x34 && q[12] == 5
     let r = std.bytes.Bytes.new()
-    r.push_u16_be(0x1234)
-    r.push_u16_be(0x8180)
-    r.push_u16_be(1); r.push_u16_be(1); r.push_u16_be(0); r.push_u16_be(0)
+    for n in [0x1234u16, 0x8180, 1, 1, 0, 0] { r.push_u16_be(n) }
     r.push_byte(1); r.push_byte('a'); r.push_byte(0)
-    r.push_u16_be(1); r.push_u16_be(1)
-    r.push_u16_be(0xC00C); r.push_u16_be(1); r.push_u16_be(1)
+    for n in [1u16, 1, 0xC00C, 1, 1] { r.push_u16_be(n) }
     r.push_u32_be(300); r.push_u16_be(4)
     r.push_byte(142); r.push_byte(250); r.push_byte(190); r.push_byte(78)
-    let .Some((id, ip, ttl)) = decode_dns_reply(r) else { assert false; return }
+    let .Some((id, ip, ttl)) = dns_answer(r.view_of()) else { assert false; return }
     assert id == 0x1234 && ttl == 300
     assert (ip & 255) == 142 && ((ip >> 8) & 255) == 250 && ((ip >> 24) & 255) == 78
+    for n in 0..r.len() { let part = r.view_of(); dns_answer(part[0..n]) is .Some(_); () } // cut short, it is never read too far
 }
 
-test "url parsing, query params, and player id extraction" {
-    let .Some(u) = parse_url("https://music.youtube.com/youtubei/v1/browse?prettyPrint=false") else { assert false; return }
-    assert u.https && u.host == "music.youtube.com" && u.port == 443 && u.path == "/youtubei/v1/browse?prettyPrint=false"
-
-    let (v1, p1) = extract_yt_share("https://music.youtube.com/watch?v=jvDZEoEdjzo&feature=share")
-    assert v1 == "jvDZEoEdjzo" && p1 == ""
-    let (v2, p2) = extract_yt_share("Check this out https://youtu.be/X4lGoGss6xk?si=abc")
-    assert v2 == "X4lGoGss6xk" && p2 == ""
-    let (v3, p3) = extract_yt_share("https://music.youtube.com/playlist?list=PLabc12345")
-    assert v3 == "" && p3 == "PLabc12345"
-
-    assert sized_art_url("https://lh3.googleusercontent.com/abc=w60-h60-l90-rj", 544) == "https://lh3.googleusercontent.com/abc=w544-h544-l90-rj"
-    assert parse_expiry_url("https://rr1.googlevideo.com/videoplayback?itag=251&expire=1799999999&n=abc") == 1799999999
-
-    assert extract_player_id(r#"https:\/\/www.youtube.com\/s\/player\/e03ac44d\/www-widgetapi.js"#) == "e03ac44d"
+test "addresses and what is in them" {
+    let .Some(u) = read_url("https://music.youtube.com/youtubei/v1/browse?prettyPrint=false") else { assert false; return }
+    assert u.host == "music.youtube.com" && u.port == 443
+    assert shared_song("https://music.youtube.com/watch?v=jvDZEoEdjzo&feature=share") == "jvDZEoEdjzo"
+    assert shared_song("Check this out https://youtu.be/X4lGoGss6xk?si=abc") == "X4lGoGss6xk"
+    assert shared_song("https://music.youtube.com/playlist?list=PLabc12345") == ""
+    assert shared_list("https://music.youtube.com/playlist?list=PLabc12345") == "PLabc12345"
+    assert sized("https://lh3.googleusercontent.com/abc=w60-h60-l90-rj", "544") == "https://lh3.googleusercontent.com/abc=w544-h544-l90-rj"
+    assert expiry("https://rr1.googlevideo.com/videoplayback?itag=251&expire=1799999999&n=abc") == 1799999999
+    assert player_number(r#"https:\/\/www.youtube.com\/s\/player\/e03ac44d\/www-widgetapi.js"#) == "e03ac44d"
     assert url_decode("a%20b+c%3Dd") == "a b c=d"
-    assert url_encode("Blinding Lights & Co") == "Blinding%20Lights%20%26%20Co"
-    assert get_query_param("s=ABC%3D1&sp=sig&url=https%3A%2F%2Fx.y%2Fp%3Fn%3Dold", "sp") == "sig"
-    assert set_query_param("https://x.y/p?n=old&itag=774", "n", "new123") == "https://x.y/p?n=new123&itag=774"
-    assert set_query_param("https://x.y/p?itag=774", "sig", "XYZ") == "https://x.y/p?itag=774&sig=XYZ"
+    let e = std.bytes.Bytes.new()
+    url_encode(mut e, "Blinding Lights & Co")
+    assert line(move e) == "Blinding%20Lights%20%26%20Co"
+    assert param("s=ABC%3D1&sp=sig&url=https%3A%2F%2Fx.y%2Fp%3Fn%3Dold", "sp") == "sig"
+    assert with_param("https://x.y/p?n=old&itag=774", "n", "new123") == "https://x.y/p?n=new123&itag=774"
+    assert with_param("https://x.y/p?itag=774", "sig", "XYZ") == "https://x.y/p?itag=774&sig=XYZ"
 }
 
-test "parse duration, cookie, and clean artist" {
-    assert parse_duration_sec("3:45") == 225
-    assert parse_duration_sec("1:02:05") == 3725
-    assert parse_duration_sec("Song") == 0
-    assert extract_sapisid("HSID=1; SAPISID=abc/def; SSID=2") == "abc/def"
-    assert normalize_cookie("SAPISID=x; HSID=y").contains("SOCS=CAI")
-    let (a, al, d) = clean_artist_sub("Song • Talwiinder • 3.8M views • 3:12")
-    assert a == "Talwiinder" && al == "" && d == 192
+test "how long a song is and who made it" {
+    assert duration("3:45") == 225
+    assert duration("1:02:05") == 3725
+    assert duration("Song") == 0
+    let d = Doc.of("")
+    let t = d.keep("Song • Talwiinder • 3.8M views • 3:12")
+    let b = d.byline(t)
+    assert d.see(b.artist) == b"Talwiinder" && b.album.none() && b.dur == 192
 }
 
-test "parse player response picks best opus and cipher 774" {
-    let sample = r#"{"playabilityStatus":{"status":"OK"},"videoDetails":{"title":"DNA.","author":"Kendrick Lamar","lengthSeconds":"185"},"playerConfig":{"audioConfig":{"loudnessDb":-9.5}},"streamingData":{"adaptiveFormats":[{"itag":140,"mimeType":"audio/mp4; codecs=\"mp4a.40.2\"","bitrate":131000,"contentLength":"3000000","url":"https://rr1.googlevideo.com/videoplayback?itag=140&expire=2000000000"},{"itag":251,"mimeType":"audio/webm; codecs=\"opus\"","bitrate":165000,"contentLength":"3400000","url":"https://rr1.googlevideo.com/videoplayback?itag=251&expire=2000000000"}]}}"#
-    let pr = parse_player(sample, "GfpxPWSH_qg", VISIONOS_UA, "visionos")
-    assert pr.status == "OK" && pr.title == "DNA." && pr.loudness_tenths == -95
-    let .Some(st) = pr.stream else { assert false; return }
-    assert st.itag == 251 && st.mime == "audio/webm" && st.length == 3400000
+test "the best sound a player answer offers" {
+    let d = Doc.of(r#"{"playabilityStatus":{"status":"OK"},"videoDetails":{"title":"DNA.","author":"Kendrick Lamar","lengthSeconds":"185"},"playerConfig":{"audioConfig":{"loudnessDb":-9.5}},"streamingData":{"adaptiveFormats":[{"itag":140,"mimeType":"audio/mp4; codecs=\"mp4a.40.2\"","bitrate":131000,"contentLength":"3000000","url":"https://rr1.googlevideo.com/videoplayback?itag=140&expire=2000000000"},{"itag":251,"mimeType":"audio/webm; codecs=\"opus\"","bitrate":165000,"contentLength":"3400000","url":"https://rr1.googlevideo.com/videoplayback?itag=251&expire=2000000000"}]}}"#)
+    let p = d.player("GfpxPWSH_qg", .Vision, "high")
+    assert p.ok && d.see(p.about.title) == b"DNA."
+    let .Some(st) = p.best else { assert false; return }
+    assert st.itag == 251 && st.mime == "audio/webm" && st.length == 3400000 && st.loud == -95 && st.sp.is_empty()
 
-    let prem = r#"{"playabilityStatus":{"status":"OK"},"streamingData":{"adaptiveFormats":[{"itag":251,"mimeType":"audio/webm; codecs=\"opus\"","bitrate":162000,"contentLength":"2000000","signatureCipher":"s=SIG251&sp=sig&url=https%3A%2F%2Frr1.googlevideo.com%2Fvp%3Fn%3DN251"},{"itag":774,"mimeType":"audio/webm; codecs=\"opus\"","bitrate":295000,"contentLength":"4000000","signatureCipher":"s=SIG774&sp=sig&url=https%3A%2F%2Frr1.googlevideo.com%2Fvp%3Fn%3DN774"}]}}"#
-    let pr2 = parse_player_quality(prem, "jvDZEoEdjzo", WEB_REMIX_UA, "web_remix", "high")
-    let .Some(cs) = pr2.cipher else { assert false; return }
-    assert cs.itag == 774 && cs.sig_val == "SIG774" && cs.n_val == "N774"
-
-    let pr_norm = parse_player_quality(prem, "jvDZEoEdjzo", WEB_REMIX_UA, "web_remix", "normal")
-    let .Some(cs2) = pr_norm.cipher else { assert false; return }
-    assert cs2.itag == 251
+    let locked = r#"{"playabilityStatus":{"status":"OK"},"streamingData":{"adaptiveFormats":[{"itag":251,"mimeType":"audio/webm; codecs=\"opus\"","bitrate":162000,"contentLength":"2000000","signatureCipher":"s=SIG251&sp=sig&url=https%3A%2F%2Frr1.googlevideo.com%2Fvp%3Fn%3DN251"},{"itag":774,"mimeType":"audio/webm; codecs=\"opus\"","bitrate":295000,"contentLength":"4000000","signatureCipher":"s=SIG774&sp=sig&url=https%3A%2F%2Frr1.googlevideo.com%2Fvp%3Fn%3DN774"}]}}"#
+    let d2 = Doc.of(locked)
+    let .Some(best) = d2.player("jvDZEoEdjzo", .Remix, "high").best else { assert false; return }
+    assert best.itag == 774 && best.sig == "SIG774" && best.n == "N774" && best.sp == "sig"
+    let .Some(fair) = d2.player("jvDZEoEdjzo", .Remix, "normal").best else { assert false; return }
+    assert fair.itag == 251
 }
 
-test "parse lrc synced lyrics" {
-    let lrc = "[00:12.50] First line\n[01:05.05] Second line\n"
-    let lines = parse_lrc(lrc)
-    assert lines.len() == 2
-    assert lines[0].at == 12500 && lines[0].text == "First line"
-    assert lines[1].at == 65050 && lines[1].text == "Second line"
+test "words with their times" {
+    let d = Doc.of("")
+    let s = d.keep("[00:12.50] First line\n[01:05.05] Second line\n")
+    let all: Vec<Line> = []
+    d.lrc(s, mut all)
+    assert all.len() == 2
+    assert all[0].at == 12500 && d.see(all[0].text) == b"First line"
+    assert all[1].at == 65050 && d.see(all[1].text) == b"Second line"
 }
 
-test "parse search, suggestions, and library playlists" {
-    let search_json = r#"{"contents":{"tabbedSearchResultsRenderer":{"tabs":[{"tabRenderer":{"content":{"sectionListRenderer":{"contents":[{"itemSectionRenderer":{"contents":[{"musicResponsiveListItemRenderer":{"flexColumns":[{"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"BLOOD.","navigationEndpoint":{"watchEndpoint":{"videoId":"jvDZEoEdjzo"}}}]}}},{"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Song"},{"text":" • "},{"text":"Kendrick Lamar"},{"text":" • "},{"text":"DAMN."},{"text":" • "},{"text":"1:58"}]}}}]}}]}}]}}}}]}}}"#
-    let items = parse_search(search_json)
-    assert items.len() == 1 && items[0].kind == "song" && items[0].id == "jvDZEoEdjzo" && items[0].sub == "Kendrick Lamar" && items[0].dur == 118
+test "a search, suggestions and playlists" {
+    let none: Vec<str> = []
+    let ids: Vec<str> = []
+    let d = Doc.of(r#"{"contents":{"tabbedSearchResultsRenderer":{"tabs":[{"tabRenderer":{"content":{"sectionListRenderer":{"contents":[{"itemSectionRenderer":{"contents":[{"musicResponsiveListItemRenderer":{"flexColumns":[{"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"BLOOD.","navigationEndpoint":{"watchEndpoint":{"videoId":"jvDZEoEdjzo"}}}]}}},{"musicResponsiveListItemFlexColumnRenderer":{"text":{"runs":[{"text":"Song"},{"text":" • "},{"text":"Kendrick Lamar"},{"text":" • "},{"text":"DAMN."},{"text":" • "},{"text":"1:58"}]}}}]}}]}}]}}}}]}}}"#)
+    let out = std.bytes.Bytes.new()
+    d.search(mut out, "blood", "all", none, mut ids)
+    let l = line(move out)
+    assert ids == ["jvDZEoEdjzo"]
+    assert l.contains("\"title\":\"BLOOD.\"") && l.contains("\"dur\":118") && l.contains("Kendrick Lamar")
 
-    let sug_json = r#"{"contents":[{"searchSuggestionsSectionRenderer":{"contents":[{"searchSuggestionRenderer":{"suggestion":{"runs":[{"text":"the weeknd"},{"text":" starboy"}]}}}]}}]}"#
-    let sugs = parse_suggestions(sug_json)
-    assert sugs.len() == 1 && sugs[0] == "the weeknd starboy"
+    let d2 = Doc.of(r#"{"contents":[{"searchSuggestionsSectionRenderer":{"contents":[{"searchSuggestionRenderer":{"suggestion":{"runs":[{"text":"the weeknd"},{"text":" starboy"}]}}}]}}]}"#)
+    let out2 = std.bytes.Bytes.new()
+    d2.suggestions(mut out2)
+    assert line(move out2).contains("\"the weeknd starboy\"")
 
-    let pl_json = r#"{"contents":{"twoRow":[{"musicTwoRowItemRenderer":{"title":{"runs":[{"text":"Late Drive"}]},"subtitle":{"runs":[{"text":"Playlist • 24 songs"}]},"navigationEndpoint":{"browseEndpoint":{"browseId":"VLPL12345"}}}}]}}"#
-    let pls = parse_library_playlists(pl_json)
-    assert pls.len() == 2 && pls[0].id == "VLLM" && pls[1].id == "VLPL12345"
+    let d3 = Doc.of(r#"{"contents":{"twoRow":[{"musicTwoRowItemRenderer":{"title":{"runs":[{"text":"Late Drive"}]},"subtitle":{"runs":[{"text":"Playlist • 24 songs"}]},"navigationEndpoint":{"browseEndpoint":{"browseId":"VLPL12345"}}}}]}}"#)
+    let out3 = std.bytes.Bytes.new()
+    d3.playlists(mut out3)
+    let l3 = line(move out3)
+    assert l3.starts_with("L [") && l3.contains("\"VLLM\"") && l3.contains("\"VLPL12345\"")
+}
+
+test "a song keeps its texts apart" {
+    let t = Track.new("jvDZEoEdjzo", "jvDZEoEdjzo", "", "", "", "", 0, false)
+    t.fill("BLOOD.", "Kendrick Lamar", "DAMN.", "https://x/y", 118)
+    assert t.part(ID) == b"jvDZEoEdjzo" && t.part(TITLE) == b"BLOOD." && t.part(ARTIST) == b"Kendrick Lamar" && t.part(ALBUM) == b"DAMN." && t.part(COVER) == b"https://x/y" && t.part(SET) == b"" && t.dur == 118
+    t.fill("Other", "Nobody", "None", "z", 5)
+    assert t.part(TITLE) == b"BLOOD." && t.part(ARTIST) == b"Kendrick Lamar" && t.dur == 118
+}
+
+test "json is read as strictly as it is written" {
+    for bad in ["", "{", "[1,]", "{\"a\":01}", "\"\\x\"", "[1 2]", "nul", "{\"a\" 1}", "\"a"] { assert !Doc.of(bad).good() }
+    let d = Doc.of(r#"{"a":{"b":[1,{"c":"d\u00e9\n"}]},"t":true,"a2":-12.5}"#)
+    assert d.good() && d.is_true(d.get(1, "t")) && d.own(d.at(1, "a.b")) == ""
+    let l = d.at(1, "a.b")
+    let two = d.next(l, d.first(l))
+    assert d.own(d.get(two, "c")) == "dé\n"
+    assert d.next(l, two) == 0
 }

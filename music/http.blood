@@ -1,657 +1,421 @@
-/// Non-blocking HTTP/1.1 + Keep-Alive TLS client running inside the single epoll loop.
-/// Supports GET/POST, custom headers, gzip (via libdeflate), chunked transfer encoding,
-/// keep-alive connection pooling, and streaming responses for the audio range proxy.
+/// A web client inside the server's one loop: HTTP/1.1 over TLS or without, gzip, chunks, redirects, and lines that are
+/// kept for the next request. `J` says what a request is for, and comes back with its answer.
 namespace music
 
-@derive(Copy, Eq) pub enum ReqState {
-    DnsWait
-    TcpConnect
-    TlsHandshake
-    Writing
-    ReadingHead
-    ReadingBody
-    Done
-    Failed
+@derive(Copy, Eq) pub enum Step { Name, Connect, Shake, Write, Head, Body, Done, Failed }
+/// Where we are in a body that comes in chunks.
+@derive(Copy, Eq) enum Chunk { Size, Data, Gap, Tail }
+
+const MOST: u64 = 12582912 // bytes in one answer
+const IDLE: i64 = 45000000 // how long a line is kept
+
+struct Url { tls: bool, host: str, port: u16, path: u64 }
+
+/// `http://host[:port]/path`; `path` is where that begins.
+fn read_url(b: [u8]) -> Option<Url> {
+    let tls = starts(b, "https://")
+    if !tls && !starts(b, "http://") { return .None }
+    let from: u64 = if tls { 8 } else { 7 }
+    let path = std.bytes.find_byte(b, from, b.len(), '/')
+    let colon = std.bytes.find_byte(b, from, path, ':')
+    let port = if colon == path { if tls { 443 } else { 80 } } else { whole(b[colon + 1..path]) }
+    if path == from || port < 1 || port > 65535 { return .None }
+    .Some(Url { tls, host: text_of(b[from..colon]), port: port.to_u16(), path })
 }
 
-pub struct ParsedUrl {
-    https: bool
-    host: str
-    port: u16
-    path: str
-}
+struct Idle { host: str, port: u16, tls: bool, fd: i32, ssl: u64, since: i64 }
 
-/// Parses `http://host[:port]/path` or `https://host[:port]/path`.
-pub fn parse_url(url: str) -> Option<ParsedUrl> {
-    let (https, rest) = if url.starts_with("https://") { (true, url[8..url.len()].clone()) }
-        else if url.starts_with("http://") { (false, url[7..url.len()].clone()) }
-        else { return .None }
-    let slash = try { rest.find("/")? } catch { NotFound {} => rest.len() }
-    let auth = rest[0..slash].clone()
-    let path = if slash < rest.len() { rest[slash..rest.len()].clone() } else { "/".clone() }
-    if auth.is_empty() { return .None }
-    if lane.split(auth, ":") is .Some((h, p)) {
-        let .Some(port) = lane.number(p) else { return .None }
-        if port == 0 || port > 65535 { return .None }
-        return .Some(ParsedUrl { https, host: h, port: port.to_u16(), path })
-    }
-    .Some(ParsedUrl { https, host: auth, port: if https { 443 } else { 80 }, path })
-}
-
-struct Pooled {
-    host: str
-    port: u16
-    https: bool
-    fd: i32
-    ssl: u64
-    idle_since: i64
-}
-
-pub struct HttpEvent {
+pub struct Req<J> {
     id: u64
-    kind: u8 // 1 = Done, 2 = Failed, 3 = Chunk (for streaming), 4 = Headers (for streaming)
-    status: i32 = 0
-    content_length: i64 = -1
-    content_type: str = ""
-    location: str = ""
-    body: Vec<u8> = []
-    err: str = ""
-}
-
-const MAX_HTTP_BODY: u64 = 12582912 // 12 MiB
-
-pub struct HttpReq {
-    id: u64
-    method: str
-    url: ParsedUrl
-    headers: Vec<(str, str)>
-    req_body: Vec<u8>
-    streaming: bool = false
-    follow_redirects: u8 = 3
-    timeout_at: i64
-
-    state: ReqState = .DnsWait
+    job: J
+    stream: bool // its body goes on as it comes, in pieces
+    url: Url
+    out: std.bytes.Bytes
+    sent: u64 = 0
+    heads: u64 = 0 // `out[heads..body]` is what stands between the Host line and the end of the headers
+    body_at: u64 = 0
+    until: i64
+    hops: u8 = 3
+    step: Step = .Name
     fd: i32 = -1
     ssl: u64 = 0
     watched: u32 = 0
-    reused: bool = false
-    write_buf: Vec<u8> = []
-    write_pos: u64 = 0
-
-    raw: std.bytes.Bytes
-    status: i32 = 0
-    content_length: i64 = -1
+    kept: bool = false // over a line that was used before
+    got: std.bytes.Bytes // the head, or what comes in
+    read: u64 = 0
+    status: i64 = 0
+    left: i64 = -1 // of the body, when it says how long it is
     chunked: bool = false
-    gzipped: bool = false
-    keep_alive: bool = true
-    content_type: str = ""
-    location: str = ""
-
-    // Chunked decoder state
-    chunk_rem: i64 = -1 // -1 = waiting for chunk size line, >= 0 = bytes remaining in current chunk
-    chunk_crlf: bool = false // expecting trailing \r\n after chunk data
-    decoded: std.bytes.Bytes
-    body_read: u64 = 0
-    max_body: u64 = MAX_HTTP_BODY
-    err: str = ""
+    gzip: bool = false
+    keep: bool = true
+    to: str = "" // where it sends us
+    chunk: Chunk = .Size
+    size: u64 = 0
+    digits: u64 = 0
 }
 
-pub struct HttpPool {
+pub struct Answer<J> { id: u64, job: J, ok: bool, status: i64, body: std.bytes.Bytes }
+
+pub struct Web<J> {
     ep: i32
-    ctx: u64
-    dec: u64
+    ctx: u64 = 0
+    roots: bool = false // whether all roots were read
     dns: Dns
-    next_id: u64 = 1
-    reqs: Vec<HttpReq> = []
-    pool: Vec<Pooled> = []
-    events: Vec<HttpEvent> = []
-    room: Vec<u8> = std.Vec.zeroed_u8(65536)
+    last: u64 = 0
+    reqs: Vec<Req<J>> = []
+    idle: Vec<Idle> = []
+}
+pub fn Web.new<J>(ep: i32) -> Web<J> { Web { ep, dns: Dns { ep } } }
+
+/// Asks for something, `head` being whole header lines. Its number, or 0 when the address is none.
+pub fn Web.ask<J>(mut w: Web<J>, post: bool, url: [u8], head: [u8], body: [u8], stream: bool, limit: i64, now: i64, move job: J) -> u64 needs { lane.C, Net } {
+    let .Some(u) = read_url(url) else { return 0 }
+    w.last += 1
+    let r = Req { id: w.last, job, stream, until: now + limit, got: std.bytes.Bytes.new(), out: request(post, u, url, head, body), url: u }
+    r.body_at = r.out.len() - body.len()
+    w.begin(mut r, now)
+    w.reqs.push(r)
+    w.last
+}
+fn request(post: bool, u: Url, url: [u8], head: [u8], body: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(url.len() + head.len() + body.len() + 160)
+    out.push_str(if post { "POST " } else { "GET " })
+    if u.path == url.len() { out.push_byte('/') } else { out.push_bytes(url[u.path..url.len()]) }
+    add(mut out, [" HTTP/1.1\r\nHost: ", u.host])
+    if u.port != (if u.tls { 443 } else { 80 }) { put_num(mut out, ":", u.port.to_i64()) }
+    out.push_str("\r\n")
+    out.push_bytes(head)
+    out.push_str("Connection: keep-alive\r\n")
+    if post { put_num(mut out, "Content-Length: ", body.len().to_i64()); out.push_str("\r\n") }
+    out.push_str("\r\n")
+    out.push_bytes(body)
+    out
 }
 
-pub fn HttpPool.new(ep: i32) -> HttpPool needs { Net } {
-    HttpPool { ep, ctx: new_tls_ctx(), dec: Net.gz_new(), dns: Dns { ep, server: lane.Address {} } }
-}
-
-/// Starts an async HTTP/HTTPS request; returns its id (0 if URL invalid).
-pub fn HttpPool.start(
-    mut p: HttpPool,
-    method: str,
-    url_str: str,
-    headers: Vec<(str, str)>,
-    body: Vec<u8>,
-    streaming: bool,
-    timeout_us: i64,
-    now: i64,
-) -> u64 needs { lane.C, Net } {
-    let .Some(u) = parse_url(url_str) else { return 0 }
-    let id = p.next_id
-    p.next_id += 1
-    let r = HttpReq {
-        id, method: method.clone(), url: u, headers: headers.clone(), req_body: body.clone(), streaming,
-        timeout_at: now + timeout_us,
-        raw: std.bytes.Bytes.new(),
-        decoded: std.bytes.Bytes.new(),
-    }
-    p.build_request(mut r)
-    p.begin_req(mut r, now)
-    p.reqs.push(r)
-    id
-}
-
-/// Cancels an in-flight request cleanly.
-pub fn HttpPool.cancel(mut p: HttpPool, id: u64) needs { lane.C, Net } {
-    let i: u64 = 0
-    while i < p.reqs.len() {
-        if p.reqs[i].id == id {
-            let r = p.reqs.remove(i) catch { _ => return }
-            close_conn(p.ep, r.fd, r.ssl)
-            return
-        }
-        i += 1
+/// Stops caring about a request.
+pub fn Web.cancel<J>(mut w: Web<J>, id: u64) needs { lane.C, Net } {
+    for i in 0..w.reqs.len() {
+        if w.reqs[i].id != id { continue }
+        hang_up(w.ep, w.reqs[i].fd, w.reqs[i].ssl)
+        let _ = try w.reqs.remove(i)
+        return
     }
 }
 
-fn close_conn(ep: i32, fd: i32, ssl: u64) needs { lane.C, Net } {
+fn hang_up(ep: i32, fd: i32, ssl: u64) needs { lane.C, Net } {
     if ssl != 0 { Net.ssl_shutdown(ssl); Net.ssl_free(ssl) }
     if fd >= 0 { lane.C.watch(ep, 2, fd, lane.Event {}); lane.C.close(fd); () }
 }
+fn Web.drop_idle<J>(mut w: Web<J>, i: u64) needs { lane.C, Net } { hang_up(w.ep, w.idle[i].fd, w.idle[i].ssl); let _ = try w.idle.remove(i) }
 
-fn HttpPool.build_request(p: HttpPool, mut r: HttpReq) {
-    let out = std.bytes.Bytes.with_capacity(512 + r.req_body.len())
-    out.push_str("${r.method} ${r.url.path} HTTP/1.1\r\n")
-    if (r.url.https && r.url.port != 443) || (!r.url.https && r.url.port != 80) {
-        out.push_str("Host: ${r.url.host}:${r.url.port}\r\n")
-    } else {
-        out.push_str("Host: ${r.url.host}\r\n")
-    }
-    let has_conn = false
-    for h in r.headers {
-        let lk = std.text.ascii_lower_str(h.0)
-        if lk == "connection" { has_conn = true }
-        out.push_str("${h.0}: ${h.1}\r\n")
-    }
-    if !has_conn { out.push_str("Connection: keep-alive\r\n") }
-    if !r.req_body.is_empty() || r.method == "POST" {
-        out.push_str("Content-Length: ${r.req_body.len()}\r\n")
-    }
-    out.push_str("\r\n")
-    if !r.req_body.is_empty() { out.push_bytes(r.req_body) }
-    r.write_buf = std.bytes.Bytes.into_vec(move out)
-    r.write_pos = 0
-}
-
-fn HttpPool.take_pooled(mut p: HttpPool, host: str, port: u16, https: bool, now: i64) -> Option<Pooled> needs { lane.C, Net } {
-    let i: u64 = 0
-    while i < p.pool.len() {
-        if now - p.pool[i].idle_since > 45 * lane.SECOND {
-            let old = p.pool.remove(i) catch { _ => break }
-            close_conn(p.ep, old.fd, old.ssl)
-            continue
-        }
-        if p.pool[i].host == host && p.pool[i].port == port && p.pool[i].https == https {
-            let got = p.pool.remove(i) catch { _ => return .None }
-            return .Some(got)
-        }
-        i += 1
-    }
-    .None
-}
-
-fn HttpPool.return_pooled(mut p: HttpPool, host: str, port: u16, https: bool, fd: i32, ssl: u64, now: i64) needs { lane.C, Net } {
-    if fd < 0 { return }
-    if p.pool.len() >= 16 {
-        let old = p.pool.remove(0) catch { _ => { close_conn(p.ep, fd, ssl); return } }
-        close_conn(p.ep, old.fd, old.ssl)
-    }
-    lane.C.watch(p.ep, 3, fd, lane.Event { what: lane.IN, fd })
-    p.pool.push(Pooled { host: host.clone(), port, https, fd, ssl, idle_since: now })
-}
-
-fn HttpPool.begin_req(mut p: HttpPool, mut r: HttpReq, now: i64) needs { lane.C, Net } {
-    // Reuse warm keep-alive socket if available!
-    if p.take_pooled(r.url.host, r.url.port, r.url.https, now) is .Some(c) {
-        r.fd = c.fd
-        r.ssl = c.ssl
-        r.reused = true
-        r.state = .Writing
-        r.watched = 0
-        p.watch_req(mut r, lane.OUT | lane.IN)
-        p.step_req(mut r, now)
+fn Web.begin<J>(mut w: Web<J>, mut r: Req<J>, now: i64) needs { lane.C, Net } {
+    for i in 0..w.idle.len() {
+        if w.idle[i].tls != r.url.tls || w.idle[i].port != r.url.port || w.idle[i].host != r.url.host || now - w.idle[i].since > IDLE { continue }
+        r.fd = w.idle[i].fd
+        r.ssl = w.idle[i].ssl
+        r.kept = true
+        r.watched = lane.IN
+        r.step = .Write
+        let _ = try w.idle.remove(i)
+        w.go_on(mut r, now)
         return
     }
-    if p.dns.lookup(r.url.host, now) is .Some(ip) {
-        p.dial_req(mut r, ip, now)
-    } else {
-        r.state = .DnsWait
-        p.dns.resolve(r.url.host, now)
-    }
+    w.dial(mut r, now)
 }
 
-fn HttpPool.dial_req(mut p: HttpPool, mut r: HttpReq, ip: u32, now: i64) needs { lane.C, Net } {
-    let fd = lane.C.socket(2, lane.APART | 1, 0)
-    if fd < 0 { r.state = .Failed; r.err = "socket failed"; return }
-    lane.yes(fd, 6, 1) // TCP_NODELAY
-    let at = lane.Address { port: net_port(r.url.port), ip }
-    let rc = lane.C.connect(fd, at, 16)
-    r.fd = fd
-    r.reused = false
-    r.watched = 0
-    if rc == 0 {
-        p.on_tcp_connected(mut r, now)
-    } else {
-        r.state = .TcpConnect
-        lane.C.watch(p.ep, 1, fd, lane.Event { what: lane.OUT | lane.IN, fd })
-        r.watched = lane.OUT | lane.IN
-    }
+/// Makes a new line, once the address is known.
+fn Web.dial<J>(mut w: Web<J>, mut r: Req<J>, now: i64) needs { lane.C, Net } {
+    r.step = .Name
+    let .Some(ip) = w.dns.lookup(r.url.host, now) else { w.dns.ask(r.url.host, now); return }
+    r.fd = lane.C.socket(2, lane.APART | 1, 0)
+    if r.fd < 0 { r.step = .Failed; return }
+    lane.yes(r.fd, 6, 1) // TCP_NODELAY
+    r.step = .Connect
+    lane.C.connect(r.fd, lane.Address { port: net_port(r.url.port), ip }, 16)
+    lane.C.watch(w.ep, 1, r.fd, lane.Event { what: lane.OUT | lane.IN, fd: r.fd })
+    r.watched = lane.OUT | lane.IN
 }
 
-fn HttpPool.on_tcp_connected(mut p: HttpPool, mut r: HttpReq, now: i64) needs { lane.C, Net } {
-    if !r.url.https {
-        r.state = .Writing
-        p.watch_req(mut r, lane.OUT | lane.IN)
-        p.step_req(mut r, now)
-        return
+fn Web.go_on<J>(mut w: Web<J>, mut r: Req<J>, now: i64) needs { lane.C, Net } {
+    if w.ctx == 0 && r.url.tls { w.ctx = new_tls() }
+    let shaking = r.step == .Connect || r.step == .Shake
+    let again = r.work(w.ep, w.ctx)
+    if shaking && r.step == .Failed && r.ssl != 0 && !w.roots {
+        // Where roots have no hashes, all of them are read, once.
+        w.roots = true
+        Net.ctx_roots(w.ctx)
+        again = true
     }
-    let ssl = Net.ssl_new(p.ctx)
-    if ssl == 0 {
-        close_conn(p.ep, r.fd, 0); r.fd = -1; r.state = .Failed; r.err = "SSL_new failed"; return
-    }
-    Net.ssl_set_fd(ssl, r.fd)
-    let hz = lane.z(r.url.host)
-    Net.ssl_sni(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, 0, hz)
-    Net.ssl_set_host(ssl, hz)
-    r.ssl = ssl
-    r.state = .TlsHandshake
-    p.step_req(mut r, now)
-}
-
-fn HttpPool.watch_req(p: HttpPool, mut r: HttpReq, want: u32) needs { lane.C } {
-    if r.fd < 0 || want == r.watched { return }
-    let op = if r.watched == 0 { 1 } else { 3 }
-    lane.C.watch(p.ep, op, r.fd, lane.Event { what: want, fd: r.fd })
-    r.watched = want
-}
-
-/// Retries a request on a fresh socket if a pooled keep-alive connection was closed by the server.
-fn HttpPool.retry_fresh(mut p: HttpPool, mut r: HttpReq, now: i64) -> bool needs { lane.C, Net } {
-    if !r.reused { return false }
-    close_conn(p.ep, r.fd, r.ssl)
+    if !again { return }
+    // The other side had closed the line that was kept: once more, over a new one.
+    hang_up(w.ep, r.fd, r.ssl)
     r.fd = -1
     r.ssl = 0
-    r.reused = false
+    r.kept = false
     r.watched = 0
-    r.write_pos = 0
-    r.raw.clear()
-    r.decoded.clear()
-    r.body_read = 0
-    if p.dns.lookup(r.url.host, now) is .Some(ip) {
-        p.dial_req(mut r, ip, now)
-    } else {
-        r.state = .DnsWait
-        p.dns.resolve(r.url.host, now)
-    }
-    true
+    r.sent = 0
+    r.got.clear()
+    w.dial(mut r, now)
 }
 
-fn HttpPool.step_req(mut p: HttpPool, mut r: HttpReq, now: i64) needs { lane.C, Net } {
-    while true {
-        match r.state {
-            .TcpConnect => {
-                let err = lane.Int {}
-                let len = lane.Int { v: 4 }
-                lane.C.get(r.fd, 1, 4, mut err, mut len) // SOL_SOCKET, SO_ERROR
-                if err.v != 0 {
-                    close_conn(p.ep, r.fd, 0); r.fd = -1; r.state = .Failed; r.err = "connect failed (${err.v})"; return
-                }
-                p.on_tcp_connected(mut r, now)
-                return
-            },
-            .TlsHandshake => {
-                let rc = Net.ssl_connect(r.ssl)
-                if rc == 1 {
-                    r.state = .Writing
-                    continue
-                }
-                let e = Net.ssl_err(r.ssl, rc)
-                if e == SSL_WANT_READ { p.watch_req(mut r, lane.IN); return }
-                if e == SSL_WANT_WRITE { p.watch_req(mut r, lane.OUT); return }
-                close_conn(p.ep, r.fd, r.ssl); r.fd = -1; r.ssl = 0; r.state = .Failed; r.err = "TLS handshake failed ($e)"; return
-            },
-            .Writing => {
-                while r.write_pos < r.write_buf.len() {
-                    let rem = r.write_buf[r.write_pos..r.write_buf.len()]
-                    let chunk = std.num.min(rem.len(), 32768)
-                    let n: i64 = if r.ssl != 0 {
-                        let rc = Net.ssl_write(r.ssl, rem[0..chunk], chunk.to_i32())
-                        if rc > 0 { rc.to_i64() } else {
-                            let e = Net.ssl_err(r.ssl, rc)
-                            if e == SSL_WANT_READ { p.watch_req(mut r, lane.IN); return }
-                            if e == SSL_WANT_WRITE { p.watch_req(mut r, lane.OUT); return }
-                            -1
-                        }
-                    } else {
-                        lane.push(r.fd, rem[0..chunk])
-                    }
-                    if n == 0 { p.watch_req(mut r, lane.OUT); return }
-                    if n < 0 {
-                        if p.retry_fresh(mut r, now) { return }
-                        close_conn(p.ep, r.fd, r.ssl); r.fd = -1; r.ssl = 0; r.state = .Failed; r.err = "write failed"; return
-                    }
-                    r.write_pos += n.to_u64()
-                }
-                r.state = .ReadingHead
-                p.watch_req(mut r, lane.IN)
-                continue
-            },
-            .ReadingHead | .ReadingBody => {
-                let room = std.mem.take(mut p.room)
-                let eof = false
-                let want_out = false
-                while true {
-                    let rlen = room.len().to_i32()
-                    let n: i64 = if r.ssl != 0 {
-                        let rc = Net.ssl_read(r.ssl, mut room, rlen)
-                        if rc > 0 { rc.to_i64() } else {
-                            let e = Net.ssl_err(r.ssl, rc)
-                            if e == SSL_WANT_READ { 0 }
-                            else if e == SSL_WANT_WRITE { want_out = true; 0 }
-                            else if e == SSL_ZERO_RETURN { eof = true; 0 }
-                            else { -1 }
-                        }
-                    } else {
-                        try {
-                            let got = lane.C.recv(r.fd, mut room, lane.AT_ONCE)?
-                            if got == 0 { eof = true }
-                            got
-                        } catch {
-                            std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { 0 } else { -1 }
-                        }
-                    }
-                    if n > 0 {
-                        r.raw.push_bytes(room[0..n.to_u64()])
-                        if r.state == .ReadingHead {
-                            p.try_parse_head(mut r)
-                            if r.state == .Failed { break }
-                        }
-                        if r.state == .ReadingBody {
-                            p.consume_body(mut r, false)
-                            if r.state == .Done || r.state == .Failed { break }
-                        }
-                        continue
-                    }
-                    if n < 0 {
-                        if r.state == .ReadingHead && r.raw.is_empty() && p.retry_fresh(mut r, now) { p.room = room; return }
-                        r.state = .Failed; r.err = "read error"
-                    }
-                    break
-                }
-                p.room = room
-                if eof {
-                    if r.state == .ReadingHead && r.raw.is_empty() && p.retry_fresh(mut r, now) { return }
-                    if r.state == .ReadingBody && !r.chunked && r.content_length < 0 {
-                        r.keep_alive = false
-                        r.state = .Done
-                    } else if r.state != .Done {
-                        r.state = .Failed; r.err = "unexpected EOF"
-                    }
-                }
-                if r.state == .ReadingHead || r.state == .ReadingBody {
-                    p.watch_req(mut r, if want_out { lane.OUT } else { lane.IN })
-                }
-                return
-            },
-            _ => return,
+fn Req.wait<J>(mut r: Req<J>, ep: i32, what: u32) needs { lane.C } {
+    if what == r.watched { return }
+    r.watched = what
+    lane.C.watch(ep, 3, r.fd, lane.Event { what, fd: r.fd })
+    ()
+}
+/// What a call into OpenSSL that did nothing waits for: 0 when there is something else wrong.
+fn waits_for(ssl: u64, rc: i32) -> u32 needs { Net } { let e = Net.ssl_err(ssl, rc); if e == 2 { lane.IN } else if e == 3 { lane.OUT } else if e == 6 { lane.GONE } else { 0 } }
+
+/// Goes as far as it can now. True when it needs a new line.
+fn Req.work<J>(mut r: Req<J>, ep: i32, ctx: u64) -> bool needs { lane.C, Net } {
+    if r.step == .Connect {
+        let err = lane.Int {}
+        let len = lane.Int { v: 4 }
+        lane.C.get(r.fd, 1, 4, mut err, mut len) // SO_ERROR
+        if err.v != 0 { r.step = .Failed; return false }
+        r.step = .Write
+        if r.url.tls {
+            r.ssl = Net.ssl_new(ctx)
+            if r.ssl == 0 { r.step = .Failed; return false }
+            let host = lane.z(r.url.host)
+            Net.ssl_set_fd(r.ssl, r.fd)
+            Net.ssl_sni(r.ssl, 55, 0, host)
+            Net.ssl_host(r.ssl, host)
+            r.step = .Shake
         }
     }
-}
-
-fn find_head_end(b: [u8]) -> Option<u64> {
-    if b.len() < 4 { return .None }
-    let i: u64 = 0
-    while i + 3 < b.len() {
-        if b[i] == '\r' && b[i + 1] == '\n' && b[i + 2] == '\r' && b[i + 3] == '\n' { return .Some(i) }
-        i += 1
-    }
-    .None
-}
-
-fn HttpPool.try_parse_head(mut p: HttpPool, mut r: HttpReq) {
-    let .Some(end) = find_head_end(r.raw) else {
-        if r.raw.len() > 65536 { r.state = .Failed; r.err = "headers too large" }
-        return
-    }
-    let head_str = std.text.from_utf8_lossy(r.raw.view_of()[0..end])
-    lane.consume(mut r.raw, end + 4)
-    let lines = head_str.split("\r\n")
-    if lines.is_empty() { r.state = .Failed; r.err = "empty response"; return }
-    let parts = lines[0].split(" ")
-    if parts.len() < 2 { r.state = .Failed; r.err = "bad status line"; return }
-    r.status = (lane.number(parts[1]) ?? 0).to_i32()
-    r.content_length = -1
-    r.chunked = false
-    r.gzipped = false
-    r.keep_alive = !parts[0].ends_with("1.0")
-    for i in 1..lines.len() {
-        if lane.split(lines[i], ":") is .Some((k, v)) {
-            let lk = std.text.ascii_lower_str(k.trim())
-            let tv = v.trim()
-            let lv = std.text.ascii_lower_str(tv)
-            if lk == "content-length" { if lane.number(tv) is .Some(n) { r.content_length = n.to_i64() } }
-            else if lk == "transfer-encoding" && lv.contains("chunked") { r.chunked = true }
-            else if lk == "content-encoding" && lv.contains("gzip") { r.gzipped = true }
-            else if lk == "connection" { if lv.contains("close") { r.keep_alive = false } else if lv.contains("keep-alive") { r.keep_alive = true } }
-            else if lk == "content-type" { r.content_type = tv.clone() }
-            else if lk == "location" { r.location = tv.clone() }
+    if r.step == .Shake {
+        let rc = Net.ssl_connect(r.ssl)
+        if rc != 1 {
+            let what = waits_for(r.ssl, rc) & (lane.IN | lane.OUT)
+            if what == 0 { r.step = .Failed } else { r.wait(ep, what) }
+            return false
         }
+        r.step = .Write
     }
-    r.state = .ReadingBody
-    if r.streaming && (r.status < 300 || r.status >= 400 || r.location.is_empty()) {
-        p.events.push(HttpEvent {
-            id: r.id, kind: 4, status: r.status, content_length: r.content_length,
-            content_type: r.content_type.clone(), location: r.location.clone(),
-        })
+    while r.step == .Write {
+        let some = r.out.view_range(r.sent, std.num.min(r.out.len(), r.sent + 32768))
+        let n: i64 = 0
+        let what = lane.OUT
+        if r.ssl != 0 {
+            n = Net.ssl_write(r.ssl, some, some.len().to_i32()).to_i64()
+            if n <= 0 { what = waits_for(r.ssl, n.to_i32()) & (lane.IN | lane.OUT); n = if what == 0 { -1 } else { 0 } }
+        } else { n = lane.push(r.fd, some) }
+        if n < 0 { if !r.kept { r.step = .Failed }; return r.kept }
+        if n == 0 { r.wait(ep, what); return false }
+        r.sent += n.to_u64()
+        if r.sent == r.out.len() { r.step = .Head }
     }
-    if r.method == "HEAD" || r.status == 204 || r.status == 304 || r.content_length == 0 {
-        r.state = .Done
-    }
-}
-
-fn parse_hex(s: str) -> Option<u64> {
-    let t = s.trim()
-    let semi = try { t.find(";")? } catch { NotFound {} => t.len() }
-    let b: [u8] = t[0..semi].trim()
-    if b.is_empty() || b.len() > 16 { return .None }
-    let v: u64 = 0
-    for i in 0..b.len() {
-        let c = b[i]
-        let d: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() }
-            else if c >= 'a' && c <= 'f' { (c - 'a' + 10).to_u64() }
-            else if c >= 'A' && c <= 'F' { (c - 'A' + 10).to_u64() }
-            else { return .None }
-        v = (v << 4) | d
-    }
-    .Some(v)
-}
-
-fn HttpPool.consume_body(mut p: HttpPool, mut r: HttpReq, eof: bool) {
-    let emit_chunk = r.streaming && !r.gzipped && (r.status < 300 || r.status >= 400 || r.location.is_empty())
-    if !r.chunked {
-        let take = if r.content_length >= 0 {
-            let need = r.content_length.to_u64() - r.body_read
-            std.num.min(r.raw.len(), need)
+    let room: [u8; 16384] = [0; 16384] // as much as one piece of TLS holds
+    while r.step == .Head || r.step == .Body {
+        let n: i64 = 0
+        let what = lane.IN
+        if r.ssl != 0 {
+            n = Net.ssl_read(r.ssl, mut room, 16384).to_i64()
+            if n <= 0 { what = waits_for(r.ssl, n.to_i32()); n = if what == 0 { -1 } else { 0 } }
         } else {
-            r.raw.len()
+            n = try { lane.C.recv(r.fd, mut room, lane.AT_ONCE)? } catch { std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { -2 } else { -1 } }
+            if n == 0 { what = lane.GONE } else if n == -2 { n = 0 }
         }
-        if take > 0 {
-            if emit_chunk {
-                let piece = r.raw.view_of()[0..take].to_vec()
-                p.events.push(HttpEvent { id: r.id, kind: 3, status: r.status, body: piece })
-            } else {
-                r.decoded.push_bytes(r.raw.view_of()[0..take])
-            }
-            lane.consume(mut r.raw, take)
-            r.body_read += take
-            if !r.streaming && r.body_read > r.max_body { r.state = .Failed; r.err = "body too large"; return }
-        }
-        if r.content_length >= 0 && r.body_read >= r.content_length.to_u64() { r.state = .Done }
-        return
+        if n > 0 { r.take(room[0..n.to_u64()]); continue }
+        if n == 0 && what != lane.GONE { r.wait(ep, what); return false }
+        // The other side has closed, or something broke.
+        if r.step == .Head && r.got.is_empty() && r.kept { return true }
+        r.keep = false
+        r.step = if n == 0 && r.step == .Body && (if r.chunked { r.chunk == .Tail } else { r.left < 0 }) { .Done } else { .Failed }
     }
-    // Chunked transfer encoding
-    while true {
-        if r.chunk_crlf {
-            if r.raw.len() < 2 { return }
-            lane.consume(mut r.raw, 2)
-            r.chunk_crlf = false
-        }
-        if r.chunk_rem < 0 {
-            let at: u64 = 0
-            let .Some(line) = lane.next_line(r.raw, mut at) else { return }
-            let s = std.text.from_utf8_lossy(line)
-            lane.consume(mut r.raw, at)
-            let .Some(sz) = parse_hex(s) else { r.state = .Failed; r.err = "bad chunk size"; return }
-            if sz == 0 { r.state = .Done; return }
-            r.chunk_rem = sz.to_i64()
-        }
-        if r.chunk_rem > 0 {
-            let take = std.num.min(r.raw.len(), r.chunk_rem.to_u64())
-            if take == 0 { return }
-            if emit_chunk {
-                let piece = r.raw.view_of()[0..take].to_vec()
-                p.events.push(HttpEvent { id: r.id, kind: 3, status: r.status, body: piece })
-            } else {
-                r.decoded.push_bytes(r.raw.view_of()[0..take])
-            }
-            lane.consume(mut r.raw, take)
-            r.chunk_rem -= take.to_i64()
-            r.body_read += take
-            if !r.streaming && r.body_read > r.max_body { r.state = .Failed; r.err = "body too large"; return }
-            if r.chunk_rem == 0 { r.chunk_rem = -1; r.chunk_crlf = true }
-        }
-    }
+    false
 }
 
-/// Finishes any completed or failed requests, handling 3xx redirects and keep-alive pooling.
-fn HttpPool.finish_ready(mut p: HttpPool, now: i64) needs { lane.C, Net } {
-    let i: u64 = 0
-    while i < p.reqs.len() {
-        let st = p.reqs[i].state
-        if st != .Done && st != .Failed { i += 1; continue }
-        let r = p.reqs.remove(i) catch { _ => break }
-        if st == .Done && r.keep_alive && r.raw.is_empty() && r.fd >= 0 {
-            p.return_pooled(r.url.host.clone(), r.url.port, r.url.https, r.fd, r.ssl, now)
-        } else {
-            close_conn(p.ep, r.fd, r.ssl)
-        }
-        if st == .Done && (r.status == 301 || r.status == 302 || r.status == 303 || r.status == 307 || r.status == 308) && !r.location.is_empty() && r.follow_redirects > 0 {
-            let next_url = if r.location.starts_with("http://") || r.location.starts_with("https://") { r.location.clone() }
-                else { "${if r.url.https { "https" } else { "http" }}://${r.url.host}${r.location}" }
-            if parse_url(next_url) is .Some(u) {
-                let nr = HttpReq {
-                    id: r.id, method: if r.status == 303 { "GET".clone() } else { r.method.clone() },
-                    url: u, headers: r.headers, req_body: if r.status == 303 { [] } else { r.req_body },
-                    streaming: r.streaming, follow_redirects: r.follow_redirects - 1,
-                    timeout_at: r.timeout_at, raw: std.bytes.Bytes.new(), decoded: std.bytes.Bytes.new(),
-                }
-                p.build_request(mut nr)
-                p.begin_req(mut nr, now)
-                p.reqs.push(nr)
-                continue
-            }
-        }
-        if st == .Failed {
-            p.events.push(HttpEvent { id: r.id, kind: 2, status: r.status, err: r.err })
-            continue
-        }
-        let body = if r.streaming { [] } else {
-            let raw_body = std.bytes.Bytes.into_vec(move r.decoded)
-            if r.gzipped && !raw_body.is_empty() {
-                let .Some(inf) = gunzip(p.dec, raw_body) else {
-                    p.events.push(HttpEvent { id: r.id, kind: 2, status: r.status, err: "gzip decode failed" })
-                    continue
-                }
-                inf
-            } else { raw_body }
-        }
-        p.events.push(HttpEvent {
-            id: r.id, kind: 1, status: r.status, content_length: r.content_length,
-            content_type: r.content_type, location: r.location, body,
-        })
-    }
+/// Something has come in.
+fn Req.take<J>(mut r: Req<J>, b: [u8]) {
+    if r.step == .Body { r.feed(b); return }
+    r.got.push_bytes(b)
+    let end = seek(r.got.view_of(), "\r\n\r\n")
+    if end == r.got.len() { if end > 65536 { r.step = .Failed }; return }
+    let all = std.mem.replace(mut r.got, move std.bytes.Bytes.new())
+    r.head(all.view_range(0, end))
+    if r.step == .Body { r.feed(all.view_range(end + 4, all.len())) } else if end + 4 < all.len() { r.keep = false }
 }
 
-/// Handles an epoll event if `fd` belongs to DNS, an active HTTP request, or a pooled socket.
-pub fn HttpPool.on(mut p: HttpPool, fd: i32, what: u32, now: i64) -> bool needs { lane.C, Net } {
-    if p.dns.fd >= 0 && fd == p.dns.fd {
-        let resolved = p.dns.on_fd(now)
-        for h in resolved {
-            if p.dns.lookup(h, now) is .Some(ip) {
-                for i in 0..p.reqs.len() {
-                    if p.reqs[i].state == .DnsWait && p.reqs[i].url.host == h {
-                        let r = std.mem.replace(mut p.reqs[i], move dummy_req())
-                        p.dial_req(mut r, ip, now)
-                        p.reqs[i] = r
-                    }
-                }
-            }
-        }
-        p.finish_ready(now)
-        return true
-    }
-    for i in 0..p.reqs.len() {
-        if p.reqs[i].fd == fd {
-            let r = std.mem.replace(mut p.reqs[i], move dummy_req())
-            p.step_req(mut r, now)
-            p.reqs[i] = r
-            p.finish_ready(now)
-            return true
-        }
-    }
-    // Idle pooled socket became readable (EOF or server close): drop it cleanly.
+/// The value of a header line when it is called `name`, which is in small letters.
+pub fn header(l: [u8], name: str) -> Option<[u8]> from { l } {
+    let n: [u8] = name
+    if l.len() <= n.len() || l[n.len()] != ':' { return .None }
+    for i in 0..n.len() { if (l[i] | 32) != n[i] { return .None } }
+    .Some(trim(l[n.len() + 1..l.len()]))
+}
+/// Whether `word`, in small letters, stands in `b`, in any letters.
+pub fn mentions(b: [u8], word: str) -> bool {
+    let w: [u8] = word
     let i: u64 = 0
-    while i < p.pool.len() {
-        if p.pool[i].fd == fd {
-            let old = p.pool.remove(i) catch { _ => return true }
-            close_conn(p.ep, old.fd, old.ssl)
-            return true
-        }
+    while i + w.len() <= b.len() {
+        let k: u64 = 0
+        while k < w.len() && (b[i + k] | 32) == w[k] { k += 1 }
+        if k == w.len() { return true }
         i += 1
     }
     false
 }
 
-fn dummy_req() -> HttpReq {
-    HttpReq {
-        id: 0, method: "", url: ParsedUrl { https: false, host: "", port: 80, path: "" },
-        headers: [], req_body: [], timeout_at: 0,
-        raw: std.bytes.Bytes.new(), decoded: std.bytes.Bytes.new(),
+fn Req.head<J>(mut r: Req<J>, b: [u8]) {
+    let at: u64 = 0
+    let first = piece(b, mut at, '\n')
+    let k: u64 = 0
+    r.keep = !ends(piece(first, mut k, ' '), "1.0")
+    if k > first.len() { r.step = .Failed; return }
+    r.status = std.num.max(whole(trim(piece(first, mut k, ' '))), 0)
+    r.left = -1
+    r.chunked = false
+    r.gzip = false
+    while at <= b.len() {
+        let l = piece(b, mut at, '\n')
+        if header(l, "content-length") is .Some(v) { let n = whole(v); if n >= 0 { r.left = n } }
+        else if header(l, "transfer-encoding") is .Some(v) { if mentions(v, "chunked") { r.chunked = true } }
+        else if header(l, "content-encoding") is .Some(v) { if mentions(v, "gzip") { r.gzip = true } }
+        else if header(l, "connection") is .Some(v) { if mentions(v, "close") { r.keep = false } else if mentions(v, "keep-alive") { r.keep = true } }
+        else if header(l, "location") is .Some(v) { r.to = text_of(v) }
     }
+    if r.chunked { r.left = -1 }
+    r.chunk = .Size
+    r.size = 0
+    r.digits = 0
+    r.read = 0
+    r.step = if r.status == 204 || r.status == 304 || r.left == 0 { .Done } else { .Body }
 }
 
-/// Checks DNS retries, request timeouts, and stale pooled connections.
-pub fn HttpPool.tend(mut p: HttpPool, now: i64) -> i64 needs { lane.C, Net } {
-    let (next, failed) = p.dns.tend(now)
-    for h in failed {
-        for r in mut p.reqs {
-            if r.state == .DnsWait && r.url.host == h { r.state = .Failed; r.err = "DNS failed for $h" }
+/// Whether what comes goes on in pieces.
+pub fn Req.flows<J>(r: Req<J>) -> bool { r.stream && !r.gzip && (r.status < 300 || r.status >= 400 || r.to.is_empty()) }
+
+fn Req.keep_piece<J>(mut r: Req<J>, b: [u8]) {
+    r.got.push_bytes(b)
+    r.read += b.len()
+    if r.read > MOST && !r.stream { r.step = .Failed }
+}
+
+/// The next piece of the body.
+fn Req.feed<J>(mut r: Req<J>, b: [u8]) {
+    if !r.chunked {
+        let n = if r.left < 0 { b.len() } else { std.num.min(b.len(), r.left.to_u64()) }
+        r.keep_piece(b[0..n])
+        if r.left >= 0 && r.step != .Failed {
+            r.left -= n.to_i64()
+            if r.left == 0 { r.step = .Done }
         }
+        if n < b.len() { r.keep = false }
+        return
     }
-    for r in mut p.reqs {
-        if r.timeout_at <= now { r.state = .Failed; r.err = "request timed out" }
-        else { next = std.num.min(next, r.timeout_at) }
-    }
-    p.finish_ready(now)
     let i: u64 = 0
-    while i < p.pool.len() {
-        let exp = p.pool[i].idle_since + 45 * lane.SECOND
-        if exp <= now {
-            let old = p.pool.remove(i) catch { _ => break }
-            close_conn(p.ep, old.fd, old.ssl)
+    while i < b.len() {
+        if r.step != .Body { r.keep = false; return }
+        if r.chunk == .Data {
+            let n = std.num.min(r.size, b.len() - i)
+            r.keep_piece(b[i..i + n])
+            i += n
+            r.size -= n
+            if r.size == 0 { r.chunk = .Gap }
             continue
         }
-        next = std.num.min(next, exp)
+        let c = b[i]
         i += 1
+        match r.chunk {
+            .Size => {
+                // What stands behind the number, from a `;` on, says nothing to us: 99 digits.
+                if c == '\n' {
+                    if r.digits == 0 { r.step = .Failed; return }
+                    r.chunk = if r.size == 0 { .Tail } else { .Data }
+                    r.digits = 0
+                } else if r.digits != 99 && hex(c) < 16 {
+                    if r.digits == 15 { r.step = .Failed; return }
+                    r.size = r.size * 16 + hex(c).to_u64()
+                    r.digits += 1
+                } else if c == ';' && r.digits > 0 { r.digits = 99 } else if r.digits != 99 && c != '\r' && c != ' ' && c != '\t' { r.step = .Failed; return }
+            },
+            .Gap => { if c == '\n' { r.chunk = .Size; r.digits = 0 } },
+            _ => { if c == '\n' { if r.digits == 0 { r.step = .Done }; r.digits = 0 } else if c != '\r' { r.digits = 1 } },
+        }
     }
-    next
 }
 
-pub fn HttpPool.drain(mut p: HttpPool) -> Vec<HttpEvent> { std.mem.take(mut p.events) }
+/// The next request that is through, with what came of it.
+pub fn Web.done<J>(mut w: Web<J>, now: i64) -> Option<Answer<J>> needs { lane.C, Net } {
+    let i: u64 = 0
+    while i < w.reqs.len() {
+        let ok = w.reqs[i].step == .Done
+        if !ok && w.reqs[i].step != .Failed { i += 1; continue }
+        let r = w.reqs.remove(i) catch { _ => return .None }
+        if ok && r.keep && r.fd >= 0 {
+            if w.idle.len() >= 16 { w.drop_idle(0) }
+            r.wait(w.ep, lane.IN)
+            w.idle.push(Idle { host: r.url.host.clone(), port: r.url.port, tls: r.url.tls, fd: r.fd, ssl: r.ssl, since: now })
+        } else { hang_up(w.ep, r.fd, r.ssl) }
+        if ok && r.hops > 0 && !r.to.is_empty() && (r.status == 301 || r.status == 302 || r.status == 303 || r.status == 307 || r.status == 308) {
+            let to = if starts(r.to, "http") { r.to.clone() } else { "${if r.url.tls { "https" } else { "http" }}://${r.url.host}${r.to}" }
+            if read_url(to) is .Some(u) {
+                let post = r.status != 303 && starts(r.out.view_of(), "POST")
+                // Its own headers stand between the Host line and the one about the connection.
+                let from = seek(r.out.view_of(), "\r\nHost: ") + 2
+                from += seek(r.out.view_range(from, r.out.len()), "\r\n") + 2
+                let until = from + seek(r.out.view_range(from, r.out.len()), "Connection: keep-alive\r\n")
+                r.out = request(post, u, to, r.out.view_range(from, until), if post { r.out.view_range(r.body_at, r.out.len()) } else { "" })
+                r.url = u
+                r.to = ""
+                r.hops -= 1
+                r.sent = 0
+                r.fd = -1
+                r.ssl = 0
+                r.watched = 0
+                r.kept = false
+                r.got.clear()
+                w.begin(mut r, now)
+                w.reqs.push(r)
+                continue
+            }
+        }
+        let out = Answer { id: r.id, job: r.job, ok, status: r.status, body: r.got }
+        if ok && r.gzip && !out.body.is_empty() {
+            if gunzip(out.body.view_of()) is .Some(b) { out.body = b } else { out.ok = false }
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+/// Something happens at `fd`. Which request it was for, `.Some(all.len())` when it was for none of them but still ours.
+pub fn Web.on<J>(mut w: Web<J>, fd: i32, now: i64) -> Option<u64> needs { lane.C, Net } {
+    for i in 0..w.reqs.len() {
+        if w.reqs[i].fd != fd { continue }
+        w.with(i, false, now)
+        return .Some(i)
+    }
+    if fd == w.dns.fd {
+        w.dns.hear(now)
+        for i in 0..w.reqs.len() { if w.reqs[i].step == .Name && w.dns.lookup(w.reqs[i].url.host, now) is .Some(_) { w.with(i, true, now) } }
+        return .Some(w.reqs.len())
+    }
+    // A line that is kept has something to say: that it is closed.
+    for i in 0..w.idle.len() { if w.idle[i].fd == fd { w.drop_idle(i); return .Some(w.reqs.len()) } }
+    .None
+}
+/// Goes on with request `i`, which stands beside the others meanwhile.
+fn Web.with<J>(mut w: Web<J>, i: u64, dial: bool, now: i64) needs { lane.C, Net } {
+    let r = w.reqs.swap_remove(i) catch { _ => return }
+    if dial { w.dial(mut r, now) } else { w.go_on(mut r, now) }
+    w.reqs.push(r)
+    let last = w.reqs.len() - 1
+    w.reqs.swap(i, last)
+}
+
+/// Ends what takes too long. When to look again.
+pub fn Web.tend<J>(mut w: Web<J>, now: i64) -> i64 needs { lane.C, Net } {
+    let failed: Vec<str> = []
+    let next = w.dns.tend(now, mut failed)
+    for r in mut w.reqs {
+        if r.until <= now || (r.step == .Name && holds(failed, r.url.host)) { r.step = .Failed }
+        next = std.num.min(next, r.until)
+    }
+    while !w.idle.is_empty() && w.idle[0].since + IDLE <= now { w.drop_idle(0) }
+    if !w.idle.is_empty() { next = std.num.min(next, w.idle[0].since + IDLE) }
+    next
+}

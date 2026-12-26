@@ -1,0 +1,322 @@
+/// Low-level TLS (OpenSSL), SHA-1 (libcrypto), gzip (libdeflate), and non-blocking UDP DNS.
+/// Pure 0-unsafe Blood: every opaque library handle is a `u64`, every buffer is a checked slice.
+namespace yt
+
+@repr(C) @derive(Copy) pub struct Word { v: u64 = 0 }
+
+pub shareable extern service Net {
+    fn tls_method() -> u64 = "TLS_client_method"
+    fn ctx_new(method: u64) -> u64 = "SSL_CTX_new"
+    fn ctx_free(ctx: u64) = "SSL_CTX_free"
+    fn ctx_default_verify(ctx: u64) -> i32 = "SSL_CTX_set_default_verify_paths"
+    fn ctx_verify(ctx: u64, mode: i32, cb: u64) = "SSL_CTX_set_verify"
+    fn ctx_ctrl(ctx: u64, cmd: i32, larg: i64, parg: u64) -> i64 = "SSL_CTX_ctrl"
+    fn ssl_new(ctx: u64) -> u64 = "SSL_new"
+    fn ssl_free(ssl: u64) = "SSL_free"
+    fn ssl_set_fd(ssl: u64, fd: i32) -> i32 = "SSL_set_fd"
+    fn ssl_set_host(ssl: u64, @ptr host: [u8]) -> i32 = "SSL_set1_host"
+    fn ssl_sni(ssl: u64, cmd: i32, larg: i64, @ptr host: [u8]) -> i64 = "SSL_ctrl"
+    fn ssl_connect(ssl: u64) -> i32 = "SSL_connect"
+    fn ssl_read(ssl: u64, @ptr mut buf: [u8], num: i32) -> i32 = "SSL_read"
+    fn ssl_write(ssl: u64, @ptr buf: [u8], num: i32) -> i32 = "SSL_write"
+    fn ssl_err(ssl: u64, ret: i32) -> i32 = "SSL_get_error"
+    fn ssl_shutdown(ssl: u64) -> i32 = "SSL_shutdown"
+
+    fn sha1(data: [u8], @ptr mut out: [u8]) -> u64 = "SHA1"
+
+    fn gz_new() -> u64 = "libdeflate_alloc_decompressor"
+    fn gz_free(d: u64) = "libdeflate_free_decompressor"
+    fn gz_run(d: u64, src: [u8], mut dst: [u8], mut actual: Word) -> i32 = "libdeflate_gzip_decompress"
+
+    fn unlink(@ptr path: [u8]) -> i32 = "unlink"
+    fn mkdir(@ptr path: [u8], mode: u32) -> i32 = "mkdir"
+    fn chmod(@ptr path: [u8], mode: u32) -> i32 = "chmod"
+    fn sockname(fd: i32, mut at: lane.Address, mut len: lane.Int) -> i32 = "getsockname"
+    fn trim(pad: u64) -> i32 = "malloc_trim"
+}
+
+pub const SSL_VERIFY_PEER: i32 = 1
+pub const SSL_CTRL_MODE: i32 = 33
+pub const SSL_MODE_PARTIAL_MOVING: i64 = 3 // SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER
+pub const SSL_CTRL_SET_TLSEXT_HOSTNAME: i32 = 55
+pub const SSL_WANT_READ: i32 = 2
+pub const SSL_WANT_WRITE: i32 = 3
+pub const SSL_ZERO_RETURN: i32 = 6
+
+/// Creates an OpenSSL client context verifying system CA roots.
+pub fn new_tls_ctx() -> u64 needs { Net } {
+    let ctx = Net.ctx_new(Net.tls_method())
+    if ctx == 0 { return 0 }
+    Net.ctx_default_verify(ctx)
+    Net.ctx_verify(ctx, SSL_VERIFY_PEER, 0)
+    Net.ctx_ctrl(ctx, SSL_CTRL_MODE, SSL_MODE_PARTIAL_MOVING, 0)
+    ctx
+}
+
+/// SHA-1 digest as 40 lowercase hex characters.
+pub fn sha1_hex(data: [u8]) -> str needs { Net } {
+    let md: [u8; 20] = [0; 20]
+    Net.sha1(data, mut md)
+    let out = std.bytes.Bytes.with_capacity(40)
+    for i in 0..20u64 {
+        let b = md[i]
+        let hi = b / 16
+        let lo = b % 16
+        out.push_byte(if hi < 10 { '0' + hi } else { 'a' + hi - 10 })
+        out.push_byte(if lo < 10 { '0' + lo } else { 'a' + lo - 10 })
+    }
+    out.to_str() ?? ""
+}
+
+/// Decompresses a gzip payload into owned bytes. Returns None on corrupt data.
+pub fn gunzip(dec: u64, src: [u8]) -> Option<Vec<u8>> needs { Net } {
+    if src.len() < 18 { return .None }
+    // Trailer's last 4 bytes give uncompressed size mod 2^32 as a fast initial guess.
+    let n = src.len()
+    let hint = src[n - 4].to_u64() | (src[n - 3].to_u64() << 8) | (src[n - 2].to_u64() << 16) | (src[n - 1].to_u64() << 24)
+    let cap = std.num.clamp(hint, 4096, 16 * 1024 * 1024)
+    for _ in 0..6u64 {
+        let dst = std.Vec.zeroed_u8(cap)
+        let actual = Word {}
+        let rc = Net.gz_run(dec, src, mut dst, mut actual)
+        if rc == 0 {
+            dst.truncate(actual.v)
+            return .Some(dst)
+        }
+        if rc != 3 { return .None } // 3 = LIBDEFLATE_INSUFFICIENT_SPACE
+        if cap >= 32 * 1024 * 1024 { return .None }
+        cap = std.num.min(cap * 2, 32 * 1024 * 1024)
+    }
+    .None
+}
+
+/// Ensures directory and parents exist (mode 0755).
+pub fn make_dirs(path: str) needs { Net } {
+    if path.is_empty() || path == "/" { return }
+    if Net.mkdir(lane.z(path), 0x1ED) == 0 { return }
+    let b: [u8] = path
+    let i = b.len()
+    while i > 1 && b[i - 1] == '/' { i -= 1 }
+    while i > 1 && b[i - 1] != '/' { i -= 1 }
+    if i > 1 { make_dirs(path[0..i - 1].clone()) }
+    Net.mkdir(lane.z(path), 0x1ED)
+    ()
+}
+
+/// Writes a file atomically with specified mode (e.g. 0x180 for 0600, 0x1A4 for 0644).
+pub fn write_file_mode(path: str, data: [u8], mode: u32) -> bool needs { lane.C, Net } {
+    let tmp = "$path.tmp.${lane.C.me()}"
+    let fd = lane.C.open(lane.z(tmp), 0x80241, mode)
+    if fd < 0 { return false }
+    Net.chmod(lane.z(tmp), mode)
+    let at: u64 = 0
+    while at < data.len() {
+        let n = lane.C.write(fd, data[at..data.len()])
+        if n <= 0 { lane.C.close(fd); Net.unlink(lane.z(tmp)); return false }
+        at += n.to_u64()
+    }
+    lane.C.close(fd)
+    if lane.C.rename(lane.z(tmp), lane.z(path)) != 0 { Net.unlink(lane.z(tmp)); return false }
+    true
+}
+
+/// Network-order u16 from host-order port.
+pub fn net_port(p: u16) -> u16 { ((p / 256) | ((p % 256) * 256)) }
+
+/// Parses a dotted IPv4 literal into network-byte-order u32, or None if it is a hostname.
+pub fn parse_ipv4(host: str) -> Option<u32> {
+    let parts = host.split(".")
+    if parts.len() != 4 { return .None }
+    let all: u32 = 0
+    for i in 0..4u64 {
+        let .Some(n) = lane.number(parts[i]) else { return .None }
+        if n > 255 { return .None }
+        all = all | (n.to_u32() << (i.to_u32() * 8))
+    }
+    .Some(all)
+}
+
+// ---------------------------------------------------------------- Non-blocking UDP DNS resolver
+
+struct DnsCache { host: str, ip: u32, expires: i64 }
+struct DnsPending { id: u16, host: str, sent_at: i64, tries: u8 = 0 }
+
+pub struct Dns {
+    ep: i32
+    fd: i32 = -1
+    server: lane.Address
+    next_id: u16 = 0x4120
+    cache: Vec<DnsCache> = []
+    pending: Vec<DnsPending> = []
+}
+
+/// Reads the first IPv4 nameserver from /etc/resolv.conf, defaulting to 127.0.0.53:53.
+pub fn dns_server() -> lane.Address needs { lane.C } {
+    if lane.slurp("/etc/resolv.conf") is .Some(txt) {
+        for line in txt.split("\n") {
+            let t = line.trim()
+            if !t.starts_with("nameserver ") { continue }
+            let ip_str = t[11..t.len()].trim()
+            if parse_ipv4(ip_str) is .Some(ip) { return lane.Address { port: net_port(53), ip } }
+        }
+    }
+    // 127.0.0.53
+    lane.Address { port: net_port(53), ip: 127 | (53 << 24) }
+}
+
+pub fn Dns.init(mut d: Dns) needs { lane.C } {
+    if d.fd >= 0 { return }
+    d.server = dns_server()
+    let fd = lane.C.socket(2, lane.APART | 2, 0) // AF_INET | SOCK_DGRAM | NONBLOCK | CLOEXEC
+    if fd >= 0 {
+        lane.C.watch(d.ep, 1, fd, lane.Event { what: lane.IN, fd })
+        d.fd = fd
+    }
+}
+
+/// Returns cached IPv4 (network byte order) if fresh, or literal IPv4 if `host` is an IP.
+pub fn Dns.lookup(d: Dns, host: str, now: i64) -> Option<u32> {
+    if host == "localhost" { return .Some(0x0100007F) }
+    if parse_ipv4(host) is .Some(ip) { return .Some(ip) }
+    for e in d.cache {
+        if e.host == host && e.expires > now { return .Some(e.ip) }
+    }
+    .None
+}
+
+/// Starts an async A-record query if not already cached or in flight.
+pub fn Dns.resolve(mut d: Dns, host: str, now: i64) needs { lane.C } {
+    if d.lookup(host, now) is .Some(_) { return }
+    for p in d.pending { if p.host == host { return } }
+    d.init()
+    if d.fd < 0 { return }
+    d.next_id = d.next_id.wrapping_add(1)
+    if d.next_id == 0 { d.next_id = 1 }
+    let id = d.next_id
+    d.send_query(id, host)
+    d.pending.push(DnsPending { id, host: host.clone(), sent_at: now, tries: 1 })
+}
+
+/// Encodes a standard DNS A-record query packet.
+pub fn encode_dns_query(id: u16, host: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_u16_be(id)
+    out.push_u16_be(0x0100) // RD = 1 (recursion desired)
+    out.push_u16_be(1) // QDCOUNT = 1
+    out.push_u16_be(0) // ANCOUNT
+    out.push_u16_be(0) // NSCOUNT
+    out.push_u16_be(0) // ARCOUNT
+    for label in host.split(".") {
+        if label.is_empty() || label.len() > 63 { continue }
+        out.push_byte(label.len().to_u8())
+        out.push_str(label)
+    }
+    out.push_byte(0)
+    out.push_u16_be(1) // QTYPE = A
+    out.push_u16_be(1) // QCLASS = IN
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn Dns.send_query(d: Dns, id: u16, host: str) needs { lane.C } {
+    let pkt = encode_dns_query(id, host)
+    lane.C.send_to(d.fd, pkt, lane.AT_ONCE, d.server, 16)
+    ()
+}
+
+fn skip_dns_name(b: [u8], start: u64) -> u64 {
+    let i = start
+    while i < b.len() {
+        let len = b[i]
+        if len == 0 { return i + 1 }
+        if (len & 0xC0) == 0xC0 { return if i + 2 <= b.len() { i + 2 } else { b.len() } }
+        i += 1 + len.to_u64()
+    }
+    b.len()
+}
+
+/// Decodes a DNS response packet; returns (txid, ip_network_order, ttl_secs) for the first A record.
+pub fn decode_dns_reply(b: [u8]) -> Option<(u16, u32, u32)> {
+    if b.len() < 12 { return .None }
+    let id = (b[0].to_u16() << 8) | b[1].to_u16()
+    let flags = (b[2].to_u16() << 8) | b[3].to_u16()
+    if (flags & 0x8000) == 0 || (flags & 0x000F) != 0 { return .None } // not a response or error rcode
+    let qd = (b[4].to_u64() << 8) | b[5].to_u64()
+    let an = (b[6].to_u64() << 8) | b[7].to_u64()
+    let at: u64 = 12
+    for _ in 0..qd {
+        at = skip_dns_name(b, at)
+        if at + 4 > b.len() { return .None }
+        at += 4
+    }
+    for _ in 0..an {
+        at = skip_dns_name(b, at)
+        if at + 10 > b.len() { return .None }
+        let rtype = (b[at].to_u16() << 8) | b[at + 1].to_u16()
+        let rclass = (b[at + 2].to_u16() << 8) | b[at + 3].to_u16()
+        let ttl = (b[at + 4].to_u32() << 24) | (b[at + 5].to_u32() << 16) | (b[at + 6].to_u32() << 8) | b[at + 7].to_u32()
+        let rdlen = (b[at + 8].to_u64() << 8) | b[at + 9].to_u64()
+        at += 10
+        if at + rdlen > b.len() { return .None }
+        if rtype == 1 && rclass == 1 && rdlen == 4 {
+            let ip = b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+            return .Some((id, ip, ttl))
+        }
+        at += rdlen
+    }
+    .None
+}
+
+/// Reads incoming DNS replies; returns list of newly resolved hostnames.
+pub fn Dns.on_fd(mut d: Dns, now: i64) -> Vec<str> needs { lane.C } {
+    let done: Vec<str> = []
+    if d.fd < 0 { return done }
+    let buf: [u8; 2048] = [0; 2048]
+    while true {
+        let from = lane.Address {}
+        let len = lane.Int { v: 16 }
+        let n = lane.C.recv_from(d.fd, mut buf, lane.AT_ONCE, mut from, mut len)
+        if n <= 0 { break }
+        let pkt = buf[0..n.to_u64()]
+        if decode_dns_reply(pkt) is .Some((id, ip, ttl)) {
+            let i: u64 = 0
+            while i < d.pending.len() {
+                if d.pending[i].id == id {
+                    let p = d.pending.remove(i) catch { _ => break }
+                    let keep = std.num.clamp(ttl.to_i64(), 60, 600) * lane.SECOND
+                    d.cache.retain { e => e.host != p.host }
+                    d.cache.push(DnsCache { host: p.host.clone(), ip, expires: now + keep })
+                    if d.cache.len() > 128 { let _ = try d.cache.remove(0) }
+                    done.push(p.host)
+                    break
+                }
+                i += 1
+            }
+        }
+    }
+    done
+}
+
+/// Retries pending DNS queries or expires timed-out ones; returns (next_wake_us, failed_hosts).
+pub fn Dns.tend(mut d: Dns, now: i64) -> (i64, Vec<str>) needs { lane.C } {
+    let next = lane.NEVER
+    let failed: Vec<str> = []
+    let i: u64 = 0
+    while i < d.pending.len() {
+        let due = d.pending[i].sent_at + 1200 * lane.MS
+        if due <= now {
+            if d.pending[i].tries >= 3 {
+                let p = d.pending.remove(i) catch { _ => break }
+                failed.push(p.host)
+                continue
+            }
+            d.pending[i].tries += 1
+            d.pending[i].sent_at = now
+            d.send_query(d.pending[i].id, d.pending[i].host)
+            next = std.num.min(next, now + 1200 * lane.MS)
+        } else {
+            next = std.num.min(next, due)
+        }
+        i += 1
+    }
+    (next, failed)
+}

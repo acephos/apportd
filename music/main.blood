@@ -1,129 +1,100 @@
-/// apportd-music: pure 0-unsafe Blood YouTube Music backend for apportd.
+/// apportd-music: YouTube Music for the phone, played on this computer.
 ///
-/// - Listens on Tailscale IPv4 + 127.0.0.1 port 7670 (or `MUSIC_BIND`), speaking `lane` (TCP+UDP)
-///   and HTTP (`/art`, `/health`).
-/// - Warm persistent JS decipherer (`solver.js` over stdin/stdout IPC, ~0.4 ms/solve) powering
-///   signed-in `WEB_REMIX` stream resolution (295 kbps Music Premium Opus `itag 774` + loudnessDb)
-///   with automatic VISIONOS / IOS_PRODUCER / yt-dlp fallbacks.
-/// - Loopback HTTP range proxy (`proxy.blood`) preloading 256 KiB RAM heads + true gapless `mpv`
-///   `loadfile append` for 0 ms natural track transitions and ~7 ms preloaded tap latency.
-/// - Full YouTube Music APIs: Home + mood filter chips, Explore, Library (Playlists, Liked songs,
-///   Albums, Artists, History), Playlist CRUD, Artist/Album pages + Subscribe, Search + Autocomplete
-///   + Scoped filters, Radio + Radio filter chips, Like/Dislike, Quality & Loudness Normalization,
-///   multi-source synced Lyrics (YTM + LRCLIB), and Listening History sync.
-/// - Native D-Bus MPRIS2 (`org.mpris.MediaPlayer2.apportd_music`) + persistent `duo controls`.
+/// - Listens on Tailscale's address and 127.0.0.1, port 7670 (or `MUSIC_BIND`): `lane` for the phone, HTTP for covers
+///   (`/art`) and `/health`.
+/// - Asks YouTube Music as the signed-in web player, which gets 295 kbps Opus with Music Premium; solver.js, a small
+///   program that stays open, works out what makes an address good. Without it: a headset, an iPhone, yt-dlp.
+/// - mpv stays open too and hears songs through `proxy.blood`, which has the beginnings of the next ones in memory. The
+///   next song is appended to mpv's own list, so that nothing is heard between two.
+/// - On the desktop it is a player like any other (`mpris.blood`), and the volume is set through `duo controls`.
 namespace music
 
 const PORT: u16 = 7670
-const WATCHER_PATIENCE: i64 = 2700 * lane.SECOND // 45 min for MusicSession.kt
+const WATCHER: i64 = 2700 * lane.SECOND // the phone's lock screen may say nothing this long
 
 struct Phone {
-    ui: bool = false // full UI subscriber (`S`)
-    session: bool = false // Android MediaSession lock-screen subscriber (`M_SUB`)
+    ui: bool = false // the app
+    session: bool = false // its lock screen, which wants only the state
 }
 
-@derive(Copy, Eq) enum KidKind {
-    Addressing // tailscale ip -4
-    MpvProc // persistent mpv --idle
-    Controls // persistent duo controls
-    Solver // warm persistent deno solver.js for signatureCipher & n-param
-    InitVol // wpctl get-volume @DEFAULT_AUDIO_SINK@
-    YtDlp // signed-in yt-dlp fallback
-}
+@derive(Copy, Eq) enum Kid { Address, Mpv, Controls, Solver, Volume, YtDlp }
+struct KidJob { kid: Kid, id: str = "", cookies: str = "", play: bool = false }
 
-struct KidAbout {
-    kind: KidKind
-    video_id: str = ""
-    cookie_file: str = ""
-    want_play: bool = false
-}
+fn KidJob.new(kid: Kid) -> KidJob { KidJob { kid } }
 
-fn kid_stays(k: KidKind) -> bool { k == .Controls || k == .Solver }
+/// A song. Its texts are one piece, cut into six.
+pub struct Track { text: str, cut: [u32; 6], dur: u64, liked: bool = false }
+const ID: u64 = 0
+const TITLE: u64 = 1
+const ARTIST: u64 = 2
+const ALBUM: u64 = 3
+const COVER: u64 = 4
+const SET: u64 = 5
 
-@derive(Copy, Eq) enum ApiKind {
-    Home
-    HomeChip
-    Explore
-    Playlists
-    LibraryTab
-    LikedSync
-    Browse
-    Search
-    Suggest
-    Radio
-    RadioChip
-    Rate
-    Subscribe
-    EditPlaylist
-    CreatePlaylist
-    DeletePlaylist
-    LyricsNext
-    LyricsBrowse
-    LyricsLrclib
-    PlayerWebRemix
-    PlayerVision
-    PlayerIos
-    IframeApi
-    PlayerJs
-    ShareMeta
-    HistoryPing
+pub fn Track.new(id: [u8], title: [u8], artist: [u8], album: [u8], art: [u8], set: [u8], dur: u64, liked: bool) -> Track {
+    let all = std.bytes.Bytes.with_capacity(id.len() + title.len() + artist.len() + album.len() + art.len() + set.len())
+    let cut: [u32; 6] = [0; 6]
+    let i: u64 = 0
+    for s in [id, title, artist, album, art, set] { all.push_bytes(s); cut[i] = all.len().to_u32(); i += 1 }
+    Track { text: line(move all), cut, dur, liked }
 }
+@inline(never) pub fn Track.part(t: Track, i: u64) -> [u8] from { t } { let b: [u8] = t.text; b[(if i == 0 { 0 } else { t.cut[i - 1] }).to_u64()..t.cut[i].to_u64()] }
+fn part_of(q: Vec<Track>, c: u64, i: u64) -> [u8] from { q } { if c < q.len() { q[c].part(i) } else { "" } }
+/// Fills in what isn't known yet.
+fn Track.fill(mut t: Track, title: [u8], artist: [u8], album: [u8], art: [u8], dur: u64) {
+    let unnamed = t.part(TITLE).len() == 0 || t.part(TITLE) == t.part(ID)
+    t = Track.new(t.part(ID), if unnamed && title.len() != 0 { title } else { t.part(TITLE) }, or(t.part(ARTIST), artist), or(t.part(ALBUM), album), or(t.part(COVER), art), t.part(SET), if t.dur != 0 { t.dur } else { dur }, t.liked)
+}
+fn or(a: [u8], b: [u8]) -> [u8] from { a, b } { if a.len() == 0 { b } else { a } }
 
-struct ApiJob {
-    req_id: u64
-    kind: ApiKind
-    conn: u64 = 0
-    client_req: str = ""
-    video_id: str = ""
-    extra: str = ""
-    extra2: str = ""
-    want_play: bool = false
-    retried: bool = false
-    started_us: i64 = 0
+fn Doc.track(mut d: Doc, v: u32) -> Option<Track> {
+    let id = d.words_at(v, "id")
+    if id.none() { return .None }
+    let title = d.words_at(v, "title")
+    let artist = d.words_at(v, "artist")
+    let album = d.words_at(v, "album")
+    let art = d.words_at(v, "art")
+    let set = d.words_at(v, "set_id")
+    .Some(Track.new(d.see(id), d.see(title), d.see(artist), d.see(album), d.see(art), d.see(set), d.number(d.get(v, "dur")).to_u64(), d.is_true(d.get(v, "liked"))))
 }
+fn Doc.item_track(d: Doc, it: Item) -> Track { Track.new(d.see(it.id), d.see(it.title), d.see(it.sub), d.see(it.album), d.see(it.art), "", it.dur, false) }
 
-struct PendingSolve {
-    solve_id: u64
-    video_id: str
-    want_play: bool
-    cipher: CipherStream
-}
+/// Something solver.js was asked to work out.
+struct Puzzle { n: u64, play: bool, stream: Stream }
 
 struct Server {
     now: i64
     ep: i32
     home: str
-    test_mode: bool
+    testing: bool // nothing outside this program is touched
     state_path: str
-    cache_dir: str
+    cache: str
     port: lane.Port<Phone>
-    kids: lane.Kids<KidAbout>
-    http: HttpPool
+    kids: lane.Kids<KidJob>
+    web: Web<Job>
     auth: Auth
-    proxy: StreamProxy
+    passer: Passer
     mpv: Mpv
     mpris: Mpris
-    art: ArtCache
+    room: Vec<u8> = lane.new_room()
 
     find_at: i64 = 0
     mpv_kid: u64 = 0
-    mpv_start_at: i64 = 0
-    ctrl_kid: u64 = 0
-    ctrl_start_at: i64 = 0
-    solver_kid: u64 = 0
-    solver_start_at: i64 = 0
+    mpv_at: i64 = 0
+    controls: u64 = 0
+    controls_at: i64 = 0
+    solver: u64 = 0
+    solver_at: i64 = 0
     solver_path: str = ""
-    solver_booted: bool = false
+    solver_up: bool = false
     solver_ready: bool = false
-    solver_sts: u64 = 0
-    solver_player_file: str = ""
-    solver_seq: u64 = 10
-    pending_solves: Vec<PendingSolve> = []
-    api_jobs: Vec<ApiJob> = []
-    ytdlp_seq: u64 = 0
-    rng_state: u64 = 0x9E3779B97F4A7C15
+    solver_sts: i64 = 0 // which player it knows, for YouTube
+    script: str = "" // the file of YouTube's player
+    puzzles: Vec<Puzzle> = []
+    puzzle: u64 = 10
+    cookie_files: u64 = 0
+    random: u64 = 0
 
-    // Playback & Queue state
     queue: Vec<Track> = []
     idx: i64 = -1
     playing: bool = false
@@ -131,61 +102,46 @@ struct Server {
     stopped: bool = true
     pos_ms: i64 = 0
     dur_ms: i64 = 0
-    pos_at: i64 = 0 // unix ms when pos_ms was observed
+    pos_at: i64 = 0 // when that was so, in ms since 1970
     vol: i64 = 50
-    pre_mute_vol: i64 = 50
+    vol_before: i64 = 50 // it was muted
     muted: bool = false
     shuffle: bool = false
-    repeat: u8 = 0 // 0=off, 1=all, 2=one
-    quality: str = "high" // "high" (295k), "normal" (160k), "low" (64k)
-    norm: bool = true // loudness normalization
+    repeat: i64 = 0 // 1 all, 2 one
+    quality: str = "high" // 295 kbps, "normal" 160, "low" 64
+    norm: bool = true // all songs equally loud
     err: str = ""
-    pending_seek: i64 = -1
-    last_broadcast_pos: i64 = -99999
-    gapless_id: str = "" // video_id currently appended in mpv playlist[1]
-    history_pinged_id: str = ""
-    state_dirty: bool = false
+    seek_to: i64 = -1 // once the song is loaded
+    told_pos: i64 = -99999
+    appended: str = "" // the song that stands next in mpv's own list
+    counted: str = "" // the song YouTube was told of
     save_at: i64 = lane.NEVER
 
-    // Cached YTM data
-    home_json: str = ""
-    home_at: i64 = 0
-    explore_json: str = ""
+    home_line: str = ""
+    explore_line: str = ""
     explore_at: i64 = 0
-    playlists_json: str = ""
-    playlists_at: i64 = 0
-    radio_chips_json: str = "RC []"
-    liked_ids: Vec<str> = []
-    disliked_ids: Vec<str> = []
-    visible_hints: Vec<str> = []
-    visionos_cooldown_until: i64 = 0
+    playlists_line: str = ""
+    chips_line: str = "RC []"
+    liked: Vec<str> = []
+    disliked: Vec<str> = []
+    seen: Vec<str> = [] // songs on the phone's screen, which may be tapped next
     warm_at: i64 = 0
+    trim_at: i64 = lane.NEVER
 }
 
-// ---------------------------------------------------------------- Helpers
+// Small things
 
-fn Server.is_liked(s: Server, vid: str) -> bool { s.liked_ids.contains(vid) }
-fn Server.is_disliked(s: Server, vid: str) -> bool { s.disliked_ids.contains(vid) }
-
-fn Server.set_rating_local(mut s: Server, vid: str, rating: str) {
-    s.liked_ids.retain { x => x != vid }
-    s.disliked_ids.retain { x => x != vid }
-    let liked = rating == "like"
-    if liked { s.liked_ids.push(vid.clone()) }
-    else if rating == "dislike" { s.disliked_ids.push(vid.clone()) }
-    for t in mut s.queue { if t.id == vid { t.liked = liked } }
+/// Where the song that is on stands in the queue, or the queue's length.
+fn Server.cur(s: Server) -> u64 { if s.idx >= 0 { std.num.min(s.idx.to_u64(), s.queue.len()) } else { s.queue.len() } }
+fn Server.any(s: Server) -> bool { s.cur() < s.queue.len() }
+fn Server.is_cur(s: Server, id: str) -> bool { let c = s.cur(); let b: [u8] = id; c < s.queue.len() && s.queue[c].part(ID) == b }
+/// The one after it, with repeat, or the queue's length.
+fn Server.following(s: Server) -> u64 {
+    let n = s.queue.len()
+    if s.idx + 1 < n.to_i64() { (s.idx + 1).to_u64() } else if s.repeat == 1 && n > 1 { 0 } else { n }
 }
-
-fn Server.current_track(s: Server) -> Option<Track> {
-    if s.idx >= 0 && s.idx.to_u64() < s.queue.len() { .Some(s.queue[s.idx.to_u64()].clone()) } else { .None }
-}
-
 fn Server.can_prev(s: Server) -> bool { s.idx > 0 || (s.repeat == 1 && s.queue.len() > 1) || s.pos_ms > 3000 }
-fn Server.can_next(s: Server) -> bool {
-    if s.queue.is_empty() { return false }
-    if s.repeat >= 1 { return true }
-    s.idx >= 0 && (s.idx.to_u64() + 1) < s.queue.len()
-}
+fn Server.can_next(s: Server) -> bool { !s.queue.is_empty() && (s.repeat >= 1 || (s.idx >= 0 && s.idx + 1 < s.queue.len().to_i64())) }
 
 fn unix_ms() -> i64 needs { lane.C } {
     let t = lane.Time {}
@@ -193,1408 +149,865 @@ fn unix_ms() -> i64 needs { lane.C } {
     t.s * 1000 + t.ns / 1000000
 }
 
-@overflow(wrap) fn Server.next_rand(mut s: Server) -> u64 {
-    s.rng_state = s.rng_state * 6364136223846793005 + 1442695040888963407
-    s.rng_state >> 16
-}
-
-fn Server.state_line(s: Server) -> str needs { lane.C } {
-    let out = std.bytes.Bytes.with_capacity(600)
-    out.push_str("P {\"playing\":")
-    out.push_str(if s.playing { "true" } else { "false" })
-    out.push_str(",\"loading\":")
-    out.push_str(if s.loading { "true" } else { "false" })
-    out.push_str(",\"stopped\":")
-    out.push_str(if s.stopped { "true" } else { "false" })
-    if s.current_track() is .Some(t) {
-        out.push_str(",\"id\":"); lane.quote(mut out, t.id)
-        out.push_str(",\"title\":"); lane.quote(mut out, t.title)
-        out.push_str(",\"artist\":"); lane.quote(mut out, t.artist)
-        out.push_str(",\"album\":"); lane.quote(mut out, t.album)
-        out.push_str(",\"art\":"); lane.quote(mut out, t.art)
-        out.push_str(",\"liked\":"); out.push_str(if t.liked || s.is_liked(t.id) { "true" } else { "false" })
-        out.push_str(",\"disliked\":"); out.push_str(if s.is_disliked(t.id) { "true" } else { "false" })
-        // Include active stream quality info if resolved
-        let br: u32 = 0
-        let src = ""
-        for e in s.proxy.entries {
-            if e.stream.id == t.id { br = e.stream.bitrate; src = e.stream.source.clone(); break }
-        }
-        out.push_str(",\"bitrate\":"); out.push_u64(br.to_u64())
-        out.push_str(",\"source\":"); lane.quote(mut out, src)
+fn Server.state_line(s: Server) -> str {
+    let out = std.bytes.Bytes.with_capacity(900)
+    put_bool(mut out, "P {\"playing\":", s.playing)
+    put_bool(mut out, ",\"loading\":", s.loading)
+    put_bool(mut out, ",\"stopped\":", s.stopped)
+    let c = s.cur()
+    if c < s.queue.len() {
+        let id = s.queue[c].part(ID)
+        put(mut out, ",\"id\":", id)
+        put(mut out, ",\"title\":", s.queue[c].part(TITLE))
+        put(mut out, ",\"artist\":", s.queue[c].part(ARTIST))
+        put(mut out, ",\"album\":", s.queue[c].part(ALBUM))
+        put(mut out, ",\"art\":", s.queue[c].part(COVER))
+        put_bool(mut out, ",\"liked\":", s.queue[c].liked || holds(s.liked, id))
+        put_bool(mut out, ",\"disliked\":", holds(s.disliked, id))
+        let from = s.passer.find(id)
+        put_num(mut out, ",\"bitrate\":", if from is .Some(i) { s.passer.all[i].stream.bitrate.to_i64() } else { 0 })
+        put(mut out, ",\"source\":", if from is .Some(i) { s.passer.all[i].stream.by.name() } else { "" })
     } else {
         out.push_str(",\"id\":\"\",\"title\":\"\",\"artist\":\"\",\"album\":\"\",\"art\":\"\",\"liked\":false,\"disliked\":false,\"bitrate\":0,\"source\":\"\"")
     }
-    out.push_str(",\"pos\":"); out.push_i64(s.pos_ms)
-    out.push_str(",\"dur\":"); out.push_i64(s.dur_ms)
-    out.push_str(",\"at\":"); out.push_i64(s.pos_at)
-    out.push_str(",\"vol\":"); out.push_i64(s.vol)
-    out.push_str(",\"muted\":"); out.push_str(if s.muted { "true" } else { "false" })
-    out.push_str(",\"shuffle\":"); out.push_str(if s.shuffle { "true" } else { "false" })
-    out.push_str(",\"repeat\":"); out.push_str(if s.repeat == 2 { "\"one\"" } else if s.repeat == 1 { "\"all\"" } else { "\"off\"" })
-    out.push_str(",\"quality\":"); lane.quote(mut out, s.quality)
-    out.push_str(",\"norm\":"); out.push_str(if s.norm { "true" } else { "false" })
-    out.push_str(",\"idx\":"); out.push_i64(s.idx)
-    out.push_str(",\"len\":"); out.push_u64(s.queue.len())
-    out.push_str(",\"can_prev\":"); out.push_str(if s.can_prev() { "true" } else { "false" })
-    out.push_str(",\"can_next\":"); out.push_str(if s.can_next() { "true" } else { "false" })
+    put_num(mut out, ",\"pos\":", s.pos_ms)
+    put_num(mut out, ",\"dur\":", s.dur_ms)
+    put_num(mut out, ",\"at\":", s.pos_at)
+    put_num(mut out, ",\"vol\":", s.vol)
+    put_bool(mut out, ",\"muted\":", s.muted)
+    put_bool(mut out, ",\"shuffle\":", s.shuffle)
+    put(mut out, ",\"repeat\":", if s.repeat == 2 { "one" } else if s.repeat == 1 { "all" } else { "off" })
+    put(mut out, ",\"quality\":", s.quality)
+    put_bool(mut out, ",\"norm\":", s.norm)
+    put_num(mut out, ",\"idx\":", s.idx)
+    put_num(mut out, ",\"len\":", s.queue.len().to_i64())
+    put_bool(mut out, ",\"can_prev\":", s.can_prev())
+    put_bool(mut out, ",\"can_next\":", s.can_next())
     out.push_str(",\"preloaded\":[")
-    let first = true
-    for e in s.proxy.entries {
-        if e.head_done && !e.head.is_empty() {
-            if !first { out.push_byte(',') }
-            first = false
-            lane.quote(mut out, e.stream.id)
-        }
-    }
-    out.push_str("],\"err\":"); lane.quote(mut out, s.err)
+    let comma = ""
+    for r in s.passer.all { if r.had && !r.head.is_empty() { put(mut out, comma, r.stream.id); comma = "," } }
+    put(mut out, "],\"err\":", s.err)
     out.push_byte('}')
-    out.to_str() ?? "P {}"
+    line(move out)
 }
 
+fn Server.queue_json(s: Server, mut out: std.bytes.Bytes, liked: Vec<str>) {
+    let first = true
+    for t in s.queue {
+        if !first { out.push_byte(',') }
+        first = false
+        song_json(mut out, t.part(ID), t.part(TITLE), t.part(ARTIST), t.part(ALBUM), t.dur, t.part(COVER), t.liked || holds(liked, t.part(ID)), t.part(SET))
+    }
+}
 fn Server.queue_line(s: Server) -> str {
-    let out = std.bytes.Bytes.with_capacity(256 + s.queue.len() * 140)
+    let out = std.bytes.Bytes.with_capacity(256 + s.queue.len() * 300)
     out.push_str("Q [")
-    for i in 0..s.queue.len() {
-        if i > 0 { out.push_byte(',') }
-        let t = s.queue[i].clone()
-        if s.is_liked(t.id) { t.liked = true }
-        write_track_json(mut out, t)
-    }
+    s.queue_json(mut out, s.liked)
     out.push_byte(']')
-    out.to_str() ?? "Q []"
+    line(move out)
 }
 
-fn Server.broadcast_state(mut s: Server) needs { lane.C } {
-    let line = s.state_line()
-    for c in mut s.port.conns {
-        if c.more.ui || c.more.session { c.say(line, s.now) }
+// Saying things to the phone
+
+fn Server.tell_apps(mut s: Server, words: str) needs { lane.C } { for c in mut s.port.conns { if c.more.ui { c.say(words, s.now) } } }
+fn Server.tell_state(mut s: Server) needs { lane.C } {
+    let any = false
+    for c in s.port.conns { if c.more.ui || c.more.session { any = true } }
+    if any {
+        let words = s.state_line()
+        for c in mut s.port.conns { if c.more.ui || c.more.session { c.say(words, s.now) } }
     }
-    s.push_mpris()
+    s.publish()
+}
+fn Server.tell_queue(mut s: Server) needs { lane.C } {
+    let words = s.queue_line()
+    s.tell_apps(words)
+    s.dirty()
+}
+fn Server.tell(mut s: Server, conn: u64, words: str) needs { lane.C } { for c in mut s.port.conns { if c.id == conn { c.say(words, s.now); return } } }
+/// The answer to a question of the phone's, which it called `tag`.
+fn answer(tag: str) -> std.bytes.Bytes { let out = std.bytes.Bytes.with_capacity(4096); add(mut out, ["A ", tag, " "]); out }
+fn Server.sorry(mut s: Server, j: Job, why: str) needs { lane.C } { s.tell(j.conn, "A ${j.tag} {\"err\":\"$why\"}") }
+
+/// What the desktop sees.
+fn Server.publish(mut s: Server) needs { lane.C } {
+    if !s.mpris.on { return }
+    let c = s.cur()
+    let some = c < s.queue.len()
+    let dur = std.num.max(s.dur_ms, 0) * 1000
+    if dur == 0 && some { dur = s.queue[c].dur.to_i64() * 1000000 }
+    let next = s.can_next()
+    let prev = s.can_prev()
+    let new = s.mpris.now.playing != s.playing || s.mpris.now.stopped != s.stopped || s.mpris.now.dur_us != dur || s.mpris.now.can_next != next || s.mpris.now.can_prev != prev
+    if become(mut s.mpris.now.id, part_of(s.queue, c, ID)) { new = true }
+    if become(mut s.mpris.now.title, part_of(s.queue, c, TITLE)) { new = true }
+    if become(mut s.mpris.now.artist, part_of(s.queue, c, ARTIST)) { new = true }
+    if become(mut s.mpris.now.cover, part_of(s.queue, c, COVER)) { new = true; s.mpris.now.art = sized(text_of(part_of(s.queue, c, COVER)), "544") }
+    become(mut s.mpris.now.album, part_of(s.queue, c, ALBUM))
+    s.mpris.now.playing = s.playing
+    s.mpris.now.stopped = s.stopped
+    s.mpris.now.dur_us = dur
+    s.mpris.now.pos_us = std.num.max(s.pos_ms, 0) * 1000
+    s.mpris.now.vol = s.vol
+    s.mpris.now.can_next = next
+    s.mpris.now.can_prev = prev
+    if new { s.mpris.changed() }
+}
+/// Whether `b` is something else than it was.
+fn become(mut was: str, b: [u8]) -> bool {
+    let w: [u8] = was
+    if w == b { return false }
+    was = text_of(b)
+    true
 }
 
-fn Server.broadcast_queue(mut s: Server) needs { lane.C } {
-    let line = s.queue_line()
-    for c in mut s.port.conns {
-        if c.more.ui { c.say(line, s.now) }
-    }
-    s.mark_dirty()
-}
+// What is kept on disk
 
-fn Server.broadcast_ui(mut s: Server, line: str) needs { lane.C } {
-    for c in mut s.port.conns {
-        if c.more.ui { c.say(line, s.now) }
-    }
-}
+fn Server.dirty(mut s: Server) { if s.save_at == lane.NEVER { s.save_at = s.now + 1500 * lane.MS } }
 
-fn Server.say_to(mut s: Server, conn: u64, line: str) needs { lane.C } {
-    for c in mut s.port.conns { if c.id == conn { c.say(line, s.now); return } }
-}
-
-fn Server.push_mpris(mut s: Server) needs { lane.C } {
-    let st = MprisState {
-        playing: s.playing, stopped: s.stopped,
-        pos_us: std.num.max(s.pos_ms, 0) * 1000,
-        dur_us: std.num.max(s.dur_ms, 0) * 1000,
-        vol: s.vol.to_f64() / 100.0,
-        can_next: s.can_next(), can_prev: s.can_prev(),
-    }
-    if s.current_track() is .Some(t) {
-        st.id = t.id
-        st.title = t.title
-        st.artist = t.artist
-        st.album = t.album
-        st.art = if !t.art.is_empty() { sized_art_url(t.art, 544) } else { "" }
-        if st.dur_us == 0 && t.dur > 0 { st.dur_us = (t.dur * 1000000).to_i64() }
-    }
-    s.mpris.publish(st)
-}
-
-fn Server.mark_dirty(mut s: Server) {
-    s.state_dirty = true
-    if s.save_at == lane.NEVER { s.save_at = s.now + 1500 * lane.MS }
-}
-
-// ---------------------------------------------------------------- State & disk cache persistence
-
-fn Server.save_state(mut s: Server) needs { lane.C, Net } {
-    s.state_dirty = false
+fn Server.save(mut s: Server) needs { lane.C, Net } {
     s.save_at = lane.NEVER
     if s.state_path.is_empty() { return }
-    let out = std.bytes.Bytes.with_capacity(512 + s.queue.len() * 140)
-    out.push_str("{\"idx\":"); out.push_i64(s.idx)
-    out.push_str(",\"pos\":"); out.push_i64(s.pos_ms)
-    out.push_str(",\"shuffle\":"); out.push_str(if s.shuffle { "true" } else { "false" })
-    out.push_str(",\"repeat\":"); out.push_u64(s.repeat.to_u64())
-    out.push_str(",\"quality\":"); lane.quote(mut out, s.quality)
-    out.push_str(",\"norm\":"); out.push_str(if s.norm { "true" } else { "false" })
+    let out = std.bytes.Bytes.with_capacity(256 + s.queue.len() * 300)
+    put_num(mut out, "{\"idx\":", s.idx)
+    put_num(mut out, ",\"pos\":", s.pos_ms)
+    put_bool(mut out, ",\"shuffle\":", s.shuffle)
+    put_num(mut out, ",\"repeat\":", s.repeat)
+    put(mut out, ",\"quality\":", s.quality)
+    put_bool(mut out, ",\"norm\":", s.norm)
     out.push_str(",\"queue\":[")
-    for i in 0..s.queue.len() {
-        if i > 0 { out.push_byte(',') }
-        write_track_json(mut out, s.queue[i])
-    }
+    let none: Vec<str> = []
+    s.queue_json(mut out, none)
     out.push_str("]}")
-    let b: [u8] = s.state_path
-    let k = b.len()
-    while k > 1 && b[k - 1] != '/' { k -= 1 }
-    if k > 1 { make_dirs(s.state_path[0..k - 1].clone()) }
-    write_file_mode(s.state_path, out, 0x1A4)
+    write_file(s.state_path, out.view_of(), 0x1A4)
     ()
 }
 
-fn Server.load_state(mut s: Server) needs { lane.C } {
-    if !s.cache_dir.is_empty() && !s.test_mode {
-        if lane.slurp("${s.cache_dir}/home.wire") is .Some(h) && h.starts_with("H ") { s.home_json = h }
-        if lane.slurp("${s.cache_dir}/playlists.wire") is .Some(p) && p.starts_with("L ") { s.playlists_json = p }
+fn a_quality(q: str) -> bool { q == "high" || q == "normal" || q == "low" }
+
+fn Server.load(mut s: Server) needs { lane.C } {
+    if !s.testing {
+        let h = lane.slurp("${s.cache}/home.wire") ?? ""
+        if h.starts_with("H ") { s.home_line = h }
+        let l = lane.slurp("${s.cache}/playlists.wire") ?? ""
+        if l.starts_with("L ") { s.playlists_line = l }
     }
     if s.state_path.is_empty() { return }
     let .Some(txt) = lane.slurp(s.state_path) else { return }
-    let v = std.json.Value.parse(txt) catch { _ => return }
-    if get_obj(v, "idx") is .Some(x) { s.idx = jnum(x) }
-    if get_obj(v, "pos") is .Some(x) { s.pos_ms = jnum(x) }
-    if get_obj(v, "shuffle") is .Some(x) { s.shuffle = jbool(x) }
-    if get_obj(v, "repeat") is .Some(x) { s.repeat = std.num.min(jnum(x), 2).to_u8() }
-    if get_obj(v, "quality") is .Some(x) {
-        let q = jstr(x)
-        if q == "high" || q == "normal" || q == "low" { s.quality = q }
-    }
-    if get_obj(v, "norm") is .Some(x) { s.norm = jbool(x) }
-    if get_obj(v, "queue") is .Some(q) {
-        for item in as_arr(q) {
-            if parse_track_obj(item) is .Some(t) { s.queue.push(t) }
-        }
-    }
-    if s.queue.is_empty() { s.idx = -1 }
-    else if s.idx >= s.queue.len().to_i64() { s.idx = 0 }
-    if s.current_track() is .Some(t) {
-        s.stopped = true
-        s.playing = false
-        s.dur_ms = (t.dur * 1000).to_i64()
-    }
+    let d = Doc.of(txt)
+    if !d.good() { return }
+    if d.get(1, "idx") != 0 { s.idx = d.number(d.get(1, "idx")) }
+    s.pos_ms = d.number(d.get(1, "pos"))
+    s.shuffle = d.is_true(d.get(1, "shuffle"))
+    s.repeat = std.num.clamp(d.number(d.get(1, "repeat")), 0, 2)
+    let q = d.own(d.get(1, "quality"))
+    if a_quality(q) { s.quality = q }
+    if d.get(1, "norm") != 0 { s.norm = d.is_true(d.get(1, "norm")) }
+    s.queue = d.tracks(d.get(1, "queue"))
+    if s.queue.is_empty() { s.idx = -1 } else if s.idx >= s.queue.len().to_i64() { s.idx = 0 }
+    if s.any() { s.dur_ms = s.queue[s.cur()].dur.to_i64() * 1000 }
+}
+fn Doc.tracks(mut d: Doc, l: u32) -> Vec<Track> {
+    let out: Vec<Track> = []
+    let i = d.first(l)
+    while i != 0 { if d.track(i) is .Some(t) { out.push(t) }; i = d.next(l, i) }
+    out
 }
 
-fn parse_track_obj(v: std.json.Value) -> Option<Track> {
-    let id = if get_obj(v, "id") is .Some(x) { jstr(x) } else { "" }
-    if id.is_empty() { return .None }
-    let title = if get_obj(v, "title") is .Some(x) { jstr(x) } else { "" }
-    let artist = if get_obj(v, "artist") is .Some(x) { jstr(x) } else { "" }
-    let album = if get_obj(v, "album") is .Some(x) { jstr(x) } else { "" }
-    let dur = if get_obj(v, "dur") is .Some(x) { jnum(x).to_u64() } else { 0 }
-    let art = if get_obj(v, "art") is .Some(x) { jstr(x) } else { "" }
-    let liked = if get_obj(v, "liked") is .Some(x) { jbool(x) } else { false }
-    let set_id = if get_obj(v, "set_id") is .Some(x) { jstr(x) } else { "" }
-    .Some(Track { id, title, artist, album, dur, art, liked, set_id })
-}
+// solver.js
 
-// ---------------------------------------------------------------- Warm JS Decipherer (solver.js)
-
-fn find_solver_path(home: str) -> str needs { lane.C, std.sys.Env } {
-    if std.sys.Env.var("MUSIC_SOLVER") is .Some(p) { return p }
+fn is_file(path: str, least: i64) -> bool needs { lane.C } {
     let st = lane.Stat { w: [0; 18] }
-    let p1 = "$home/.local/lib/apportd-music/solver.js"
-    if lane.C.stat(lane.z(p1), mut st) == 0 { return p1 }
-    let p2 = "$home/Projects/apportd/music/solver.js"
-    if lane.C.stat(lane.z(p2), mut st) == 0 { return p2 }
+    lane.C.stat(lane.z(path), mut st) == 0 && st.w[6] >= least
+}
+fn find_solver(home: str) -> str needs { lane.C, std.sys.Env } {
+    if std.sys.Env.var("MUSIC_SOLVER") is .Some(p) { return p }
+    for p in ["$home/.local/lib/apportd-music/solver.js", "$home/Projects/apportd/music/solver.js"] { if is_file(p, 0) { return p.clone() } }
     ""
 }
+/// Has it read YouTube's player.
+fn Server.use_script(mut s: Server, path: str) needs { lane.C } {
+    s.script = path.clone()
+    if s.solver == 0 || !s.solver_up || path.is_empty() { return }
+    s.kids.tell(s.solver, "{\"id\":1,\"player_file\":${lane.quoted(path)}}\n")
+    ()
+}
+/// The player from last time will do until we know which one YouTube has now.
+fn Server.start_solver(mut s: Server) needs { lane.C, Net } {
+    let old = "${s.cache}/tv-player-e03ac44d.js"
+    if is_file(old, 100001) { s.use_script(old) }
+    s.web.ask(false, "$YOUTUBE/iframe_api", s.plain_head(), "", false, 10 * lane.SECOND, s.now, Job { ask: .Frame })
+    ()
+}
+fn Server.plain_head(s: Server) -> str { "User-Agent: $REMIX_AGENT\r\n$GZIP" }
 
-fn Server.send_solver_load(mut s: Server, path: str) needs { lane.C } {
-    if s.solver_kid == 0 || !s.solver_booted || path.is_empty() { return }
-    let out = std.bytes.Bytes.with_capacity(path.len() + 48)
-    out.push_str("{\"id\":1,\"player_file\":")
-    lane.quote(mut out, path)
-    out.push_str("}\n")
-    s.kids.tell(s.solver_kid, out.to_str() ?? "")
+fn in_list(t: str) -> str { if t.is_empty() { "" } else { lane.quoted(t) } }
+/// Has the address of a song made good. False when nobody can.
+fn Server.solve(mut s: Server, move st: Stream, play: bool) -> bool needs { lane.C } {
+    if s.solver == 0 || !s.solver_ready { return false }
+    s.puzzle += 1
+    let words = "{\"id\":${s.puzzle},\"sigs\":[${in_list(st.sig)}],\"ns\":[${in_list(st.n)}]}\n"
+    s.puzzles.push(Puzzle { n: s.puzzle, play, stream: st })
+    s.kids.tell(s.solver, words)
+}
+
+fn Server.solver_says(mut s: Server, b: [u8]) needs { lane.C, Net } {
+    let d = Doc.of(b)
+    let ok = d.is_true(d.get(1, "ok"))
+    if d.is_true(d.get(1, "boot")) { s.solver_up = true; let p = s.script.clone(); s.use_script(p); return }
+    if d.is_true(d.get(1, "load")) {
+        if ok { s.solver_ready = true; if d.get(1, "sts") != 0 { s.solver_sts = d.number(d.get(1, "sts")) } }
+        return
+    }
+    let n = d.number(d.get(1, "id")).to_u64()
+    let .Some(at) = s.puzzles.find_index({ p => p.n == n }) else { return }
+    let p = s.puzzles.remove(at) catch { _ => return }
+    let sig = d.own(d.get(d.get(1, "sigs"), p.stream.sig))
+    let id = p.stream.id.clone()
+    if !ok || (!p.stream.sig.is_empty() && sig.is_empty()) { s.ask_direct(id, .Vision, p.play, false); return }
+    let st = p.stream
+    if !sig.is_empty() { st.url = with_param(st.url, st.sp, sig) }
+    let sn = if st.n.is_empty() { "" } else { d.own(d.get(d.get(1, "ns"), st.n)) }
+    if !sn.is_empty() { st.url = with_param(st.url, "n", sn) }
+    st.sp = ""
+    st.sig = ""
+    st.n = ""
+    st.expires = expiry(st.url)
+    s.found(move st, p.play)
+}
+
+// Where a song's sound comes from
+
+/// It is known where a song is.
+fn Server.found(mut s: Server, move st: Stream, play: bool) needs { lane.C, Net } {
+    let i = s.passer.know(move st, s.now)
+    s.passer.warm(mut s.web, i, s.now)
+    if play { s.start(i, true) } else { s.sync_next(); s.preload() }
+}
+
+fn finds(a: Ask) -> bool { a == .Remix || a == .Vision || a == .Ios }
+fn Server.finding(s: Server) -> u64 {
+    let n = s.puzzles.len()
+    for r in s.web.reqs { if finds(r.job.ask) { n += 1 } }
+    n
+}
+/// Whether a song is being looked for. When it is to `play`, that is remembered.
+fn Server.is_finding(mut s: Server, id: str, play: bool) -> bool {
+    let any = false
+    for r in mut s.web.reqs { if finds(r.job.ask) && r.job.id == id { any = true; if play { r.job.play = true } } }
+    for p in mut s.puzzles { if p.stream.id == id { any = true; if play { p.play = true } } }
+    for k in mut s.kids.all { if k.job.kid == .YtDlp && k.job.id == id { any = true; if play { k.job.play = true } } }
+    any
+}
+
+/// Finds out where a song is, and plays it if it is to.
+fn Server.find(mut s: Server, id: str, play: bool) needs { lane.C, Net } {
+    if id.is_empty() { return }
+    if s.passer.fresh(id, lane.unix()) is .Some(i) {
+        s.passer.warm(mut s.web, i, s.now)
+        if play { s.start(i, true) }
+        return
+    }
+    if s.is_finding(id, play) { return }
+    s.auth.refresh()
+    if s.auth.in() && s.solver_ready && s.solver_sts > 0 {
+        let body = asking_with("{\"videoId\":", id, "", "", ",\"contentCheckOk\":true,\"racyCheckOk\":true,\"playbackContext\":{\"contentPlaybackContext\":{\"html5Preference\":\"HTML5_PREF_WANTS\",\"signatureTimestamp\":${s.solver_sts}}},")
+        s.web.ask(true, "$YTM/youtubei/v1/player?prettyPrint=false&alt=json", s.auth.head(), body.view_of(), false, 10 * lane.SECOND, s.now, Job { ask: .Remix, id: id.clone(), play })
+        return
+    }
+    s.ask_direct(id, .Vision, play, false)
+}
+/// Asks as something whose addresses are good as they are.
+fn Server.ask_direct(mut s: Server, id: str, by: Client, play: bool, again: bool) needs { lane.C, Net } {
+    let (head, body) = player_asking(id, by, if by == .Vision { s.auth.visitor } else { "" })
+    s.web.ask(true, "$YOUTUBE/youtubei/v1/player?prettyPrint=false&alt=json", head, body, false, 10 * lane.SECOND, s.now, Job { ask: if by == .Vision { .Vision } else { .Ios }, id: id.clone(), play, again })
     ()
 }
 
-fn Server.start_player_bootstrap(mut s: Server) needs { lane.C, Net } {
-    if s.solver_path.is_empty() { return }
-    // Check if we already have a cached player JS so solver warms up immediately
-    let st = lane.Stat { w: [0; 18] }
-    let fallback_js = "${s.cache_dir}/tv-player-e03ac44d.js"
-    if lane.C.stat(lane.z(fallback_js), mut st) == 0 && st.w[6] > 100000 {
-        s.solver_player_file = fallback_js.clone()
-        s.send_solver_load(fallback_js)
-    }
-    // Also check YouTube's latest player ID from iframe_api in the background
-    let hdrs: Vec<(str, str)> = [("User-Agent", WEB_REMIX_UA), ("Accept-Encoding", "gzip")]
-    let rid = s.http.start("GET", "$YT_ORIGIN/iframe_api", hdrs, [], false, 10 * lane.SECOND, s.now)
-    if rid != 0 { s.api_jobs.push(ApiJob { req_id: rid, kind: .IframeApi, started_us: s.now }) }
-}
-
-fn Server.request_solve(mut s: Server, vid: str, want_play: bool, cs: CipherStream) -> bool needs { lane.C } {
-    if s.solver_kid == 0 || !s.solver_ready { return false }
-    s.solver_seq += 1
-    let sid = s.solver_seq
-    let out = std.bytes.Bytes.with_capacity(256)
-    out.push_str("{\"id\":"); out.push_u64(sid)
-    out.push_str(",\"sigs\":[")
-    if !cs.sig_val.is_empty() { lane.quote(mut out, cs.sig_val) }
-    out.push_str("],\"ns\":[")
-    if !cs.n_val.is_empty() { lane.quote(mut out, cs.n_val) }
-    out.push_str("]}\n")
-    s.pending_solves.push(PendingSolve { solve_id: sid, video_id: vid.clone(), want_play, cipher: cs.clone() })
-    s.kids.tell(s.solver_kid, out.to_str() ?? "")
-}
-
-fn Server.on_solver_line(mut s: Server, line: str) needs { lane.C, Net } {
-    let v = std.json.Value.parse(line) catch { _ => return }
-    if get_obj(v, "boot") is .Some(b) && jbool(b) {
-        s.solver_booted = true
-        if !s.solver_player_file.is_empty() { s.send_solver_load(s.solver_player_file) }
-        return
-    }
-    if get_obj(v, "load") is .Some(ld) && jbool(ld) {
-        if get_obj(v, "ok") is .Some(okv) && jbool(okv) {
-            s.solver_ready = true
-            if get_obj(v, "sts") is .Some(stsv) { s.solver_sts = jnum(stsv).to_u64() }
-        }
-        return
-    }
-    let sid = if get_obj(v, "id") is .Some(x) { jnum(x).to_u64() } else { 0 }
-    if sid == 0 { return }
-    let idx: i64 = -1
-    for i in 0..s.pending_solves.len() { if s.pending_solves[i].solve_id == sid { idx = i.to_i64(); break } }
-    if idx < 0 { return }
-    let ps = s.pending_solves.remove(idx.to_u64()) catch { _ => return }
-    let ok = if get_obj(v, "ok") is .Some(x) { jbool(x) } else { false }
-    if !ok {
-        s.fallback_after_web_remix(ps.video_id, ps.want_play)
-        return
-    }
-    let url = ps.cipher.base_url.clone()
-    if !ps.cipher.sig_val.is_empty() {
-        let solved_sig = ""
-        if get_obj(v, "sigs") is .Some(so) {
-            if get_obj(so, ps.cipher.sig_val) is .Some(sv) { solved_sig = jstr(sv) }
-        }
-        if solved_sig.is_empty() {
-            s.fallback_after_web_remix(ps.video_id, ps.want_play)
-            return
-        }
-        url = set_query_param(url, ps.cipher.sp, solved_sig)
-    }
-    if !ps.cipher.n_val.is_empty() {
-        if get_obj(v, "ns") is .Some(no) {
-            if get_obj(no, ps.cipher.n_val) is .Some(nv) {
-                let sn = jstr(nv)
-                if !sn.is_empty() { url = set_query_param(url, "n", sn) }
+/// YouTube has said where a song is, or why not.
+fn Server.on_player(mut s: Server, move a: Answer<Job>) needs { lane.C, Net } {
+    let by: Client = if a.job.ask == .Remix { .Remix } else if a.job.ask == .Vision { .Vision } else { .Ios }
+    let id = a.job.id.clone()
+    let play = a.job.play
+    if a.ok && a.status == 200 {
+        let d = Doc.new(move a.body)
+        let p = d.player(id, by, s.quality)
+        if p.ok && (by == .Remix || p.best is .Some(_)) {
+            for t in mut s.queue { if t.part(ID) == d.see(d.keep(id)) { t.fill(d.see(p.about.title), d.see(p.about.sub), "", d.see(p.about.art), p.about.dur) } }
+            if p.best is .Some(st) {
+                if st.sp.is_empty() { s.found(st, play); return }
+                if s.solve(st, play) { return }
             }
         }
-    }
-    let st = StreamInfo {
-        id: ps.video_id.clone(), url: url.clone(), ua: ps.cipher.ua, mime: ps.cipher.mime,
-        itag: ps.cipher.itag, bitrate: ps.cipher.bitrate, length: ps.cipher.length,
-        dur_ms: ps.cipher.dur_ms, expires_at: parse_expiry_url(url), ranged: true,
-        source: "web_remix", loudness_tenths: ps.cipher.loudness_tenths,
-        playback_url: ps.cipher.playback_url,
-    }
-    s.proxy.register(st.clone(), s.now)
-    s.proxy.warm(mut s.http, ps.video_id, s.now)
-    if ps.want_play {
-        s.start_mpv_stream(ps.video_id, st)
-    } else {
-        s.sync_gapless_next()
-        s.schedule_preloads()
-    }
-}
-
-// ---------------------------------------------------------------- Stream resolution & Smart Preloader
-
-fn Server.resolving_count(s: Server) -> u64 {
-    let n: u64 = 0
-    for j in s.api_jobs {
-        if j.kind == .PlayerWebRemix || j.kind == .PlayerVision || j.kind == .PlayerIos { n += 1 }
-    }
-    n + s.pending_solves.len()
-}
-
-fn Server.ytdlp_count(s: Server) -> u64 {
-    let n: u64 = 0
-    for k in s.kids.all { if k.job.kind == .YtDlp { n += 1 } }
-    n
-}
-
-fn Server.is_resolving(s: Server, vid: str) -> bool {
-    for j in s.api_jobs {
-        if (j.kind == .PlayerWebRemix || j.kind == .PlayerVision || j.kind == .PlayerIos) && j.video_id == vid { return true }
-    }
-    for ps in s.pending_solves { if ps.video_id == vid { return true } }
-    for k in s.kids.all { if k.job.kind == .YtDlp && k.job.video_id == vid { return true } }
-    false
-}
-
-/// Ensures `vid` has a fresh resolved stream and (if `want_play`) starts playback immediately.
-fn Server.resolve_stream(mut s: Server, vid: str, want_play: bool) needs { lane.C, Net } {
-    if vid.is_empty() { return }
-    let now_u = lane.unix()
-    if s.proxy.get_stream(vid, now_u) is .Some(st) {
-        s.proxy.warm(mut s.http, vid, s.now)
-        if want_play { s.start_mpv_stream(vid, st) }
-        return
-    }
-    if s.is_resolving(vid) {
-        if want_play {
-            for j in mut s.api_jobs {
-                if (j.kind == .PlayerWebRemix || j.kind == .PlayerVision || j.kind == .PlayerIos) && j.video_id == vid { j.want_play = true }
+        if by == .Vision {
+            if p.login && !p.visitor.is_empty() && !a.job.again {
+                s.auth.keep_visitor(p.visitor)
+                s.ask_direct(id, .Vision, play, true)
+                return
             }
-            for ps in mut s.pending_solves { if ps.video_id == vid { ps.want_play = true } }
-            for k in mut s.kids.all { if k.job.kind == .YtDlp && k.job.video_id == vid { k.job.want_play = true } }
+            if p.premium { s.ask_ytdlp(id, play); return }
         }
-        return
     }
-    // PRIMARY PATH: signed-in WEB_REMIX + warm solver.js (~250 ms cold, 295 kbps Music Premium Opus 774!)
-    s.auth.reload_cookie()
-    if s.auth.signed_in() && s.solver_ready && s.solver_sts > 0 {
-        let rid = s.http.start(
-            "POST", "$YTM_ORIGIN/youtubei/v1/player?prettyPrint=false&alt=json",
-            s.auth.ytm_headers(), body_player_web_remix(vid, s.solver_sts), false, 10 * lane.SECOND, s.now,
-        )
-        if rid != 0 {
-            s.api_jobs.push(ApiJob { req_id: rid, kind: .PlayerWebRemix, video_id: vid.clone(), want_play, started_us: s.now })
+    match by { .Remix => s.ask_direct(id, .Vision, play, false), .Vision => s.ask_direct(id, .Ios, play, false), _ => s.ask_ytdlp(id, play) }
+}
+
+fn Server.ask_ytdlp(mut s: Server, id: str, play: bool) needs { lane.C, Net } {
+    let n: u64 = 0
+    for k in s.kids.all { if k.job.kid == .YtDlp { n += 1 } }
+    if n >= (if play { 2 } else { 1 }) { return }
+    s.auth.refresh()
+    s.cookie_files += 1
+    let file = "/tmp/apportd-music-c-${lane.C.me()}-${s.cookie_files}.txt"
+    let words: Vec<str> = ["yt-dlp", "--no-warnings", "--no-playlist", "-f", "bestaudio[acodec=opus]/bestaudio", "--extractor-args", "youtube:player_client=web_music;player_skip=webpage;skip=hls,dash", "-j"]
+    if s.auth.in() && write_cookies(s.auth.cookie, file) { words.push("--cookies"); words.push(file.clone()) } else { file = "" }
+    words.push("https://www.youtube.com/watch?v=$id")
+    if s.kids.run(words, KidJob { kid: .YtDlp, id: id.clone(), cookies: file.clone(), play }, false, true, s.now, 25 * lane.SECOND) == 0 { forget(file) }
+}
+fn forget(file: str) needs { Net } { if !file.is_empty() { Net.unlink(lane.z(file)); () } }
+
+fn Server.on_ytdlp(mut s: Server, out: [u8], ok: bool, id: str, play: bool) needs { lane.C, Net } {
+    if ok {
+        let d = Doc.of(out)
+        if d.ytdlp(id) is .Some((st, it)) {
+            let i: [u8] = id
+            for t in mut s.queue { if t.part(ID) == i { t.fill(d.see(it.title), d.see(it.sub), "", d.see(it.art), it.dur) } }
+            let at = s.passer.know(st, s.now)
+            s.passer.warm(mut s.web, at, s.now)
+            if play { s.start(at, true) } else { s.sync_next() }
             return
         }
     }
-    s.fallback_after_web_remix(vid, want_play)
+    if !play || !s.is_cur(id) { return }
+    s.loading = false
+    s.playing = false
+    s.mpv.stop()
+    s.err = "Could not play this track"
+    s.tell_state()
 }
 
-fn Server.fallback_after_web_remix(mut s: Server, vid: str, want_play: bool) needs { lane.C, Net } {
-    let use_ios = s.visionos_cooldown_until > s.now
-    let (hdrs, body) = player_request(vid, use_ios, if use_ios { "" } else { s.auth.visitor })
-    let rid = s.http.start("POST", "$YT_ORIGIN/youtubei/v1/player?prettyPrint=false&alt=json", hdrs, body, false, 10 * lane.SECOND, s.now)
-    if rid != 0 {
-        s.api_jobs.push(ApiJob {
-            req_id: rid, kind: if use_ios { .PlayerIos } else { .PlayerVision },
-            video_id: vid.clone(), want_play, started_us: s.now,
-        })
-    }
-}
+// Playing
 
-fn Server.spawn_ytdlp(mut s: Server, vid: str, want_play: bool) needs { lane.C, Net } {
-    let max_run: u64 = if want_play { 2 } else { 1 }
-    if s.ytdlp_count() >= max_run { return }
-    s.auth.reload_cookie()
-    s.ytdlp_seq += 1
-    let cfile = "/tmp/apportd-music-c-${lane.C.me()}-${s.ytdlp_seq}.txt"
-    let args: Vec<str> = [
-        "yt-dlp", "--no-warnings", "--no-playlist",
-        "-f", "bestaudio[acodec=opus]/bestaudio",
-        "--extractor-args", "youtube:player_client=web_music;player_skip=webpage;skip=hls,dash",
-        "-j",
-    ]
-    if s.auth.signed_in() && write_netscape_cookies(s.auth.cookie, cfile) {
-        args.push("--cookies")
-        args.push(cfile.clone())
-    } else {
-        cfile = ""
-    }
-    args.push("https://www.youtube.com/watch?v=$vid")
-    let n = s.kids.run(args, KidAbout { kind: .YtDlp, video_id: vid.clone(), cookie_file: cfile.clone(), want_play }, false, true, s.now, 25 * lane.SECOND)
-    if n == 0 && !cfile.is_empty() { Net.unlink(lane.z(cfile)); () }
-}
+/// All songs are made as loud as YouTube wants them; none is made louder.
+fn Server.level(mut s: Server, i: u64) needs { lane.C } { s.mpv.gain(if s.norm { std.num.min(-s.passer.all[i].stream.loud, 0) } else { 0 }) }
 
-fn Server.apply_loudness(mut s: Server, st: StreamInfo) needs { lane.C } {
-    if !s.norm || st.loudness_tenths == 0 {
-        s.mpv.set_gain_db(0)
-        return
-    }
-    // Target -14 LUFS (loudnessDb is relative to -14 LUFS on YouTube, so gain = -loudnessDb, capped at 0 dB boost for loudness > 0)
-    let gain = if st.loudness_tenths > 0 { -st.loudness_tenths } else { 0 }
-    s.mpv.set_gain_db(gain)
+/// mpv gets song `i`. All it has to know goes in one piece.
+fn Server.load_song(mut s: Server, i: u64) needs { lane.C } {
+    s.mpv.hold = true
+    s.level(i)
+    let url = if s.passer.all[i].stream.length > 0 && s.passer.fd >= 0 { s.passer.url(s.passer.all[i].stream.id) } else { s.passer.all[i].stream.url.clone() }
+    s.mpv.order("\"loadfile\",${lane.quoted(url)},\"replace\"")
+    s.mpv.pause(false)
+    if s.seek_to > 0 { s.mpv.seek(s.seek_to); s.seek_to = -1 }
+    s.mpv.hold = false
+    s.mpv.flush()
 }
-
-fn Server.start_mpv_stream(mut s: Server, vid: str, st: StreamInfo) needs { lane.C, Net } {
-    let .Some(cur) = s.current_track() else { return }
-    if cur.id != vid { return }
+/// Starts song `i`, when it is still the one that is wanted. `load`: mpv doesn't have it yet.
+fn Server.start(mut s: Server, i: u64, load: bool) needs { lane.C, Net } {
+    if !s.is_cur(s.passer.all[i].stream.id) { return }
+    if load { s.load_song(i) }
     s.err = ""
-    s.gapless_id = ""
-    if st.dur_ms > 0 && s.dur_ms == 0 { s.dur_ms = st.dur_ms.to_i64() }
-    s.apply_loudness(st)
-    let play_url = if st.ranged && st.length > 0 && s.proxy.listen_fd >= 0 {
-        s.proxy.url_for(vid)
-    } else {
-        st.url.clone()
-    }
-    s.mpv.load_replace(play_url)
-    if s.pending_seek > 0 {
-        s.mpv.seek_ms(s.pending_seek)
-        s.pending_seek = -1
-    }
+    s.appended = ""
+    if s.dur_ms == 0 { s.dur_ms = s.passer.all[i].stream.dur_ms.to_i64() }
     s.loading = false
     s.playing = true
     s.stopped = false
     s.pos_at = unix_ms()
-    s.mpris.emit_seeked(std.num.max(s.pos_ms, 0) * 1000)
-    s.broadcast_state()
-    s.sync_gapless_next()
-    s.schedule_preloads()
+    s.mpris.jumped(std.num.max(s.pos_ms, 0) * 1000)
+    s.tell_state()
+    s.sync_next()
+    s.preload()
 }
 
-/// Appends the next queue track into mpv's internal playlist once its 256 KiB head is ready
-/// so natural transitions have a true 0 ms gap!
-fn Server.sync_gapless_next(mut s: Server) needs { lane.C } {
-    if s.stopped || s.loading || s.repeat == 2 || s.idx < 0 || s.queue.is_empty() {
-        if !s.gapless_id.is_empty() { s.gapless_id = ""; s.mpv.clear_playlist() }
-        return
-    }
-    let next_idx: i64 = if s.idx + 1 < s.queue.len().to_i64() { s.idx + 1 }
-        else if s.repeat == 1 && s.queue.len() > 1 { 0 } else { -1 }
-    if next_idx < 0 {
-        if !s.gapless_id.is_empty() { s.gapless_id = ""; s.mpv.clear_playlist() }
-        return
-    }
-    let next_id = s.queue[next_idx.to_u64()].id.clone()
-    if next_id == s.gapless_id { return }
-    if s.proxy.has_head(next_id) && s.proxy.listen_fd >= 0 {
-        s.mpv.clear_playlist()
-        s.mpv.load_append(s.proxy.url_for(next_id))
-        s.gapless_id = next_id
-    } else if !s.gapless_id.is_empty() {
-        s.gapless_id = ""
-        s.mpv.clear_playlist()
-    }
+/// Nothing stands behind the song in mpv's list any more.
+fn Server.unappend(mut s: Server) needs { lane.C } { if !s.appended.is_empty() { s.appended = ""; s.mpv.clear() } }
+
+/// Appends the next song to mpv's own list as soon as its beginning is here, so that nothing is heard between two.
+fn Server.sync_next(mut s: Server) needs { lane.C } {
+    let n = s.following()
+    if s.stopped || s.loading || s.repeat == 2 || s.idx < 0 || n >= s.queue.len() { s.unappend(); return }
+    let id = text_of(s.queue[n].part(ID))
+    if id == s.appended { return }
+    if !s.passer.has(id) || s.passer.fd < 0 { s.unappend(); return }
+    s.mpv.hold = true
+    s.mpv.clear()
+    s.mpv.append(s.passer.url(id))
+    s.mpv.hold = false
+    s.mpv.flush()
+    s.appended = id
 }
 
-/// Preloads next 2 queue tracks, previous track, and top visible screen tracks into RAM!
-fn Server.schedule_preloads(mut s: Server) needs { lane.C, Net } {
+/// Gets the beginnings of what may be played next: two songs on, one back, and what the phone shows.
+fn Server.preload(mut s: Server) needs { lane.C, Net } {
     let want: Vec<str> = []
-    if s.idx >= 0 && !s.queue.is_empty() {
-        let cur = s.idx.to_u64()
-        if cur + 1 < s.queue.len() { want.push(s.queue[cur + 1].id.clone()) }
-        if cur + 2 < s.queue.len() { want.push(s.queue[cur + 2].id.clone()) }
-        if cur > 0 { want.push(s.queue[cur - 1].id.clone()) }
+    let n = s.queue.len()
+    if s.idx >= 0 && n > 0 {
+        let c = s.idx.to_u64()
+        for i in [c + 1, c + 2, c.wrapping_sub(1)] { if i < n { want.push(text_of(s.queue[i].part(ID))) } }
     }
-    for h in s.visible_hints {
-        if want.len() >= 7 { break }
-        if !want.contains(h) { want.push(h.clone()) }
-    }
-    let now_u = lane.unix()
-    for vid in want {
-        if s.proxy.has_head(vid) { continue }
-        if s.proxy.get_stream(vid, now_u) is .Some(_) {
-            s.proxy.warm(mut s.http, vid, s.now)
-            continue
-        }
-        if s.resolving_count() >= 4 { break }
-        s.resolve_stream(vid, false)
+    for h in s.seen { if want.len() < 7 && !holds(want, h) { want.push(h.clone()) } }
+    let unix = lane.unix()
+    for id in want {
+        if s.passer.has(id) { continue }
+        if s.passer.fresh(id, unix) is .Some(i) { s.passer.warm(mut s.web, i, s.now); continue }
+        if s.finding() >= 4 { break }
+        s.find(id, false)
     }
 }
 
-// ---------------------------------------------------------------- Playback & Queue actions
+fn Server.halt(mut s: Server, stopped: bool) needs { lane.C } {
+    s.mpv.stop()
+    s.playing = false
+    s.loading = false
+    if stopped { s.stopped = true }
+    s.appended = ""
+    s.tell_state()
+}
 
-fn Server.play_current(mut s: Server) needs { lane.C, Net } {
-    let .Some(cur) = s.current_track() else {
-        s.playing = false; s.loading = false; s.stopped = true; s.gapless_id = ""; s.mpv.stop(); s.broadcast_state(); return
-    }
+/// Plays the song the queue stands at.
+fn Server.play(mut s: Server) needs { lane.C, Net } {
+    if !s.any() { s.halt(true); return }
+    let c = s.cur()
+    let id = text_of(s.queue[c].part(ID))
+    let ready = s.passer.fresh(id, lane.unix())
+    s.pos_ms = std.num.max(s.seek_to, 0)
+    // mpv first: a song that is here is heard at once, and an old one never sounds under the new one's cover.
+    if ready is .Some(i) { s.load_song(i) } else { s.mpv.stop() }
     s.stopped = false
     s.playing = true
-    s.gapless_id = ""
-    s.history_pinged_id = ""
-    let ready_now = s.proxy.get_stream(cur.id, lane.unix()) is .Some(_)
-    s.loading = !ready_now
-    // CRITICAL BUGFIX: if the new song is not cached yet, stop the old song in mpv IMMEDIATELY
-    // so the old audio never keeps playing underneath the new track's album cover & lyrics!
-    if !ready_now { s.mpv.stop() }
-    s.pos_ms = if s.pending_seek > 0 { s.pending_seek } else { 0 }
-    s.dur_ms = (cur.dur * 1000).to_i64()
+    s.loading = ready is .None
+    s.appended = ""
+    s.counted = ""
+    s.dur_ms = s.queue[c].dur.to_i64() * 1000
     s.pos_at = unix_ms()
-    s.last_broadcast_pos = s.pos_ms
+    s.told_pos = s.pos_ms
     s.err = ""
-    s.mpris.emit_seeked(s.pos_ms * 1000)
-    s.broadcast_state()
-    s.mark_dirty()
-    s.resolve_stream(cur.id, true)
-    s.schedule_preloads()
+    s.mpris.jumped(s.pos_ms * 1000)
+    s.tell_state()
+    s.dirty()
+    if ready is .Some(i) { s.passer.warm(mut s.web, i, s.now); s.start(i, false) } else { s.find(id, true); s.preload() }
 }
+fn Server.play_at(mut s: Server, i: i64) needs { lane.C, Net } { s.idx = i; s.seek_to = -1; s.play() }
 
-fn Server.cmd_next(mut s: Server) needs { lane.C, Net } {
+fn Server.next(mut s: Server) needs { lane.C, Net } {
     if s.queue.is_empty() { return }
-    if s.idx + 1 < s.queue.len().to_i64() {
-        s.idx += 1
-    } else if s.repeat == 1 {
-        s.idx = 0
-    } else {
-        s.playing = false; s.loading = false; s.gapless_id = ""; s.mpv.stop(); s.broadcast_state(); return
-    }
-    s.pending_seek = -1
-    s.play_current()
+    if s.idx + 1 < s.queue.len().to_i64() { s.play_at(s.idx + 1) } else if s.repeat == 1 { s.play_at(0) } else { s.halt(false) }
 }
-
-fn Server.cmd_prev(mut s: Server) needs { lane.C, Net } {
+fn Server.previous(mut s: Server) needs { lane.C, Net } {
     if s.queue.is_empty() { return }
-    if s.pos_ms > 3000 {
-        s.pos_ms = 0
-        s.pos_at = unix_ms()
-        s.mpv.seek_ms(0)
-        s.mpris.emit_seeked(0)
-        s.broadcast_state()
-        return
-    }
-    if s.idx > 0 { s.idx -= 1 }
-    else if s.repeat == 1 { s.idx = s.queue.len().to_i64() - 1 }
-    else { s.pos_ms = 0; s.mpv.seek_ms(0); s.broadcast_state(); return }
-    s.pending_seek = -1
-    s.play_current()
+    if s.pos_ms <= 3000 && s.idx > 0 { s.play_at(s.idx - 1); return }
+    if s.pos_ms <= 3000 && s.repeat == 1 { s.play_at(s.queue.len().to_i64() - 1); return }
+    s.mpv.seek(0)
+    let far = s.pos_ms > 3000
+    s.pos_ms = 0
+    if far { s.pos_at = unix_ms(); s.mpris.jumped(0) }
+    s.tell_state()
 }
-
-fn Server.cmd_toggle(mut s: Server) needs { lane.C, Net } {
-    if s.stopped && s.current_track() is .Some(_) {
-        s.play_current()
-        return
-    }
-    if s.current_track() is .None { return }
-    s.playing = !s.playing
+fn Server.pause(mut s: Server, on: bool) needs { lane.C, Net } {
+    if !s.any() { return }
+    if !on && s.stopped { s.play(); return }
+    s.mpv.pause(on)
+    s.playing = !on
     s.pos_at = unix_ms()
-    s.mpv.set_pause(!s.playing)
-    s.broadcast_state()
+    s.tell_state()
 }
-
-fn Server.cmd_set_pause(mut s: Server, paused: bool) needs { lane.C, Net } {
-    if s.current_track() is .None { return }
-    if !paused && s.stopped { s.play_current(); return }
-    s.playing = !paused
+fn Server.toggle(mut s: Server) needs { lane.C, Net } { s.pause(!s.stopped && s.playing) }
+fn Server.seek(mut s: Server, ms: i64) needs { lane.C } {
+    let to = std.num.max(0, if s.dur_ms > 0 { std.num.min(ms, s.dur_ms) } else { ms })
+    if s.loading { s.seek_to = to } else { s.mpv.seek(to) }
+    s.pos_ms = to
     s.pos_at = unix_ms()
-    s.mpv.set_pause(paused)
-    s.broadcast_state()
+    s.mpris.jumped(to * 1000)
+    s.tell_state()
+}
+fn Server.volume(mut s: Server, v: i64) needs { lane.C } {
+    let to = std.num.clamp(v, 0, 90)
+    if !s.testing && s.controls != 0 { s.kids.tell(s.controls, "omace volume $to\n"); () }
+    if to > 0 { s.vol_before = to }
+    s.vol = to
+    s.muted = to == 0
+    s.tell_state()
+}
+fn Server.mute(mut s: Server, how: [u8]) needs { lane.C } {
+    if how == b"on" || (how != b"off" && !s.muted) {
+        if s.vol > 0 { s.vol_before = s.vol }
+        s.volume(0)
+    } else { s.volume(if s.vol_before > 0 { s.vol_before } else { 40 }) }
 }
 
-fn Server.cmd_seek(mut s: Server, ms: i64) needs { lane.C } {
-    let clamped = std.num.max(0, if s.dur_ms > 0 { std.num.min(ms, s.dur_ms) } else { ms })
-    s.pos_ms = clamped
-    s.pos_at = unix_ms()
-    if s.loading { s.pending_seek = clamped } else { s.mpv.seek_ms(clamped) }
-    s.mpris.emit_seeked(clamped * 1000)
-    s.broadcast_state()
+@overflow(wrap) fn Server.dice(mut s: Server) -> u64 {
+    s.random = s.random * 6364136223846793005 + 1442695040888963407
+    s.random >> 16
 }
-
-fn Server.cmd_vol(mut s: Server, v: i64) needs { lane.C } {
-    let clamped = std.num.clamp(v, 0, 90)
-    if clamped > 0 { s.pre_mute_vol = clamped }
-    s.vol = clamped
-    s.muted = clamped == 0
-    if !s.test_mode && s.ctrl_kid != 0 {
-        s.kids.tell(s.ctrl_kid, "omace volume $clamped\n")
-        ()
-    }
-    s.broadcast_state()
-}
-
-fn Server.cmd_mute(mut s: Server, mode: str) needs { lane.C } {
-    let want_mute = if mode == "on" { true } else if mode == "off" { false } else { !s.muted }
-    if want_mute {
-        if s.vol > 0 { s.pre_mute_vol = s.vol }
-        s.cmd_vol(0)
-    } else {
-        let target = if s.pre_mute_vol > 0 { s.pre_mute_vol } else { 40 }
-        s.cmd_vol(target)
-    }
-}
-
-fn Server.cmd_shuffle(mut s: Server) needs { lane.C, Net } {
+/// Mixes what is still to come.
+fn Server.mix(mut s: Server) needs { lane.C, Net } {
     s.shuffle = !s.shuffle
-    // True Fisher-Yates shuffle of remaining upcoming queue tracks after idx!
-    if s.shuffle && s.queue.len() > 2 {
-        let start = if s.idx >= 0 { s.idx.to_u64() + 1 } else { 0 }
-        if start + 1 < s.queue.len() {
-            let i = s.queue.len() - 1
-            while i > start {
-                let span = i - start + 1
-                let j = start + (s.next_rand() % span)
-                if j != i {
-                    let tmp = s.queue[i].clone()
-                    s.queue[i] = s.queue[j].clone()
-                    s.queue[j] = tmp
-                }
-                i -= 1
-            }
-            s.sync_gapless_next()
-            s.broadcast_queue()
-            s.schedule_preloads()
+    let from = (std.num.max(s.idx, -1) + 1).to_u64()
+    if s.shuffle && s.queue.len() > 2 && from + 1 < s.queue.len() {
+        let i = s.queue.len() - 1
+        while i > from {
+            let j = from + s.dice() % (i - from + 1)
+            if j != i { s.queue.swap(i, j) }
+            i -= 1
         }
+        s.sync_next()
+        s.tell_queue()
+        s.preload()
     }
-    s.mark_dirty()
-    s.broadcast_state()
+    s.dirty()
+    s.tell_state()
 }
 
-fn Server.poll_sys_vol(mut s: Server) needs { lane.C } {
-    if s.test_mode { return }
-    for k in s.kids.all { if k.job.kind == .InitVol { return } }
-    s.kids.run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], KidAbout { kind: .InitVol }, false, true, s.now, 3 * lane.SECOND)
+fn Server.ask_volume(mut s: Server) needs { lane.C } {
+    if s.testing { return }
+    for k in s.kids.all { if k.job.kid == .Volume { return } }
+    s.kids.run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], KidJob { kid: .Volume }, false, true, s.now, 3 * lane.SECOND)
     ()
 }
 
-// ---------------------------------------------------------------- YouTube Music API requests
+// What we ask YouTube Music
 
-fn Server.fetch_home(mut s: Server) needs { lane.C, Net } {
-    s.auth.reload_cookie()
-    let rid = s.http.start("POST", "$YTM_ORIGIN/youtubei/v1/browse?prettyPrint=false", s.auth.ytm_headers(), body_browse("FEmusic_home", ""), false, 12 * lane.SECOND, s.now)
-    if rid != 0 { s.api_jobs.push(ApiJob { req_id: rid, kind: .Home, started_us: s.now }) }
+fn Server.ask(mut s: Server, what: str, body: std.bytes.Bytes, limit: i64, move job: Job) needs { lane.C, Net } {
+    s.web.ask(true, "$YTM/youtubei/v1/$what?prettyPrint=false", s.auth.head(), body.view_of(), false, limit * lane.SECOND, s.now, job)
+    ()
+}
+fn Server.browse(mut s: Server, id: str, params: str, move job: Job) needs { lane.C, Net } {
+    s.auth.refresh()
+    s.ask("browse", asking(["browseId", id, "params", params], ""), 12, job)
+}
+fn Server.ask_home(mut s: Server) needs { lane.C, Net } { s.browse("FEmusic_home", "", Job { ask: .Home }) }
+fn Server.ask_playlists(mut s: Server) needs { lane.C, Net } { s.browse("FEmusic_liked_playlists", "", Job { ask: .Playlists }) }
+fn Server.ask_liked(mut s: Server) needs { lane.C, Net } { s.auth.refresh(); if s.auth.in() { s.browse("VLLM", "", Job { ask: .Liked }) } }
+/// What plays after a song or in a list.
+fn Server.ask_next(mut s: Server, id: str, list: str, params: str, limit: i64, move job: Job) needs { lane.C, Net } {
+    s.auth.refresh()
+    s.ask("next", asking(["videoId", id, "playlistId", list, "params", params], "\"isAudioOnly\":true,"), limit, job)
+}
+fn Server.search(mut s: Server, conn: u64, tag: str, scope: str, words: str) needs { lane.C, Net } {
+    if words.is_empty() { return }
+    s.auth.refresh()
+    s.ask("search", asking(["query", words, "params", scope_params(scope)], ""), 10, Job { ask: .Search, conn, tag: tag.clone(), a: words.clone(), b: scope.clone() })
 }
 
-fn Server.fetch_home_chip(mut s: Server, conn: u64, req_id: str, params: str) needs { lane.C, Net } {
-    s.auth.reload_cookie()
-    let rid = s.http.start("POST", "$YTM_ORIGIN/youtubei/v1/browse?prettyPrint=false", s.auth.ytm_headers(), body_browse("FEmusic_home", params), false, 12 * lane.SECOND, s.now)
-    if rid != 0 { s.api_jobs.push(ApiJob { req_id: rid, kind: .HomeChip, conn, client_req: req_id.clone(), started_us: s.now }) }
-}
-
-fn Server.fetch_explore(mut s: Server) needs { lane.C, Net } {
-    s.auth.reload_cookie()
-    let rid = s.http.start("POST", "$YTM_ORIGIN/youtubei/v1/browse?prettyPrint=false", s.auth.ytm_headers(), body_browse("FEmusic_explore", ""), false, 12 * lane.SECOND, s.now)
-    if rid != 0 { s.api_jobs.push(ApiJob { req_id: rid, kind: .Explore, started_us: s.now }) }
-}
-
-fn Server.fetch_playlists(mut s: Server) needs { lane.C, Net } {
-    s.auth.reload_cookie()
-    let rid = s.http.start("POST", "$YTM_ORIGIN/youtubei/v1/browse?prettyPrint=false", s.auth.ytm_headers(), body_browse("FEmusic_liked_playlists", ""), false, 12 * lane.SECOND, s.now)
-    if rid != 0 { s.api_jobs.push(ApiJob { req_id: rid, kind: .Playlists, started_us: s.now }) }
-}
-
-fn Server.fetch_library_tab(mut s: Server, conn: u64, req_id: str, tab: str) needs { lane.C, Net } {
-    let bid = if tab == "albums" { "FEmusic_liked_albums" }
-        else if tab == "artists" { "FEmusic_library_corpus_artists" }
-        else if tab == "history" { "FEmusic_history" }
-        else if tab == "songs" { "VLLM" }
-        else { "FEmusic_liked_playlists" }
-    s.auth.reload_cookie()
-    let rid = s.http.start("POST", "$YTM_ORIGIN/youtubei/v1/browse?prettyPrint=false", s.auth.ytm_headers(), body_browse(bid, ""), false, 12 * lane.SECOND, s.now)
-    if rid != 0 { s.api_jobs.push(ApiJob { req_id: rid, kind: .LibraryTab, conn, client_req: req_id.clone(), extra: tab.clone(), started_us: s.now }) }
-    else { s.say_to(conn, "A $req_id {\"err\":\"bad library request\"}") }
-}
-
-fn Server.sync_liked(mut s: Server) needs { lane.C, Net } {
-    s.auth.reload_cookie()
-    if !s.auth.signed_in() { return }
-    let rid = s.http.start("POST", "$YTM_ORIGIN/youtubei/v1/browse?prettyPrint=false", s.auth.ytm_headers(), body_browse("VLLM", ""), false, 12 * lane.SECOND, s.now)
-    if rid != 0 { s.api_jobs.push(ApiJob { req_id: rid, kind: .LikedSync, started_us: s.now }) }
-}
-
-fn Server.fetch_browse(mut s: Server, conn: u64, req_id: str, browse_id: str, params: str) needs { lane.C, Net } {
-    s.auth.reload_cookie()
-    let rid = s.http.start("POST", "$YTM_ORIGIN/youtubei/v1/browse?prettyPrint=false", s.auth.ytm_headers(), body_browse(browse_id, params), false, 12 * lane.SECOND, s.now)
-    if rid != 0 {
-        s.api_jobs.push(ApiJob { req_id: rid, kind: .Browse, conn, client_req: req_id.clone(), extra: browse_id.clone(), started_us: s.now })
-    } else {
-        s.say_to(conn, "A $req_id {\"err\":\"bad browse request\"}")
+/// Changes something of the owner's, for which we have to be signed in.
+fn Server.change(mut s: Server, what: str, body: std.bytes.Bytes, move job: Job) needs { lane.C, Net } {
+    s.auth.refresh()
+    if s.auth.in() { s.ask(what, body, 10, job); return }
+    match job.ask {
+        .Rate => (),
+        .CreatePlaylist => s.sorry(job, "not signed in"),
+        _ => s.tell(job.conn, if job.play { "E Not signed in to YouTube Music" } else { "E Not signed in" }),
     }
 }
+fn bare(id: str) -> str { if id.starts_with("VL") && id.len() > 2 { id[2..id.len()].clone() } else { id.clone() } }
 
-fn Server.fetch_search(mut s: Server, conn: u64, req_id: str, scope: str, query: str) needs { lane.C, Net } {
-    s.auth.reload_cookie()
-    let params = search_scope_params(scope)
-    let rid = s.http.start("POST", "$YTM_ORIGIN/youtubei/v1/search?prettyPrint=false", s.auth.ytm_headers(), body_search(query, params), false, 10 * lane.SECOND, s.now)
-    if rid != 0 {
-        s.api_jobs.push(ApiJob { req_id: rid, kind: .Search, conn, client_req: req_id.clone(), extra: query.clone(), extra2: scope.clone(), started_us: s.now })
-    } else {
-        s.say_to(conn, "A $req_id {\"err\":\"bad search request\"}")
-    }
+fn Server.rate(mut s: Server, id: str, how: str) needs { lane.C, Net } {
+    s.liked.retain { x => x != id }
+    s.disliked.retain { x => x != id }
+    if how == "like" { s.liked.push(id.clone()) } else if how == "dislike" { s.disliked.push(id.clone()) }
+    let b: [u8] = id
+    for t in mut s.queue { if t.part(ID) == b { t.liked = how == "like" } }
+    s.tell_state()
+    s.tell_queue()
+    s.change(if how == "like" { "like/like" } else if how == "dislike" { "like/dislike" } else { "like/removelike" }, asking_with("{\"target\":{\"videoId\":", id, "", "", "},"), Job { ask: .Rate })
 }
 
-fn Server.fetch_suggest(mut s: Server, conn: u64, req_id: str, input: str) needs { lane.C, Net } {
-    s.auth.reload_cookie()
-    let rid = s.http.start("POST", "$YTM_ORIGIN/youtubei/v1/music/get_search_suggestions?prettyPrint=false", s.auth.ytm_headers(), body_suggest(input), false, 6 * lane.SECOND, s.now)
-    if rid != 0 { s.api_jobs.push(ApiJob { req_id: rid, kind: .Suggest, conn, client_req: req_id.clone(), started_us: s.now }) }
-}
-
-fn Server.fetch_radio(mut s: Server, vid: str, pl_id: str, params: str, replace_upcoming: bool) needs { lane.C, Net } {
-    let pid = if !pl_id.is_empty() { pl_id } else if !vid.is_empty() { "RDAMVM$vid" } else { return }
-    let pm = if !params.is_empty() { params } else { "wAEB" }
-    s.auth.reload_cookie()
-    let rid = s.http.start("POST", "$YTM_ORIGIN/youtubei/v1/next?prettyPrint=false", s.auth.ytm_headers(), body_next(vid, pid, pm), false, 10 * lane.SECOND, s.now)
-    if rid != 0 {
-        s.api_jobs.push(ApiJob { req_id: rid, kind: if replace_upcoming { .RadioChip } else { .Radio }, video_id: vid.clone(), started_us: s.now })
-    }
-}
-
-fn Server.fetch_lyrics(mut s: Server, conn: u64, vid: str) needs { lane.C, Net } {
-    if !is_video_id(vid) { return }
+fn Server.ask_lyrics(mut s: Server, conn: u64, id: str) needs { lane.C, Net } {
     let title = ""
     let artist = ""
-    for t in s.queue { if t.id == vid { title = t.title.clone(); artist = t.artist.clone(); break } }
-    s.auth.reload_cookie()
-    let rid = s.http.start("POST", "$YTM_ORIGIN/youtubei/v1/next?prettyPrint=false", s.auth.ytm_headers(), body_next(vid, "", ""), false, 8 * lane.SECOND, s.now)
-    if rid != 0 {
-        s.api_jobs.push(ApiJob { req_id: rid, kind: .LyricsNext, conn, video_id: vid.clone(), extra: title, extra2: artist, started_us: s.now })
+    let b: [u8] = id
+    for t in s.queue { if t.part(ID) == b { title = text_of(t.part(TITLE)); artist = text_of(t.part(ARTIST)); break } }
+    s.ask_next(id, "", "", 8, Job { ask: .LyricsNext, conn, id: id.clone(), a: title, b: artist })
+}
+/// The words somebody else has, when YouTube Music has none.
+fn Server.ask_lrclib(mut s: Server, j: Job) needs { lane.C, Net } {
+    if j.a.is_empty() || s.testing { let none: Vec<Line> = []; s.tell_lyrics(j, Doc.of(""), false, none); return }
+    let url = std.bytes.Bytes.with_capacity(200)
+    url.push_str("https://lrclib.net/api/get?track_name=")
+    url_encode(mut url, j.a)
+    url.push_str("&artist_name=")
+    url_encode(mut url, j.b)
+    s.web.ask(false, url.view_of(), "User-Agent: apportd-music/0.2\r\n", "", false, 6 * lane.SECOND, s.now, Job { ask: .Lrclib, conn: j.conn, id: j.id.clone() })
+    ()
+}
+fn Server.tell_lyrics(mut s: Server, j: Job, d: Doc, timed: bool, all: Vec<Line>) needs { lane.C } {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    add(mut out, ["LY ", j.id])
+    put_bool(mut out, " {\"synced\":", timed)
+    let before = ",\"lines\":[{\"at\":"
+    if all.is_empty() { out.push_str(",\"lines\":[") }
+    for l in all {
+        put_num(mut out, before, l.at)
+        put(mut out, ",\"text\":", d.see(l.text))
+        before = "},{\"at\":"
     }
+    out.push_str(if all.is_empty() { "]}" } else { "}]}" })
+    s.tell(j.conn, line(move out))
 }
 
-fn Server.fetch_lrclib(mut s: Server, conn: u64, vid: str, title: str, artist: str) needs { lane.C, Net } {
-    if title.is_empty() || s.test_mode {
-        s.say_to(conn, "LY $vid {\"synced\":false,\"lines\":[]}")
-        return
+/// Tells YouTube of a song that was heard for ten seconds.
+fn Server.count(mut s: Server) needs { lane.C, Net } {
+    if s.testing || !s.auth.in() || s.pos_ms < 10000 || !s.any() || s.is_cur(s.counted) { return }
+    let .Some(i) = s.passer.find(s.queue[s.cur()].part(ID)) else { return }
+    if s.passer.all[i].stream.tracking.is_empty() { return }
+    s.counted = s.passer.all[i].stream.id.clone()
+    let url = "${s.passer.all[i].stream.tracking}&cpn=apportd012345678&ver=2&c=WEB_REMIX&cver=$REMIX_VERSION"
+    s.web.ask(false, url, "User-Agent: $REMIX_AGENT\r\nOrigin: $YTM\r\nReferer: $YTM/\r\nCookie: ${s.auth.cookie}\r\n", "", false, 6 * lane.SECOND, s.now, Job { ask: .Tell })
+    ()
+}
+
+// What it answers
+
+/// The songs that are on the phone's screen now.
+fn Server.shows(mut s: Server, move ids: Vec<str>) needs { lane.C, Net } { if !ids.is_empty() { s.seen = ids; s.preload() } }
+
+fn Server.on_answer(mut s: Server, move a: Answer<Job>) needs { lane.C, Net } {
+    match a.job.ask {
+        .Head => { let ok = a.ok; s.passer.warmed(move a); if ok { s.sync_next(); s.tell_state() }; return },
+        .Song => { s.passer.passed(mut s.web, a, s.now); return },
+        .Art => { s.send_cover(move a); return },
+        .Remix | .Vision | .Ios => { s.on_player(move a); return },
+        _ => (),
     }
-    let url = "https://lrclib.net/api/get?track_name=${url_encode(title)}&artist_name=${url_encode(artist)}"
-    let hdrs: Vec<(str, str)> = [("User-Agent", "apportd-music/0.2")]
-    let rid = s.http.start("GET", url, hdrs, [], false, 6 * lane.SECOND, s.now)
-    if rid != 0 {
-        s.api_jobs.push(ApiJob { req_id: rid, kind: .LyricsLrclib, conn, video_id: vid.clone(), started_us: s.now })
-    } else {
-        s.say_to(conn, "LY $vid {\"synced\":false,\"lines\":[]}")
-    }
-}
-
-fn Server.send_rate(mut s: Server, vid: str, rating: str) needs { lane.C, Net } {
-    s.set_rating_local(vid, rating)
-    s.broadcast_state()
-    s.broadcast_queue()
-    s.auth.reload_cookie()
-    if !s.auth.signed_in() { return }
-    let ep = if rating == "like" { "like/like" } else if rating == "dislike" { "like/dislike" } else { "like/removelike" }
-    let rid = s.http.start("POST", "$YTM_ORIGIN/youtubei/v1/$ep?prettyPrint=false", s.auth.ytm_headers(), body_like(vid), false, 10 * lane.SECOND, s.now)
-    if rid != 0 { s.api_jobs.push(ApiJob { req_id: rid, kind: .Rate, video_id: vid.clone(), started_us: s.now }) }
-}
-
-fn Server.send_subscribe(mut s: Server, conn: u64, channel_id: str, sub: bool) needs { lane.C, Net } {
-    s.auth.reload_cookie()
-    if !s.auth.signed_in() { s.say_to(conn, "E Not signed in to YouTube Music"); return }
-    let ep = if sub { "subscription/subscribe" } else { "subscription/unsubscribe" }
-    let rid = s.http.start("POST", "$YTM_ORIGIN/youtubei/v1/$ep?prettyPrint=false", s.auth.ytm_headers(), body_subscribe(channel_id), false, 10 * lane.SECOND, s.now)
-    if rid != 0 { s.api_jobs.push(ApiJob { req_id: rid, kind: .Subscribe, conn, extra: channel_id.clone(), started_us: s.now }) }
-}
-
-fn Server.send_playlist_edit(mut s: Server, conn: u64, pl_id: str, add: bool, vid: str, set_id: str) needs { lane.C, Net } {
-    s.auth.reload_cookie()
-    if !s.auth.signed_in() { s.say_to(conn, "E Not signed in to YouTube Music"); return }
-    let rid = s.http.start("POST", "$YTM_ORIGIN/youtubei/v1/browse/edit_playlist?prettyPrint=false", s.auth.ytm_headers(), body_edit_playlist(pl_id, add, vid, set_id), false, 10 * lane.SECOND, s.now)
-    if rid != 0 { s.api_jobs.push(ApiJob { req_id: rid, kind: .EditPlaylist, conn, video_id: vid.clone(), extra: pl_id.clone(), started_us: s.now }) }
-}
-
-fn Server.send_playlist_create(mut s: Server, conn: u64, req_id: str, title: str) needs { lane.C, Net } {
-    s.auth.reload_cookie()
-    if !s.auth.signed_in() { s.say_to(conn, "A $req_id {\"err\":\"not signed in\"}"); return }
-    let rid = s.http.start("POST", "$YTM_ORIGIN/youtubei/v1/playlist/create?prettyPrint=false", s.auth.ytm_headers(), body_create_playlist(title), false, 10 * lane.SECOND, s.now)
-    if rid != 0 { s.api_jobs.push(ApiJob { req_id: rid, kind: .CreatePlaylist, conn, client_req: req_id.clone(), extra: title.clone(), started_us: s.now }) }
-}
-
-fn Server.send_playlist_rename(mut s: Server, conn: u64, pl_id: str, title: str) needs { lane.C, Net } {
-    s.auth.reload_cookie()
-    if !s.auth.signed_in() { s.say_to(conn, "E Not signed in"); return }
-    let rid = s.http.start("POST", "$YTM_ORIGIN/youtubei/v1/browse/edit_playlist?prettyPrint=false", s.auth.ytm_headers(), body_rename_playlist(pl_id, title), false, 10 * lane.SECOND, s.now)
-    if rid != 0 { s.api_jobs.push(ApiJob { req_id: rid, kind: .EditPlaylist, conn, extra: pl_id.clone(), started_us: s.now }) }
-}
-
-fn Server.send_playlist_delete(mut s: Server, conn: u64, pl_id: str) needs { lane.C, Net } {
-    s.auth.reload_cookie()
-    if !s.auth.signed_in() { s.say_to(conn, "E Not signed in"); return }
-    let rid = s.http.start("POST", "$YTM_ORIGIN/youtubei/v1/playlist/delete?prettyPrint=false", s.auth.ytm_headers(), body_delete_playlist(pl_id), false, 10 * lane.SECOND, s.now)
-    if rid != 0 { s.api_jobs.push(ApiJob { req_id: rid, kind: .DeletePlaylist, conn, extra: pl_id.clone(), started_us: s.now }) }
-}
-
-fn Server.maybe_ping_history(mut s: Server) needs { lane.C, Net } {
-    if s.test_mode || !s.auth.signed_in() || s.pos_ms < 10000 { return }
-    let .Some(cur) = s.current_track() else { return }
-    if cur.id == s.history_pinged_id { return }
-    let purl = ""
-    for e in s.proxy.entries { if e.stream.id == cur.id { purl = e.stream.playback_url.clone(); break } }
-    if purl.is_empty() { return }
-    s.history_pinged_id = cur.id.clone()
-    let rid = s.http.start("GET", "$purl&cpn=apportd012345678&ver=2&c=WEB_REMIX&cver=$WEB_REMIX_VER", s.auth.ping_headers(), [], false, 6 * lane.SECOND, s.now)
-    if rid != 0 { s.api_jobs.push(ApiJob { req_id: rid, kind: .HistoryPing, started_us: s.now }) }
-}
-
-// ---------------------------------------------------------------- Handling HTTP completions
-
-fn Server.encode_home_payload(s: Server, prefix: str, chips: Vec<Chip>, shelves: Vec<Shelf>) -> str {
-    let out = std.bytes.Bytes.with_capacity(4096)
-    out.push_str(prefix)
-    out.push_str("{\"chips\":[")
-    for i in 0..chips.len() {
-        if i > 0 { out.push_byte(',') }
-        write_chip_json(mut out, chips[i])
-    }
-    out.push_str("],\"shelves\":")
-    write_shelves_json(mut out, shelves, s.liked_ids)
-    out.push_byte('}')
-    out.to_str() ?? "${prefix}{\"chips\":[],\"shelves\":[]}"
-}
-
-fn Server.encode_radio_chips(chips: Vec<Chip>) -> str {
-    let out = std.bytes.Bytes.with_capacity(512)
-    out.push_str("RC [")
-    for i in 0..chips.len() {
-        if i > 0 { out.push_byte(',') }
-        write_chip_json(mut out, chips[i])
-    }
-    out.push_byte(']')
-    out.to_str() ?? "RC []"
-}
-
-fn Server.on_http_event(mut s: Server, ev: HttpEvent) needs { lane.C, Net } {
-    if s.proxy.on_http(mut s.http, ev.clone(), s.now) {
-        if ev.kind == 1 {
-            s.sync_gapless_next()
-            if !s.port.conns.is_empty() { s.broadcast_state() }
+    s.trim_at = s.now + 2 * lane.SECOND
+    let Answer { job, ok, status, body, .. } = move a
+    let good = ok && status == 200
+    if !good {
+        match job.ask {
+            .Mood => s.sorry(job, "could not load mood"),
+            .Library => s.sorry(job, "could not load library"),
+            .Page => s.sorry(job, "could not load list"),
+            .Search => s.sorry(job, "search failed"),
+            .CreatePlaylist => s.sorry(job, "could not create playlist"),
+            .DeletePlaylist => s.tell(job.conn, "E Could not delete playlist"),
+            .Subscribe | .EditPlaylist => s.tell(job.conn, "E Could not sync change to YouTube Music"),
+            .LyricsNext | .Lyrics => s.ask_lrclib(job),
+            .Lrclib => { let none: Vec<Line> = []; s.tell_lyrics(job, Doc.of(""), false, none) },
+            _ => (),
         }
         return
     }
-    if s.art.on_http(ev.clone()) is .Some((conn_id, jpeg)) {
-        s.reply_art(conn_id, jpeg)
-        return
+    match job.ask {
+        .Frame => { s.on_frame(body.view_of()); return },
+        .Script => { if body.len() > 100000 && write_file(job.a, body.view_of(), 0x1A4) { s.use_script(job.a) }; return },
+        .DeletePlaylist | .EditPlaylist => { s.ask_playlists(); return },
+        .Rate | .Subscribe | .Tell => return,
+        _ => (),
     }
-    let idx: i64 = -1
-    for i in 0..s.api_jobs.len() { if s.api_jobs[i].req_id == ev.id { idx = i.to_i64(); break } }
-    if idx < 0 { return }
-    if ev.kind != 1 && ev.kind != 2 { return }
-    let job = s.api_jobs.remove(idx.to_u64()) catch { _ => return }
-    let raw = if ev.kind == 1 { std.text.from_utf8_lossy(ev.body) } else { "" }
-
-    match job.kind {
-        .IframeApi => {
-            if ev.kind == 1 && ev.status == 200 {
-                let pid = extract_player_id(raw)
-                if !pid.is_empty() {
-                    let cached = "${s.cache_dir}/tv-player-$pid.js"
-                    let st = lane.Stat { w: [0; 18] }
-                    if lane.C.stat(lane.z(cached), mut st) == 0 && st.w[6] > 100000 {
-                        if cached != s.solver_player_file {
-                            s.solver_player_file = cached.clone()
-                            s.send_solver_load(cached)
-                        }
-                    } else {
-                        let hdrs: Vec<(str, str)> = [("User-Agent", WEB_REMIX_UA), ("Accept-Encoding", "gzip")]
-                        let rid = s.http.start("GET", "$YT_ORIGIN/s/player/$pid/tv-player-ias.vflset/tv-player-ias.js", hdrs, [], false, 15 * lane.SECOND, s.now)
-                        if rid != 0 { s.api_jobs.push(ApiJob { req_id: rid, kind: .PlayerJs, extra: cached, started_us: s.now }) }
-                    }
-                }
-            }
-        },
-        .PlayerJs => {
-            if ev.kind == 1 && ev.status == 200 && ev.body.len() > 100000 {
-                make_dirs(s.cache_dir)
-                if write_file_mode(job.extra, ev.body, 0x1A4) {
-                    s.solver_player_file = job.extra.clone()
-                    s.send_solver_load(job.extra)
-                }
-            }
-            Net.trim(0); ()
-        },
+    let d = Doc.new(move body)
+    let out = std.bytes.Bytes.with_capacity(4096)
+    let ids: Vec<str> = []
+    if !job.tag.is_empty() { add(mut out, ["A ", job.tag, " "]) }
+    match job.ask {
         .Home => {
-            if ev.kind == 1 && ev.status == 200 {
-                let (chips, shelves) = parse_home_full(raw)
-                s.home_json = s.encode_home_payload("H ", chips, shelves)
-                s.home_at = s.now
-                s.broadcast_ui(s.home_json)
-                if !s.cache_dir.is_empty() && !s.test_mode {
-                    make_dirs(s.cache_dir)
-                    write_file_mode("${s.cache_dir}/home.wire", s.home_json, 0x1A4)
-                    ()
-                }
-                let hints: Vec<str> = []
-                for sh in shelves {
-                    for it in sh.items {
-                        if it.kind == "song" && hints.len() < 3 { hints.push(it.id.clone()) }
-                    }
-                }
-                if s.visible_hints.is_empty() && !hints.is_empty() { s.visible_hints = hints; s.schedule_preloads() }
-            }
-            Net.trim(0); ()
-        },
-        .HomeChip => {
-            if ev.kind == 1 && ev.status == 200 {
-                let (chips, shelves) = parse_home_full(raw)
-                s.say_to(job.conn, s.encode_home_payload("A ${job.client_req} ", chips, shelves))
-            } else {
-                s.say_to(job.conn, "A ${job.client_req} {\"err\":\"could not load mood\"}")
-            }
-            Net.trim(0); ()
+            out.push_str("H ")
+            d.home(mut out, false, s.liked, mut ids)
+            s.home_line = line(move out)
+            let l = s.home_line.clone()
+            s.tell_apps(l)
+            s.keep_line("home.wire", l)
+            if s.seen.is_empty() { s.shows(move ids) }
         },
         .Explore => {
-            if ev.kind == 1 && ev.status == 200 {
-                let (navs, shelves) = parse_explore(raw)
-                s.explore_json = s.encode_home_payload("EX ", navs, shelves)
-                s.explore_at = s.now
-                s.broadcast_ui(s.explore_json)
-            }
-            Net.trim(0); ()
+            out.push_str("EX ")
+            d.home(mut out, true, s.liked, mut ids)
+            s.explore_line = line(move out)
+            s.explore_at = s.now
+            let l = s.explore_line.clone()
+            s.tell_apps(l)
         },
         .Playlists => {
-            if ev.kind == 1 && ev.status == 200 {
-                let pls = parse_library_playlists(raw)
-                let out = std.bytes.Bytes.with_capacity(2048)
-                out.push_str("L [")
-                for i in 0..pls.len() {
-                    if i > 0 { out.push_byte(',') }
-                    out.push_str("{\"id\":"); lane.quote(mut out, pls[i].id)
-                    out.push_str(",\"title\":"); lane.quote(mut out, pls[i].title)
-                    out.push_str(",\"sub\":"); lane.quote(mut out, pls[i].sub)
-                    out.push_str(",\"art\":"); lane.quote(mut out, pls[i].art)
-                    out.push_byte('}')
-                }
-                out.push_byte(']')
-                s.playlists_json = out.to_str() ?? "L []"
-                s.playlists_at = s.now
-                s.broadcast_ui(s.playlists_json)
-                if !s.cache_dir.is_empty() && !s.test_mode {
-                    make_dirs(s.cache_dir)
-                    write_file_mode("${s.cache_dir}/playlists.wire", s.playlists_json, 0x1A4)
-                    ()
-                }
-            }
-            Net.trim(0); ()
+            d.playlists(mut out)
+            s.playlists_line = line(move out)
+            let l = s.playlists_line.clone()
+            s.tell_apps(l)
+            s.keep_line("playlists.wire", l)
         },
-        .LibraryTab => {
-            if ev.kind != 1 || ev.status != 200 {
-                s.say_to(job.conn, "A ${job.client_req} {\"err\":\"could not load library\"}")
-                return
-            }
-            let items = parse_library_tab(raw, job.extra)
-            let out = std.bytes.Bytes.with_capacity(4096)
-            out.push_str("A ${job.client_req} {\"tab\":"); lane.quote(mut out, job.extra)
-            out.push_str(",\"items\":[")
-            let hints: Vec<str> = []
-            for i in 0..items.len() {
-                if i > 0 { out.push_byte(',') }
-                let it = items[i].clone()
-                if it.kind == "song" {
-                    if job.extra == "songs" || s.is_liked(it.id) { it.liked = true }
-                    if hints.len() < 3 { hints.push(it.id.clone()) }
-                }
-                write_shelf_item_json(mut out, it)
-            }
-            out.push_str("]}")
-            s.say_to(job.conn, out.to_str() ?? "A ${job.client_req} {}")
-            if !hints.is_empty() { s.visible_hints = hints; s.schedule_preloads() }
-            Net.trim(0); ()
-        },
-        .LikedSync => {
-            if ev.kind == 1 && ev.status == 200 {
-                let (_, _, _, tracks) = parse_browse_page(raw)
-                for t in tracks { if !s.liked_ids.contains(t.id) { s.liked_ids.push(t.id.clone()) } }
-            }
-            Net.trim(0); ()
-        },
-        .Browse => {
-            if ev.kind != 1 || ev.status != 200 {
-                s.say_to(job.conn, "A ${job.client_req} {\"err\":\"could not load list\"}")
-                return
-            }
-            let page = parse_browse_page_full(raw)
-            let is_liked_pl = job.extra == "VLLM" || job.extra == "LM"
-            let out = std.bytes.Bytes.with_capacity(4096)
-            out.push_str("A ${job.client_req} {\"id\":"); lane.quote(mut out, job.extra)
-            out.push_str(",\"title\":"); lane.quote(mut out, if page.title.is_empty() && is_liked_pl { "Liked songs".clone() } else { page.title })
-            out.push_str(",\"sub\":"); lane.quote(mut out, page.sub)
-            out.push_str(",\"art\":"); lane.quote(mut out, page.art)
-            if !page.channel_id.is_empty() {
-                out.push_str(",\"channel_id\":"); lane.quote(mut out, page.channel_id)
-                out.push_str(",\"subscribed\":"); out.push_str(if page.subscribed { "true" } else { "false" })
-            }
-            if !page.radio_pl.is_empty() {
-                out.push_str(",\"radio_pl\":"); lane.quote(mut out, page.radio_pl)
-            }
-            out.push_str(",\"tracks\":[")
-            for i in 0..page.tracks.len() {
-                if i > 0 { out.push_byte(',') }
-                let t = page.tracks[i].clone()
-                if is_liked_pl || s.is_liked(t.id) { t.liked = true }
-                write_track_json(mut out, t)
-            }
-            out.push_str("],\"sections\":")
-            write_shelves_json(mut out, page.sections, s.liked_ids)
-            out.push_byte('}')
-            s.say_to(job.conn, out.to_str() ?? "A ${job.client_req} {}")
-            let hints: Vec<str> = []
-            for i in 0..std.num.min(page.tracks.len(), 3) { hints.push(page.tracks[i].id.clone()) }
-            if !hints.is_empty() { s.visible_hints = hints; s.schedule_preloads() }
-            Net.trim(0); ()
-        },
-        .Search => {
-            if ev.kind != 1 || ev.status != 200 {
-                s.say_to(job.conn, "A ${job.client_req} {\"err\":\"search failed\"}")
-                return
-            }
-            let items = parse_search(raw)
-            let out = std.bytes.Bytes.with_capacity(4096)
-            out.push_str("A ${job.client_req} {\"q\":"); lane.quote(mut out, job.extra)
-            out.push_str(",\"scope\":"); lane.quote(mut out, job.extra2)
-            out.push_str(",\"items\":[")
-            let hints: Vec<str> = []
-            for i in 0..items.len() {
-                if i > 0 { out.push_byte(',') }
-                let it = items[i].clone()
-                if it.kind == "song" {
-                    if s.is_liked(it.id) { it.liked = true }
-                    if hints.len() < 3 { hints.push(it.id.clone()) }
-                }
-                write_shelf_item_json(mut out, it)
-            }
-            out.push_str("]}")
-            s.say_to(job.conn, out.to_str() ?? "A ${job.client_req} {}")
-            if !hints.is_empty() { s.visible_hints = hints; s.schedule_preloads() }
-            Net.trim(0); ()
-        },
-        .Suggest => {
-            if ev.kind == 1 && ev.status == 200 {
-                let sugs = parse_suggestions(raw)
-                let out = std.bytes.Bytes.with_capacity(512)
-                out.push_str("A ${job.client_req} {\"suggestions\":[")
-                for i in 0..sugs.len() {
-                    if i > 0 { out.push_byte(',') }
-                    lane.quote(mut out, sugs[i])
-                }
-                out.push_str("]}")
-                s.say_to(job.conn, out.to_str() ?? "A ${job.client_req} {\"suggestions\":[]}")
-            }
-        },
-        .Radio | .RadioChip => {
-            if ev.kind == 1 && ev.status == 200 {
-                let (tracks, _, chips) = parse_next_full(raw)
-                if !chips.is_empty() {
-                    s.radio_chips_json = Server.encode_radio_chips(chips)
-                    s.broadcast_ui(s.radio_chips_json)
-                }
-                if job.kind == .RadioChip && s.idx >= 0 && s.idx.to_u64() < s.queue.len() {
-                    // Replace upcoming tracks after current track with the filtered radio
-                    let keep = s.idx.to_u64() + 1
-                    while s.queue.len() > keep { let _ = try s.queue.pop() }
-                }
-                let added = false
-                for t in tracks {
-                    let exists = false
-                    for q in s.queue { if q.id == t.id { exists = true; break } }
-                    if !exists { s.queue.push(t.clone()); added = true }
-                    if s.queue.len() >= 50 { break }
-                }
-                if added || job.kind == .RadioChip {
-                    s.sync_gapless_next()
-                    s.broadcast_queue()
-                    s.broadcast_state()
-                    s.schedule_preloads()
-                }
-            }
-            Net.trim(0); ()
-        },
+        .Mood => { d.home(mut out, false, s.liked, mut ids); s.tell(job.conn, line(move out)) },
+        .Library => { d.library(mut out, job.a, s.liked, mut ids); s.tell(job.conn, line(move out)); s.shows(move ids) },
+        .Page => { d.page(mut out, job.a, s.liked, mut ids); s.tell(job.conn, line(move out)); s.shows(move ids) },
+        .Search => { d.search(mut out, job.a, job.b, s.liked, mut ids); s.tell(job.conn, line(move out)); s.shows(move ids) },
+        .Suggest => { d.suggestions(mut out); s.tell(job.conn, line(move out)) },
+        .Liked => d.song_ids(mut s.liked),
+        .Radio | .RadioChip | .Shared => s.on_radio(job, mut d),
         .LyricsNext => {
-            if ev.kind == 1 && ev.status == 200 {
-                let (_, bid) = parse_next(raw)
-                if !bid.is_empty() {
-                    let hdrs: Vec<(str, str)> = [
-                        ("Content-Type", "application/json")
-                        ("User-Agent", "com.google.android.apps.youtube.music/$ANDROID_MUSIC_VER (Linux; U; Android 14) gzip")
-                        ("Accept-Encoding", "gzip")
-                    ]
-                    let rid = s.http.start("POST", "$YTM_ORIGIN/youtubei/v1/browse?prettyPrint=false", hdrs, body_lyrics_browse(bid), false, 8 * lane.SECOND, s.now)
-                    if rid != 0 {
-                        s.api_jobs.push(ApiJob {
-                            req_id: rid, kind: .LyricsBrowse, conn: job.conn,
-                            video_id: job.video_id, extra: job.extra, extra2: job.extra2, started_us: s.now,
-                        })
-                        return
-                    }
-                }
-            }
-            s.fetch_lrclib(job.conn, job.video_id, job.extra, job.extra2)
+            let u = d.upcoming()
+            if u.lyrics.none() { s.ask_lrclib(job); return }
+            // With times, as the phone's own app gets them.
+            put(mut out, "{\"browseId\":", d.see(u.lyrics))
+            out.push_str(",\"context\":{\"client\":{\"hl\":\"en\",\"clientName\":\"ANDROID_MUSIC\",\"clientVersion\":\"7.21.50\"}}}")
+            let j = Job { ask: .Lyrics, ..job }
+            s.web.ask(true, "$YTM/youtubei/v1/browse?prettyPrint=false", "Content-Type: application/json\r\nUser-Agent: com.google.android.apps.youtube.music/7.21.50 (Linux; U; Android 14) gzip\r\nAccept-Encoding: gzip\r\n", out.view_of(), false, 8 * lane.SECOND, s.now, j)
+            ()
         },
-        .LyricsBrowse => {
-            if ev.kind == 1 && ev.status == 200 {
-                let (synced, lines) = parse_lyrics(raw)
-                if synced && !lines.is_empty() {
-                    s.send_lyrics_wire(job.conn, job.video_id, true, lines)
-                    return
-                }
-                // If YTM only had plain lyrics or empty, try LRCLIB for synced lyrics first!
-                if lines.is_empty() {
-                    s.fetch_lrclib(job.conn, job.video_id, job.extra, job.extra2)
-                    return
-                }
-                s.send_lyrics_wire(job.conn, job.video_id, false, lines)
-                return
-            }
-            s.fetch_lrclib(job.conn, job.video_id, job.extra, job.extra2)
-        },
-        .LyricsLrclib => {
-            if ev.kind == 1 && ev.status == 200 {
-                let (synced, lines) = parse_lrclib_json(raw)
-                s.send_lyrics_wire(job.conn, job.video_id, synced, lines)
-            } else {
-                s.say_to(job.conn, "LY ${job.video_id} {\"synced\":false,\"lines\":[]}")
-            }
-        },
-        .ShareMeta => {
-            if ev.kind == 1 && ev.status == 200 {
-                let (tracks, _, chips) = parse_next_full(raw)
-                if !chips.is_empty() {
-                    s.radio_chips_json = Server.encode_radio_chips(chips)
-                    s.broadcast_ui(s.radio_chips_json)
-                }
-                if !tracks.is_empty() {
-                    let first = tracks[0].clone()
-                    for t in mut s.queue {
-                        if t.id == job.video_id {
-                            if t.title.is_empty() || t.title == job.video_id { t.title = first.title.clone() }
-                            if t.artist.is_empty() { t.artist = first.artist.clone() }
-                            if t.album.is_empty() { t.album = first.album.clone() }
-                            if t.art.is_empty() { t.art = first.art.clone() }
-                            if t.dur == 0 { t.dur = first.dur }
-                        }
-                    }
-                    for i in 1..tracks.len() {
-                        if s.queue.len() >= 30 { break }
-                        s.queue.push(tracks[i].clone())
-                    }
-                    s.broadcast_queue()
-                    s.broadcast_state()
-                    s.schedule_preloads()
-                }
-            }
-        },
-        .PlayerWebRemix => {
-            if ev.kind == 1 && ev.status == 200 {
-                let pr = parse_player_quality(raw, job.video_id, WEB_REMIX_UA, "web_remix", s.quality)
-                if pr.status == "OK" {
-                    s.update_track_details(job.video_id, pr)
-                    if pr.cipher is .Some(cs) {
-                        if s.request_solve(job.video_id, job.want_play, cs) { return }
-                    } else if pr.stream is .Some(st) {
-                        s.proxy.register(st.clone(), s.now)
-                        s.proxy.warm(mut s.http, job.video_id, s.now)
-                        if job.want_play { s.start_mpv_stream(job.video_id, st) } else { s.sync_gapless_next(); s.schedule_preloads() }
-                        return
-                    }
-                }
-            }
-            s.fallback_after_web_remix(job.video_id, job.want_play)
-        },
-        .PlayerVision => {
-            if ev.kind == 1 && ev.status == 200 {
-                let pr = parse_player_quality(raw, job.video_id, VISIONOS_UA, "visionos", s.quality)
-                if pr.status == "OK" && pr.stream is .Some(st) {
-                    s.update_track_details(job.video_id, pr)
-                    s.proxy.register(st.clone(), s.now)
-                    s.proxy.warm(mut s.http, job.video_id, s.now)
-                    if job.want_play { s.start_mpv_stream(job.video_id, st) } else { s.sync_gapless_next(); s.schedule_preloads() }
-                    return
-                }
-                if pr.status == "LOGIN_REQUIRED" && !pr.visitor.is_empty() && !job.retried {
-                    s.auth.save_visitor(pr.visitor)
-                    let (hdrs, body) = player_request(job.video_id, false, s.auth.visitor)
-                    let rid = s.http.start("POST", "$YT_ORIGIN/youtubei/v1/player?prettyPrint=false&alt=json", hdrs, body, false, 10 * lane.SECOND, s.now)
-                    if rid != 0 {
-                        s.api_jobs.push(ApiJob { req_id: rid, kind: .PlayerVision, video_id: job.video_id, want_play: job.want_play, retried: true, started_us: s.now })
-                        return
-                    }
-                }
-                if pr.reason.contains("Music Premium") {
-                    s.spawn_ytdlp(job.video_id, job.want_play)
-                    return
-                }
-            }
-            let (hdrs, body) = player_request(job.video_id, true, "")
-            let rid = s.http.start("POST", "$YT_ORIGIN/youtubei/v1/player?prettyPrint=false&alt=json", hdrs, body, false, 10 * lane.SECOND, s.now)
-            if rid != 0 {
-                s.api_jobs.push(ApiJob { req_id: rid, kind: .PlayerIos, video_id: job.video_id, want_play: job.want_play, started_us: s.now })
-            } else {
-                s.spawn_ytdlp(job.video_id, job.want_play)
-            }
-        },
-        .PlayerIos => {
-            if ev.kind == 1 && ev.status == 200 {
-                let pr = parse_player_quality(raw, job.video_id, IOS_PROD_UA, "ios_producer", s.quality)
-                if pr.status == "OK" && pr.stream is .Some(st) {
-                    s.update_track_details(job.video_id, pr)
-                    s.proxy.register(st.clone(), s.now)
-                    s.proxy.warm(mut s.http, job.video_id, s.now)
-                    if job.want_play { s.start_mpv_stream(job.video_id, st) } else { s.sync_gapless_next(); s.schedule_preloads() }
-                    return
-                }
-            }
-            s.spawn_ytdlp(job.video_id, job.want_play)
-        },
+        .Lyrics => { let all: Vec<Line> = []; let timed = d.lyrics(mut all); if all.is_empty() { s.ask_lrclib(job) } else { s.tell_lyrics(job, d, timed, all) } },
+        .Lrclib => { let all: Vec<Line> = []; let timed = d.lrclib(mut all); s.tell_lyrics(job, d, timed, all) },
         .CreatePlaylist => {
-            if ev.kind == 1 && ev.status == 200 {
-                let pid = ""
-                let v = try std.json.Value.parse(raw)
-                if v is .Ok(j) {
-                    if get_obj(j, "playlistId") is .Some(x) { pid = jstr(x) }
-                }
-                let out = std.bytes.Bytes.new()
-                out.push_str("A ${job.client_req} {\"ok\":true,\"id\":"); lane.quote(mut out, if pid.starts_with("VL") { pid } else { "VL$pid" })
-                out.push_byte('}')
-                s.say_to(job.conn, out.to_str() ?? "A ${job.client_req} {\"ok\":true}")
-                s.fetch_playlists()
-            } else {
-                s.say_to(job.conn, "A ${job.client_req} {\"err\":\"could not create playlist\"}")
-            }
+            let id = d.own(d.get(1, "playlistId"))
+            put(mut out, "{\"ok\":true,\"id\":", if id.starts_with("VL") { id } else { "VL$id" })
+            out.push_byte('}')
+            s.tell(job.conn, line(move out))
+            s.ask_playlists()
         },
-        .DeletePlaylist => {
-            if ev.kind == 1 && ev.status == 200 { s.fetch_playlists() }
-            else if job.conn != 0 { s.say_to(job.conn, "E Could not delete playlist") }
-        },
-        .Rate | .Subscribe | .EditPlaylist => {
-            if ev.kind != 1 || ev.status != 200 {
-                if job.conn != 0 { s.say_to(job.conn, "E Could not sync change to YouTube Music") }
-            } else if job.kind == .EditPlaylist {
-                s.fetch_playlists()
-            }
-        },
-        .HistoryPing => (),
+        _ => (),
     }
 }
+fn Server.keep_line(s: Server, name: str, words: str) needs { lane.C, Net } { if !s.testing { write_file("${s.cache}/$name", words, 0x1A4); () } }
 
-fn Server.send_lyrics_wire(mut s: Server, conn: u64, vid: str, synced: bool, lines: Vec<LyricLine>) needs { lane.C } {
-    let out = std.bytes.Bytes.with_capacity(2048)
-    out.push_str("LY $vid {\"synced\":"); out.push_str(if synced { "true" } else { "false" })
-    out.push_str(",\"lines\":[")
-    for i in 0..lines.len() {
-        if i > 0 { out.push_byte(',') }
-        out.push_str("{\"at\":"); out.push_i64(lines[i].at)
-        out.push_str(",\"text\":"); lane.quote(mut out, lines[i].text)
-        out.push_byte('}')
-    }
-    out.push_str("]}")
-    s.say_to(conn, out.to_str() ?? "LY $vid {\"synced\":false,\"lines\":[]}")
+/// Which player YouTube has now: that one is fetched, unless it is here.
+fn Server.on_frame(mut s: Server, b: [u8]) needs { lane.C, Net } {
+    let n = player_number(b)
+    if n.is_empty() { return }
+    let file = "${s.cache}/tv-player-$n.js"
+    if !is_file(file, 100001) {
+        s.web.ask(false, "$YOUTUBE/s/player/$n/tv-player-ias.vflset/tv-player-ias.js", s.plain_head(), "", false, 15 * lane.SECOND, s.now, Job { ask: .Script, a: file })
+        ()
+    } else if file != s.script { s.use_script(file) }
 }
 
-fn Server.update_track_details(mut s: Server, vid: str, pr: PlayerResult) {
-    for t in mut s.queue {
-        if t.id != vid { continue }
-        if (t.title.is_empty() || t.title == vid) && !pr.title.is_empty() { t.title = pr.title.clone() }
-        if t.artist.is_empty() && !pr.artist.is_empty() { t.artist = pr.artist.clone() }
-        if t.dur == 0 && pr.dur > 0 { t.dur = pr.dur }
-        if t.art.is_empty() && !pr.art.is_empty() { t.art = pr.art.clone() }
+/// The songs of a radio go behind the queue: behind what is on, for one of its chips; for a song that was shared, its
+/// own title comes with them.
+fn Server.on_radio(mut s: Server, job: Job, mut d: Doc) needs { lane.C, Net } {
+    let u = d.upcoming()
+    if !u.chips.is_empty() {
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_str("RC ")
+        d.chips_json(mut out, u.chips)
+        s.chips_line = line(move out)
+        let l = s.chips_line.clone()
+        s.tell_apps(l)
     }
+    if job.ask == .Shared {
+        if u.songs.is_empty() { return }
+        let f = u.songs[0]
+        let id: [u8] = job.id
+        for t in mut s.queue { if t.part(ID) == id { t.fill(d.see(f.title), d.see(f.sub), d.see(f.album), d.see(f.art), f.dur) } }
+        for i in 1..u.songs.len() { if s.queue.len() < 30 { s.queue.push(d.item_track(u.songs[i])) } }
+    } else {
+        if job.ask == .RadioChip && s.any() { s.queue.truncate(s.cur() + 1) }
+        let added = false
+        for it in u.songs {
+            let there = false
+            for t in s.queue { if t.part(ID) == d.see(it.id) { there = true; break } }
+            if !there { s.queue.push(d.item_track(it)); added = true }
+            if s.queue.len() >= 50 { break }
+        }
+        if !added && job.ask != .RadioChip { return }
+        s.sync_next()
+    }
+    s.tell_queue()
+    s.tell_state()
+    s.preload()
 }
 
-// ---------------------------------------------------------------- Subprocess handling
+// The programs we run
 
 fn Server.on_kid(mut s: Server, at: u64, fd: i32, what: u32) needs { lane.C, Net } {
     let did = s.kids.on(at, fd, what)
-    let kind = s.kids.all[at].job.kind
-    if kid_stays(kind) && !s.kids.all[at].leaving {
+    let kid = s.kids.all[at].job.kid
+    if kid == .Solver || kid == .Controls {
         let got = std.mem.replace(mut s.kids.all[at].got, move std.bytes.Bytes.new())
         let from: u64 = 0
-        let lines: Vec<str> = []
-        while lane.next_line(got, mut from) is .Some(l) {
-            if kind == .Solver { lines.push(std.text.from_utf8_lossy(l)) }
-        }
+        while lane.next_line(got.view_of(), mut from) is .Some(l) { if kid == .Solver { s.solver_says(l) } }
         lane.consume(mut got, from)
         s.kids.all[at].got = got
-        for ln in lines { s.on_solver_line(ln) }
     }
-    if did is .Ended { ok } {
-        let .Some(k) = s.kids.take(at) else { return }
-        let out = std.text.from_utf8_slice(k.got) ?? ""
-        match k.job.kind {
-            .Addressing => {
-                let ip = out.split("\n")[0].trim()
-                if ok && lane.address("$ip:$PORT") is .Some(addr) {
-                    s.port.doors.push(lane.Door { at: addr, name: "$ip:$PORT" })
-                } else {
-                    s.find_at = s.now + 2 * lane.SECOND
-                }
-            },
-            .MpvProc => {
-                s.mpv_kid = 0
-                s.mpv.close()
-                s.mpv_start_at = s.now + lane.SECOND
-            },
-            .Controls => {
-                s.ctrl_kid = 0
-                s.ctrl_start_at = s.now + 2 * lane.SECOND
-            },
-            .Solver => {
-                s.solver_kid = 0
-                s.solver_booted = false
-                s.solver_ready = false
-                s.solver_start_at = s.now + 3 * lane.SECOND
-                let orphaned = std.mem.take(mut s.pending_solves)
-                for ps in orphaned { s.fallback_after_web_remix(ps.video_id, ps.want_play) }
-            },
-            .InitVol => {
-                if ok {
-                    let muted = out.contains("MUTED")
-                    if lane.split(out, "Volume:") is .Some((_, rest)) {
-                        let num_s = rest.trim().split(" ")[0]
-                        let f = std.num.parse_f64(num_s) catch { _ => -1.0 }
-                        if f >= 0.0 {
-                            let v = std.num.clamp((f * 100.0 + 0.5).to_i64(), 0, 90)
-                            if v > 0 { s.pre_mute_vol = v }
-                            s.vol = if muted { 0 } else { v }
-                            s.muted = muted || v == 0
-                            s.broadcast_state()
-                        }
-                    }
-                }
-            },
-            .YtDlp => {
-                if !k.job.cookie_file.is_empty() { Net.unlink(lane.z(k.job.cookie_file)); () }
-                if ok && parse_ytdlp(out, k.job.video_id) is .Some((st, tr)) {
-                    for t in mut s.queue {
-                        if t.id == k.job.video_id {
-                            if (t.title.is_empty() || t.title == k.job.video_id) && !tr.title.is_empty() { t.title = tr.title.clone() }
-                            if t.artist.is_empty() && !tr.artist.is_empty() { t.artist = tr.artist.clone() }
-                            if t.dur == 0 && tr.dur > 0 { t.dur = tr.dur }
-                            if t.art.is_empty() && !tr.art.is_empty() { t.art = tr.art.clone() }
-                        }
-                    }
-                    s.proxy.register(st.clone(), s.now)
-                    s.proxy.warm(mut s.http, k.job.video_id, s.now)
-                    if k.job.want_play { s.start_mpv_stream(k.job.video_id, st) }
-                    else { s.sync_gapless_next() }
-                } else if k.job.want_play {
-                    if s.current_track() is .Some(cur) && cur.id == k.job.video_id {
-                        s.loading = false
-                        s.playing = false
-                        s.mpv.stop()
-                        s.err = "Could not play this track"
-                        s.broadcast_state()
-                    }
-                }
-            },
-        }
+    if !(did is .Ended { .. }) { return }
+    let ok = did is .Ended { ok: true }
+    let .Some(k) = s.kids.take(at) else { return }
+    let out = k.got.view_of()
+    match kid {
+        .Address => {
+            let n: u64 = 0
+            let ip = text_of(trim(piece(out, mut n, '\n')))
+            if ok && lane.address("$ip:$PORT") is .Some(a) { s.port.doors.push(lane.Door { at: a, name: "$ip:$PORT" }) } else { s.find_at = s.now + 2 * lane.SECOND }
+        },
+        .Mpv => { s.mpv_kid = 0; s.mpv.close(); s.mpv_at = s.now + lane.SECOND },
+        .Controls => { s.controls = 0; s.controls_at = s.now + 2 * lane.SECOND },
+        .Solver => {
+            s.solver = 0
+            s.solver_up = false
+            s.solver_ready = false
+            s.solver_at = s.now + 3 * lane.SECOND
+            for p in std.mem.take(mut s.puzzles) { s.ask_direct(p.stream.id, .Vision, p.play, false) }
+        },
+        .Volume => {
+            let n = seek(out, "Volume:") + 7
+            if !ok || n > out.len() { return }
+            let v = trim(out[n..out.len()])
+            if v.len() == 0 || !lane.digit(v[0]) { return }
+            // Hundredths, rounded.
+            let vol = std.num.clamp((scaled(v, 3) + 5) / 10, 0, 90)
+            if vol > 0 { s.vol_before = vol }
+            s.muted = vol == 0 || seek(out, "MUTED") < out.len()
+            s.vol = if s.muted { 0 } else { vol }
+            s.tell_state()
+        },
+        .YtDlp => { forget(k.job.cookies); s.on_ytdlp(out, ok, k.job.id, k.job.play) },
     }
 }
 
-// ---------------------------------------------------------------- Phone protocol & HTTP
+// What the phone says
 
-fn Server.reply_art(mut s: Server, conn: u64, jpeg: Vec<u8>) needs { lane.C } {
+fn Server.send_cover(mut s: Server, move a: Answer<Job>) needs { lane.C, Net } {
+    let good = a.ok && a.status == 200 && !a.body.is_empty()
     for c in mut s.port.conns {
-        if c.id != conn { continue }
-        if jpeg.is_empty() {
-            c.respond(lane.page("404 Not Found", "text/plain", "not found", false), s.now)
-        } else {
-            let head = "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: ${jpeg.len()}\r\nCache-Control: public, max-age=86400\r\nConnection: close\r\n\r\n"
-            c.kind = .Sending
-            c.out.push_str(head)
-            c.out.push_bytes(jpeg)
-            c.flush(s.now)
-        }
-        return
+        if c.id != a.job.conn { continue }
+        if !good { c.respond(lane.page("404 Not Found", "text/plain", "not found", false), s.now); break }
+        c.kind = .Sending
+        c.out.push_str(picture_head(a.body.len()))
+        c.out.push_bytes(a.body.view_of())
+        c.flush(s.now)
+        break
     }
+    if good { write_file(a.job.a, a.body.view_of(), 0x1A4); () }
 }
 
-fn Server.serve_http(mut s: Server, i: u64, req: str) needs { lane.C, Net } {
-    let first = req.split("\r\n")[0]
-    let parts = first.split(" ")
-    if parts.len() < 2 { s.port.conns[i].respond(lane.page("400 Bad Request", "text/plain", "bad request", false), s.now); return }
-    let method = parts[0]
-    let target = parts[1]
-    let head_only = method == "HEAD"
-    if target == "/health" {
-        let body = "{\"ok\":true,\"playing\":${if s.playing { "true" } else { "false" }},\"queue\":${s.queue.len()},\"preloaded\":${s.proxy.entries.len()},\"signed_in\":${if s.auth.signed_in() { "true" } else { "false" }},\"solver_ready\":${if s.solver_ready { "true" } else { "false" }},\"sts\":${s.solver_sts},\"vol\":${s.vol}}"
-        s.port.conns[i].respond(lane.page("200 OK", "application/json", body, head_only), s.now)
-        return
-    }
-    if target.starts_with("/art?") {
-        let cid = s.port.conns[i].id
-        if s.art.serve(mut s.http, cid, target, s.now) is .Some(bytes) {
-            s.reply_art(cid, bytes)
+fn Server.on_request(mut s: Server, i: u64, req: str) needs { lane.C, Net } {
+    let n: u64 = 0
+    let first = trim(piece(req, mut n, '\n'))
+    n = 0
+    let head_only = piece(first, mut n, ' ') == b"HEAD"
+    let target = if n <= first.len() { piece(first, mut n, ' ') } else { first[0..0] }
+    if starts(target, "/art?") {
+        let none = lane.page("404 Not Found", "text/plain", "not found", false)
+        let .Some((url, path)) = cover(s.cache, target) else { s.port.conns[i].respond(none, s.now); return }
+        let st = lane.Stat { w: [0; 18] }
+        let fd = if lane.C.stat(lane.z(path), mut st) == 0 && st.w[6] > 0 { lane.C.open(lane.z(path), lane.READ, 0) } else { -1 }
+        if fd < 0 {
+            if s.web.ask(false, url, "User-Agent: $REMIX_AGENT\r\n", "", false, 8 * lane.SECOND, s.now, Job { ask: .Art, conn: s.port.conns[i].id, a: path }) == 0 { s.port.conns[i].respond(none, s.now) }
+            return
         }
+        s.port.conns[i].file = fd
+        s.port.conns[i].left = st.w[6].to_u64()
+        s.port.conns[i].respond(picture_head(st.w[6].to_u64()), s.now)
         return
     }
-    s.port.conns[i].respond(lane.page("404 Not Found", "text/plain", "not found", head_only), s.now)
+    let status = "404 Not Found"
+    let kind = "text/plain"
+    let body = "not found"
+    if target.len() == 0 { status = "400 Bad Request"; body = "bad request" }
+    if target == b"/health" {
+        let out = std.bytes.Bytes.with_capacity(200)
+        put_bool(mut out, "{\"ok\":true,\"playing\":", s.playing)
+        put_num(mut out, ",\"queue\":", s.queue.len().to_i64())
+        put_num(mut out, ",\"preloaded\":", s.passer.all.len().to_i64())
+        put_bool(mut out, ",\"signed_in\":", s.auth.in())
+        put_bool(mut out, ",\"solver_ready\":", s.solver_ready)
+        put_num(mut out, ",\"sts\":", s.solver_sts)
+        put_num(mut out, ",\"vol\":", s.vol)
+        out.push_byte('}')
+        status = "200 OK"
+        kind = "application/json"
+        body = line(move out)
+    }
+    s.port.conns[i].respond(lane.page(status, kind, body, head_only), s.now)
 }
 
 fn Server.take(mut s: Server) needs { lane.C, Net } {
-    let news = std.mem.take(mut s.port.inbox)
-    for n in news {
+    for n in std.mem.take(mut s.port.inbox) {
         for i in 0..s.port.conns.len() {
             if s.port.conns[i].id != n.conn { continue }
-            match n.what {
-                .Joined => (),
-                .Line => s.act(i, n.line),
-                .Request => s.serve_http(i, n.line),
-            }
+            if n.what == .Line { s.act(i, n.line) } else if n.what == .Request { s.on_request(i, n.line) }
             break
         }
     }
@@ -1602,563 +1015,405 @@ fn Server.take(mut s: Server) needs { lane.C, Net } {
     s.port.gone.clear()
 }
 
-fn Server.act(mut s: Server, i: u64, line: str) needs { lane.C, Net } {
-    let cid = s.port.conns[i].id
-    if line == "P" || line == "ping" {
-        s.port.conns[i].say("P", s.now)
-        return
+/// The first word of `b`, and what is behind it.
+fn word(b: [u8]) -> ([u8], [u8]) from { b } { let n = std.bytes.find_byte(b, 0, b.len(), ' '); (b[0..n], if n < b.len() { trim(b[n + 1..b.len()]) } else { b[n..n] }) }
+fn a_number(b: [u8], else_: i64) -> i64 { std.num.parse_i64(text_of(b)) ?? else_ }
+
+/// The phone wants something: a word, and for some what it is about.
+fn Server.act(mut s: Server, i: u64, words: str) needs { lane.C, Net } {
+    let b: [u8] = words
+    let conn = s.port.conns[i].id
+    let space = std.bytes.find_byte(b, 0, b.len(), ' ')
+    if space == b.len() { s.act_word(i, words); return }
+    let what = b[0..space]
+    let rest = trim(b[space + 1..b.len()])
+    let (one, more) = word(rest)
+    let two = more.len() != 0 || one.len() < rest.len() // whether a second word stands there
+    // What moves the song comes first.
+    if what == b"SEEK" { s.seek(a_number(rest, 0)) }
+    else if what == b"VOL" { s.volume(a_number(rest, s.vol)) }
+    else if what == b"VOL_DELTA" { s.volume(s.vol + a_number(rest, 0)) }
+    else if what == b"PLAY" { s.play_json(rest) }
+    else if what == b"PLAY_AT" { let k = a_number(rest, -1); if k >= 0 && k < s.queue.len().to_i64() { s.play_at(k) } }
+    else if starts(what, "MUTE") { s.mute(if b.len() > 5 { trim(b[5..b.len()]) } else { "" }) }
+    else if what == b"PRELOAD" {
+        let ids: Vec<str> = []
+        let at: u64 = 0
+        while at <= rest.len() { let id = trim(piece(rest, mut at, ' ')); if ids.len() < 4 && is_video_id(id) { ids.push(text_of(id)) } }
+        s.seen = ids
+        s.preload()
     }
-    if line == "S" {
+    else if what == b"QUALITY" {
+        let q = text_of(rest)
+        if !a_quality(q) { return }
+        s.quality = q
+        s.passer.all.clear() // songs are looked for anew
+        s.dirty()
+        s.tell_state()
+        s.preload()
+    }
+    else if what == b"NORM" {
+        s.norm = one_of(rest, ["on", "1", "true"])
+        if !s.norm { s.mpv.gain(0) }
+        s.dirty()
+        s.tell_state()
+    }
+    else if what == b"PLAY_URL" { s.play_shared(conn, rest) }
+    else if what == b"Q_ADD" { if two { s.add(one, more) } }
+    else if what == b"Q_DEL" { s.remove(a_number(rest, -1)) }
+    else if what == b"Q_MOVE" { s.move_song(a_number(one, -1), a_number(more, -1)) }
+    else if what == b"RADIO" { if is_video_id(rest) { let id = text_of(rest); s.ask_next(id, "RDAMVM$id", "wAEB", 10, Job { ask: .Radio }) } }
+    else if what == b"RADIO_PL" { if rest.len() != 0 { s.ask_next("", text_of(rest), "wAEB", 10, Job { ask: .Radio }) } }
+    else if what == b"RADIO_CHIP" {
+        if !two { return }
+        let id = if s.any() { text_of(s.queue[s.cur()].part(ID)) } else { "" }
+        let list = if one.len() != 0 { text_of(one) } else if !id.is_empty() { "RDAMVM$id" } else { return }
+        s.ask_next(id, list, if more.len() != 0 { text_of(more) } else { "wAEB" }, 10, Job { ask: .RadioChip })
+    }
+    else if what == b"RATE" { if is_video_id(one) && two { s.rate(text_of(one), text_of(word(more).0)) } }
+    else if what == b"LIKE" { if is_video_id(one) && two { s.rate(text_of(one), if word(more).0 == b"like" { "like" } else { "none" }) } }
+    else if what == b"LYRICS" { if is_video_id(rest) { s.ask_lyrics(conn, text_of(rest)) } }
+    else if what == b"PL_DELETE" { if rest.len() != 0 { s.change("playlist/delete", asking(["playlistId", bare(text_of(rest))], ""), Job { ask: .DeletePlaylist, conn }) } }
+    else if two { s.act_two(conn, what, text_of(one), more) }
+    else if what == b"BROWSE" && one.len() != 0 { () }
+}
+
+/// What the phone wants with two words or more: `one`, mostly what it calls its question, and `more`.
+fn Server.act_two(mut s: Server, conn: u64, what: [u8], one: str, more: [u8]) needs { lane.C, Net } {
+    let all = text_of(more)
+    let (w, rest) = word(more)
+    let next = text_of(w)
+    let j = Job { ask: .Page, conn, tag: one.clone() }
+    if what == b"BROWSE" {
+        if next.is_empty() { return }
+        s.browse(next, text_of(rest), Job { a: next.clone(), ..j })
+    }
+    else if what == b"SEARCH" { s.search(conn, one, "all", all) }
+    else if what == b"SEARCH_SCOPE" { s.search(conn, one, next, text_of(rest)) }
+    else if what == b"SUGGEST" {
+        if all.is_empty() { return }
+        s.auth.refresh()
+        s.ask("music/get_search_suggestions", asking(["input", all], ""), 6, Job { ask: .Suggest, ..j })
+    }
+    else if what == b"HOME_CHIP" { s.browse("FEmusic_home", all, Job { ask: .Mood, ..j }) }
+    else if what == b"LIBRARY" {
+        let id = if all == "albums" { "FEmusic_liked_albums" } else if all == "artists" { "FEmusic_library_corpus_artists" } else if all == "history" { "FEmusic_history" }
+            else if all == "songs" { "VLLM" } else { "FEmusic_liked_playlists" }
+        s.browse(id, "", Job { ask: .Library, a: all, ..j })
+    }
+    else if what == b"SUBSCRIBE" {
+        s.change(if next == "1" || next == "true" { "subscription/subscribe" } else { "subscription/unsubscribe" }, asking_with("{\"channelIds\":[", one, "", "", "],"), Job { ask: .Subscribe, conn, play: true })
+    }
+    else if what == b"PL_CREATE" { if !all.is_empty() { s.change("playlist/create", asking_with("{\"title\":", all, "", "", ",\"privacyStatus\":\"PRIVATE\","), Job { ask: .CreatePlaylist, ..j }) } }
+    else if what == b"PL_RENAME" { if !all.is_empty() { s.edit(conn, one, "{\"action\":\"ACTION_SET_PLAYLIST_NAME\",\"playlistName\":", all, "", "", false) } }
+    else if what == b"PL_ADD" { if is_video_id(w) { s.edit(conn, one, "{\"action\":\"ACTION_ADD_VIDEO\",\"addedVideoId\":", next, "", "", true) } }
+    else if what == b"PL_DEL" { if is_video_id(w) && rest.len() != 0 { s.edit(conn, one, "{\"action\":\"ACTION_REMOVE_VIDEO\",\"removedVideoId\":", next, ",\"setVideoId\":", text_of(word(rest).0), true) } }
+}
+/// Changes one of the owner's playlists.
+fn Server.edit(mut s: Server, conn: u64, list: str, action: str, a: str, between: str, b: str, song: bool) needs { lane.C, Net } {
+    s.change("browse/edit_playlist", asking_with("{\"playlistId\":${lane.quoted(bare(list))},\"actions\":[$action", a, between, b, "}],"), Job { ask: .EditPlaylist, conn, play: song })
+}
+
+/// What the phone says in one word.
+fn Server.act_word(mut s: Server, i: u64, w: str) needs { lane.C, Net } {
+    let now = s.now
+    if w == "TOGGLE" || w == "PLAY_PAUSE" { s.toggle() }
+    else if w == "PAUSE" { s.pause(true) }
+    else if w == "RESUME" { s.pause(false) }
+    else if w == "NEXT" { s.next() }
+    else if w == "PREV" { s.previous() }
+    else if w == "STOP" { s.halt(true) }
+    else if w == "P" || w == "ping" { s.port.conns[i].say("P", now) }
+    else if w == "S" {
         s.port.conns[i].more.ui = true
-        s.port.conns[i].say(s.state_line(), s.now)
-        s.port.conns[i].say(s.queue_line(), s.now)
-        if s.radio_chips_json != "RC []" { s.port.conns[i].say(s.radio_chips_json, s.now) }
-        if !s.home_json.is_empty() { s.port.conns[i].say(s.home_json, s.now) } else { s.fetch_home() }
-        if !s.playlists_json.is_empty() { s.port.conns[i].say(s.playlists_json, s.now) } else { s.fetch_playlists() }
-        if !s.explore_json.is_empty() { s.port.conns[i].say(s.explore_json, s.now) }
-        s.poll_sys_vol()
-        return
+        s.port.conns[i].say(s.state_line(), now)
+        s.port.conns[i].say(s.queue_line(), now)
+        if s.chips_line != "RC []" { s.port.conns[i].say(s.chips_line, now) }
+        if s.home_line.is_empty() { s.ask_home() } else { s.port.conns[i].say(s.home_line, now) }
+        if s.playlists_line.is_empty() { s.ask_playlists() } else { s.port.conns[i].say(s.playlists_line, now) }
+        if !s.explore_line.is_empty() { s.port.conns[i].say(s.explore_line, now) }
+        s.ask_volume()
     }
-    if line == "M_SUB" {
+    else if w == "M_SUB" {
         s.port.conns[i].more.session = true
-        s.port.conns[i].patience = WATCHER_PATIENCE
-        s.port.conns[i].quiet = s.now + WATCHER_PATIENCE
-        s.port.conns[i].say(s.state_line(), s.now)
-        s.poll_sys_vol()
-        return
+        s.port.conns[i].patience = WATCHER
+        s.port.conns[i].quiet = now + WATCHER
+        s.port.conns[i].say(s.state_line(), now)
+        s.ask_volume()
     }
-    if line == "TOGGLE" || line == "PLAY_PAUSE" { s.cmd_toggle(); return }
-    if line == "PAUSE" { s.cmd_set_pause(true); return }
-    if line == "RESUME" { s.cmd_set_pause(false); return }
-    if line == "STOP" { s.playing = false; s.loading = false; s.stopped = true; s.gapless_id = ""; s.mpv.stop(); s.broadcast_state(); return }
-    if line == "NEXT" { s.cmd_next(); return }
-    if line == "PREV" { s.cmd_prev(); return }
-    if line == "SHUFFLE" { s.cmd_shuffle(); return }
-    if line == "REPEAT" { s.repeat = (s.repeat + 1) % 3; s.sync_gapless_next(); s.mark_dirty(); s.broadcast_state(); return }
-    if line == "HOME" { s.fetch_home(); return }
-    if line == "EXPLORE" {
-        if !s.explore_json.is_empty() && s.now - s.explore_at < 300 * lane.SECOND {
-            s.port.conns[i].say(s.explore_json, s.now)
-        } else {
-            s.fetch_explore()
-        }
-        return
+    else if w == "SHUFFLE" { s.mix() }
+    else if w == "REPEAT" { s.repeat = (s.repeat + 1) % 3; s.sync_next(); s.dirty(); s.tell_state() }
+    else if w == "HOME" { s.ask_home() }
+    else if w == "EXPLORE" {
+        if !s.explore_line.is_empty() && now - s.explore_at < 300 * lane.SECOND { s.port.conns[i].say(s.explore_line, now) }
+        else { s.browse("FEmusic_explore", "", Job { ask: .Explore }) }
     }
-    if line == "PLAYLISTS" { s.fetch_playlists(); s.sync_liked(); return }
-    if line == "Q_CLEAR" {
-        if s.idx >= 0 && s.idx.to_u64() < s.queue.len() {
-            let cur = s.queue[s.idx.to_u64()].clone()
-            s.queue = [cur]
+    else if w == "PLAYLISTS" { s.ask_playlists(); s.ask_liked() }
+    else if w == "Q_CLEAR" {
+        if s.any() {
+            let t = s.queue.swap_remove(s.cur()) catch { _ => return }
+            s.queue = [t]
             s.idx = 0
-        } else {
-            s.queue.clear()
-            s.idx = -1
-        }
-        s.sync_gapless_next()
-        s.broadcast_queue()
-        s.broadcast_state()
-        return
+        } else { s.queue.clear(); s.idx = -1 }
+        s.queue_changed(false)
     }
-    if line.starts_with("SEEK ") {
-        let ms = std.num.parse_i64(line[5..line.len()].trim()) ?? 0
-        s.cmd_seek(ms)
-        return
-    }
-    if line.starts_with("VOL ") {
-        let v = std.num.parse_i64(line[4..line.len()].trim()) ?? s.vol
-        s.cmd_vol(v)
-        return
-    }
-    if line.starts_with("VOL_DELTA ") {
-        let d = std.num.parse_i64(line[10..line.len()].trim()) ?? 0
-        s.cmd_vol(s.vol + d)
-        return
-    }
-    if line.starts_with("MUTE") {
-        let arg = if line.len() > 5 { line[5..line.len()].trim() } else { "toggle" }
-        s.cmd_mute(arg)
-        return
-    }
-    if line.starts_with("QUALITY ") {
-        let q = line[8..line.len()].trim()
-        if q == "high" || q == "normal" || q == "low" {
-            s.quality = q
-            s.proxy.entries.clear() // re-resolve future tracks at new quality
-            s.mark_dirty()
-            s.broadcast_state()
-            s.schedule_preloads()
-        }
-        return
-    }
-    if line.starts_with("NORM ") {
-        let arg = line[5..line.len()].trim()
-        s.norm = arg == "on" || arg == "1" || arg == "true"
-        if !s.norm { s.mpv.set_gain_db(0) }
-        s.mark_dirty()
-        s.broadcast_state()
-        return
-    }
-    if line.starts_with("PLAY_AT ") {
-        let k = std.num.parse_i64(line[8..line.len()].trim()) ?? -1
-        if k >= 0 && k.to_u64() < s.queue.len() {
-            s.idx = k
-            s.pending_seek = -1
-            s.play_current()
-        }
-        return
-    }
-    if line.starts_with("PLAY ") {
-        s.handle_play_json(line[5..line.len()].trim())
-        return
-    }
-    if line.starts_with("PLAY_URL ") {
-        let (vid, pl) = extract_yt_share(line[9..line.len()].trim())
-        if !vid.is_empty() {
-            s.queue = [Track { id: vid.clone(), title: vid.clone(), liked: s.is_liked(vid) }]
-            s.idx = 0
-            s.pending_seek = -1
-            s.broadcast_queue()
-            s.play_current()
-            s.auth.reload_cookie()
-            let rid = s.http.start("POST", "$YTM_ORIGIN/youtubei/v1/next?prettyPrint=false", s.auth.ytm_headers(), body_next(vid, "RDAMVM$vid", "wAEB"), false, 10 * lane.SECOND, s.now)
-            if rid != 0 { s.api_jobs.push(ApiJob { req_id: rid, kind: .ShareMeta, video_id: vid, started_us: s.now }) }
-        } else if !pl.is_empty() {
-            let bid = if pl.starts_with("VL") { pl } else { "VL$pl" }
-            s.fetch_browse(cid, "share", bid, "")
-        } else {
-            s.say_to(cid, "E Could not find a YouTube song in that link")
-        }
-        return
-    }
-    if line.starts_with("PRELOAD ") {
-        let hints: Vec<str> = []
-        for tok in line[8..line.len()].trim().split(" ") {
-            let t = tok.trim()
-            if is_video_id(t) && hints.len() < 4 { hints.push(t) }
-        }
-        s.visible_hints = hints
-        s.schedule_preloads()
-        return
-    }
-    if line.starts_with("Q_ADD ") {
-        if lane.split(line[6..line.len()].trim(), " ") is .Some((where, json_s)) {
-            let parsed = try std.json.Value.parse(json_s)
-            if parsed is .Ok(v) {
-                if parse_track_obj(v) is .Some(t) {
-                    if s.queue.is_empty() {
-                        s.queue.push(t)
-                        s.idx = 0
-                        s.broadcast_queue()
-                        s.play_current()
-                        return
-                    }
-                    if where == "next" && s.idx >= 0 {
-                        let at = std.num.min(s.idx.to_u64() + 1, s.queue.len())
-                        let fallback = t.clone()
-                        s.queue.insert(at, t) catch { _ => s.queue.push(fallback) }
-                    } else {
-                        s.queue.push(t)
-                    }
-                    s.sync_gapless_next()
-                    s.broadcast_queue()
-                    s.broadcast_state()
-                    s.schedule_preloads()
-                }
-            }
-        }
-        return
-    }
-    if line.starts_with("Q_DEL ") {
-        let k = std.num.parse_i64(line[6..line.len()].trim()) ?? -1
-        if k >= 0 && k.to_u64() < s.queue.len() {
-            let ku = k.to_u64()
-            s.queue.remove(ku) catch { _ => return }
-            if s.queue.is_empty() {
-                s.idx = -1; s.playing = false; s.stopped = true; s.gapless_id = ""; s.mpv.stop()
-            } else if k < s.idx {
-                s.idx -= 1
-            } else if k == s.idx {
-                if s.idx >= s.queue.len().to_i64() { s.idx = s.queue.len().to_i64() - 1 }
-                s.play_current()
-            }
-            s.sync_gapless_next()
-            s.broadcast_queue()
-            s.broadcast_state()
-        }
-        return
-    }
-    if line.starts_with("Q_MOVE ") {
-        let parts = line[7..line.len()].trim().split(" ")
-        if parts.len() == 2 {
-            let from = std.num.parse_i64(parts[0]) ?? -1
-            let to = std.num.parse_i64(parts[1]) ?? -1
-            if from >= 0 && to >= 0 && from != to && from.to_u64() < s.queue.len() && to.to_u64() < s.queue.len() {
-                let item = s.queue.remove(from.to_u64()) catch { _ => return }
-                s.queue.insert(to.to_u64(), item) catch { _ => return }
-                if s.idx == from { s.idx = to }
-                else if from < s.idx && to >= s.idx { s.idx -= 1 }
-                else if from > s.idx && to <= s.idx { s.idx += 1 }
-                s.sync_gapless_next()
-                s.broadcast_queue()
-                s.broadcast_state()
-                s.schedule_preloads()
-            }
-        }
-        return
-    }
-    if line.starts_with("RADIO ") {
-        let vid = line[6..line.len()].trim()
-        if is_video_id(vid) { s.fetch_radio(vid, "", "", false) }
-        return
-    }
-    if line.starts_with("RADIO_PL ") {
-        let pl = line[9..line.len()].trim()
-        if !pl.is_empty() { s.fetch_radio("", pl, "", false) }
-        return
-    }
-    if line.starts_with("RADIO_CHIP ") {
-        let rest = line[11..line.len()].trim()
-        if lane.split(rest, " ") is .Some((pl, params)) {
-            let cur_id = if s.current_track() is .Some(t) { t.id } else { "" }
-            s.fetch_radio(cur_id, pl.trim(), params.trim(), true)
-        }
-        return
-    }
-    if line.starts_with("HOME_CHIP ") {
-        if lane.split(line[10..line.len()].trim(), " ") is .Some((req_id, params)) {
-            s.fetch_home_chip(cid, req_id, params.trim())
-        }
-        return
-    }
-    if line.starts_with("LIBRARY ") {
-        if lane.split(line[8..line.len()].trim(), " ") is .Some((req_id, tab)) {
-            s.fetch_library_tab(cid, req_id, tab.trim())
-        }
-        return
-    }
-    if line.starts_with("SUGGEST ") {
-        if lane.split(line[8..line.len()].trim(), " ") is .Some((req_id, q)) {
-            if !q.trim().is_empty() { s.fetch_suggest(cid, req_id, q.trim()) }
-        }
-        return
-    }
-    if line.starts_with("SEARCH_SCOPE ") {
-        if lane.split(line[13..line.len()].trim(), " ") is .Some((req_id, rest)) {
-            if lane.split(rest.trim(), " ") is .Some((scope, q)) {
-                if !q.trim().is_empty() { s.fetch_search(cid, req_id, scope.trim(), q.trim()) }
-            }
-        }
-        return
-    }
-    if line.starts_with("SEARCH ") {
-        if lane.split(line[7..line.len()].trim(), " ") is .Some((req_id, q)) {
-            if !q.trim().is_empty() { s.fetch_search(cid, req_id, "all", q.trim()) }
-        }
-        return
-    }
-    if line.starts_with("BROWSE ") {
-        if lane.split(line[7..line.len()].trim(), " ") is .Some((req_id, rest)) {
-            let trimmed = rest.trim()
-            if lane.split(trimmed, " ") is .Some((bid, params)) {
-                s.fetch_browse(cid, req_id, bid.trim(), params.trim())
-            } else if !trimmed.is_empty() {
-                s.fetch_browse(cid, req_id, trimmed, "")
-            }
-        }
-        return
-    }
-    if line.starts_with("RATE ") {
-        let parts = line[5..line.len()].trim().split(" ")
-        if parts.len() >= 2 && is_video_id(parts[0]) {
-            s.send_rate(parts[0], parts[1])
-        }
-        return
-    }
-    if line.starts_with("LIKE ") {
-        let parts = line[5..line.len()].trim().split(" ")
-        if parts.len() >= 2 && is_video_id(parts[0]) {
-            s.send_rate(parts[0], if parts[1] == "like" { "like" } else { "none" })
-        }
-        return
-    }
-    if line.starts_with("SUBSCRIBE ") {
-        let parts = line[10..line.len()].trim().split(" ")
-        if parts.len() >= 2 && !parts[0].is_empty() {
-            s.send_subscribe(cid, parts[0], parts[1] == "1" || parts[1] == "true")
-        }
-        return
-    }
-    if line.starts_with("PL_CREATE ") {
-        if lane.split(line[10..line.len()].trim(), " ") is .Some((req_id, title)) {
-            if !title.trim().is_empty() { s.send_playlist_create(cid, req_id, title.trim()) }
-        }
-        return
-    }
-    if line.starts_with("PL_RENAME ") {
-        if lane.split(line[10..line.len()].trim(), " ") is .Some((pl_id, title)) {
-            if !title.trim().is_empty() { s.send_playlist_rename(cid, pl_id.trim(), title.trim()) }
-        }
-        return
-    }
-    if line.starts_with("PL_DELETE ") {
-        let pl_id = line[10..line.len()].trim()
-        if !pl_id.is_empty() { s.send_playlist_delete(cid, pl_id) }
-        return
-    }
-    if line.starts_with("PL_ADD ") {
-        let parts = line[7..line.len()].trim().split(" ")
-        if parts.len() >= 2 && is_video_id(parts[1]) {
-            s.send_playlist_edit(cid, parts[0], true, parts[1], "")
-        }
-        return
-    }
-    if line.starts_with("PL_DEL ") {
-        let parts = line[7..line.len()].trim().split(" ")
-        if parts.len() >= 3 && is_video_id(parts[1]) {
-            s.send_playlist_edit(cid, parts[0], false, parts[1], parts[2])
-        }
-        return
-    }
-    if line.starts_with("LYRICS ") {
-        let vid = line[7..line.len()].trim()
-        if is_video_id(vid) { s.fetch_lyrics(cid, vid) }
-        return
-    }
+    else if w.starts_with("MUTE") { s.mute(if w.len() > 5 { w[5..w.len()] } else { "" }) }
 }
 
-/// Handles `PLAY { "track": {...}, "radio": true }` or `PLAY { "queue": [...], "index": N }`.
-fn Server.handle_play_json(mut s: Server, json_s: str) needs { lane.C, Net } {
-    let v = std.json.Value.parse(json_s) catch { _ => return }
-    if get_obj(v, "queue") is .Some(q) {
-        let next_q: Vec<Track> = []
-        for item in as_arr(q) {
-            if parse_track_obj(item) is .Some(t) { next_q.push(t) }
-        }
-        if next_q.is_empty() { return }
-        let idx = if get_obj(v, "index") is .Some(ix) { std.num.clamp(jnum(ix), 0, next_q.len().to_i64() - 1) } else { 0 }
-        s.queue = next_q
-        s.idx = idx
-        s.pending_seek = -1
-        s.radio_chips_json = "RC []"
-        s.broadcast_queue()
-        s.play_current()
+/// The queue is another one now.
+fn Server.queue_changed(mut s: Server, more: bool) needs { lane.C, Net } {
+    s.sync_next()
+    s.tell_queue()
+    s.tell_state()
+    if more { s.preload() }
+}
+
+/// `PLAY {"queue":[...],"index":N}`, or one song, with its radio behind it unless `"radio":false`.
+fn Server.play_json(mut s: Server, b: [u8]) needs { lane.C, Net } {
+    let d = Doc.of(b)
+    let l = d.get(1, "queue")
+    if l != 0 {
+        let q = d.tracks(l)
+        if q.is_empty() { return }
+        let at = std.num.clamp(d.number(d.get(1, "index")), 0, q.len().to_i64() - 1)
+        s.queue = q
+        s.idx = at
+        s.chips_line = "RC []"
+        s.tell_queue()
+        s.play_at(at)
         return
     }
-    if parse_track_obj(v) is .Some(t) {
-        let radio = if get_obj(v, "radio") is .Some(r) { jbool(r) } else { true }
-        let vid = t.id.clone()
-        s.queue = [t]
+    let .Some(t) = d.track(1) else { return }
+    let id = text_of(t.part(ID))
+    s.queue = [t]
+    s.idx = 0
+    s.tell_queue()
+    s.play_at(0)
+    if d.get(1, "radio") == 0 || d.is_true(d.get(1, "radio")) { s.ask_next(id, "RDAMVM$id", "wAEB", 10, Job { ask: .Radio }) }
+}
+fn Server.play_shared(mut s: Server, conn: u64, b: [u8]) needs { lane.C, Net } {
+    let id = shared_song(b)
+    let list = shared_list(b)
+    if !id.is_empty() {
+        s.queue = [Track.new(id, id, "", "", "", "", 0, holds(s.liked, id))]
         s.idx = 0
-        s.pending_seek = -1
-        s.broadcast_queue()
-        s.play_current()
-        if radio { s.fetch_radio(vid, "", "", false) }
+        s.tell_queue()
+        s.play_at(0)
+        s.ask_next(id, "RDAMVM$id", "wAEB", 10, Job { ask: .Shared, id: id.clone() })
+    } else if !list.is_empty() {
+        let full = if list.starts_with("VL") { list } else { "VL$list" }
+        s.browse(full, "", Job { ask: .Page, conn, tag: "share", a: full.clone() })
+    } else { s.tell(conn, "E Could not find a YouTube song in that link") }
+}
+fn Server.add(mut s: Server, where: [u8], json: [u8]) needs { lane.C, Net } {
+    let d = Doc.of(json)
+    let .Some(t) = d.track(1) else { return }
+    if s.queue.is_empty() {
+        s.queue.push(t)
+        s.idx = 0
+        s.tell_queue()
+        s.play()
+        return
     }
+    let at = if where == b"next" && s.idx >= 0 { std.num.min(s.idx.to_u64() + 1, s.queue.len()) } else { s.queue.len() }
+    s.queue.insert(at, t) catch { _ => return }
+    s.queue_changed(true)
+}
+fn Server.remove(mut s: Server, k: i64) needs { lane.C, Net } {
+    if k < 0 || k >= s.queue.len().to_i64() { return }
+    let _ = try s.queue.remove(k.to_u64())
+    if s.queue.is_empty() {
+        s.mpv.stop()
+        s.idx = -1
+        s.playing = false
+        s.stopped = true
+        s.appended = ""
+    } else if k < s.idx { s.idx -= 1 } else if k == s.idx {
+        s.idx = std.num.min(s.idx, s.queue.len().to_i64() - 1)
+        s.play()
+    }
+    s.queue_changed(false)
+}
+fn Server.move_song(mut s: Server, from: i64, to: i64) needs { lane.C, Net } {
+    let n = s.queue.len().to_i64()
+    if from < 0 || to < 0 || from == to || from >= n || to >= n { return }
+    let t = s.queue.remove(from.to_u64()) catch { _ => return }
+    s.queue.insert(to.to_u64(), t) catch { _ => return }
+    if s.idx == from { s.idx = to } else if from < s.idx && to >= s.idx { s.idx -= 1 } else if from > s.idx && to <= s.idx { s.idx += 1 }
+    s.queue_changed(true)
 }
 
-// ---------------------------------------------------------------- Event loop
+// The player and the desktop say something
 
-fn Server.drain_mpv(mut s: Server) needs { lane.C, Net } {
-    let evs = s.mpv.drain()
-    for e in evs {
-        if e.kind == 1 { // time-pos
-            s.pos_ms = e.num
-            s.pos_at = unix_ms()
-            s.mpris.state.pos_us = e.num * 1000
-            if e.num >= 10000 { s.maybe_ping_history() }
-            if (e.num - s.last_broadcast_pos).abs() >= 10000 {
-                s.last_broadcast_pos = e.num
-                s.broadcast_state()
-            }
-        } else if e.kind == 2 { // duration
-            if e.num > 0 && (e.num - s.dur_ms).abs() > 500 {
-                s.dur_ms = e.num
-                s.broadcast_state()
-            }
-        } else if e.kind == 3 { // pause
-            if !s.stopped && s.playing == e.flag && !s.loading {
-                s.playing = !e.flag
+fn Server.hear(mut s: Server) needs { lane.C, Net } {
+    while s.mpv.next() is .Some(e) {
+        match e {
+            .Position { ms } => {
+                s.pos_ms = ms
                 s.pos_at = unix_ms()
-                s.broadcast_state()
-            }
-        } else if e.kind == 9 { // playlist-pos changed -> TRUE GAPLESS TRANSITION!
-            if e.num == 1 && !s.gapless_id.is_empty() && !s.stopped && !s.loading {
-                let target = s.gapless_id.clone()
-                s.gapless_id = ""
-                let next_idx: i64 = if s.idx + 1 < s.queue.len().to_i64() { s.idx + 1 }
-                    else if s.repeat == 1 && s.queue.len() > 1 { 0 } else { -1 }
-                if next_idx >= 0 && s.queue[next_idx.to_u64()].id == target {
-                    s.idx = next_idx
-                    s.pos_ms = 0
-                    s.dur_ms = (s.queue[next_idx.to_u64()].dur * 1000).to_i64()
-                    s.pos_at = unix_ms()
-                    s.last_broadcast_pos = 0
-                    s.history_pinged_id = ""
-                    if s.proxy.get_stream(target, lane.unix()) is .Some(st) { s.apply_loudness(st) }
-                    s.mpris.emit_seeked(0)
-                    s.broadcast_state()
-                    s.mark_dirty()
-                    // Remove finished item 0 from mpv playlist and prepare the new next track!
-                    s.mpv.send_raw("{\"command\":[\"playlist-remove\",0]}\n")
-                    s.sync_gapless_next()
-                    s.schedule_preloads()
-                }
-            }
-        } else if e.kind == 6 && e.num == 1 { // end-file (eof)
-            // If gapless transition is happening, playlist-pos=1 handles it without stopping!
-            if !s.loading && !s.stopped && s.gapless_id.is_empty() {
-                if s.repeat == 2 {
-                    s.pending_seek = 0
-                    s.play_current()
-                } else {
-                    s.cmd_next()
-                }
-            }
+                s.mpris.now.pos_us = ms * 1000
+                if ms >= 10000 { s.count() }
+                if (ms - s.told_pos).abs() >= 10000 { s.told_pos = ms; s.tell_state() }
+            },
+            .Length { ms } => { if (ms - s.dur_ms).abs() > 500 { s.dur_ms = ms; s.tell_state() } },
+            .Pause { on } => { if !s.stopped && s.playing == on && !s.loading { s.playing = !on; s.pos_at = unix_ms(); s.tell_state() } },
+            .Place { n } => { if n == 1 && !s.appended.is_empty() && !s.stopped && !s.loading { s.went_on() } },
+            // With a song behind it in mpv's list, `Place` says what comes.
+            .Over => {
+                if s.loading || s.stopped || !s.appended.is_empty() { continue }
+                if s.repeat == 2 { s.seek_to = 0; s.play() } else { s.next() }
+            },
         }
     }
 }
-
-fn Server.drain_mpris(mut s: Server) needs { lane.C, Net } {
-    let cmds = s.mpris.drain()
-    for c in cmds {
-        if c.what == "play" { s.cmd_set_pause(false) }
-        else if c.what == "pause" { s.cmd_set_pause(true) }
-        else if c.what == "toggle" { s.cmd_toggle() }
-        else if c.what == "stop" { s.playing = false; s.stopped = true; s.gapless_id = ""; s.mpv.stop(); s.broadcast_state() }
-        else if c.what == "next" { s.cmd_next() }
-        else if c.what == "prev" { s.cmd_prev() }
-        else if c.what == "seek" { s.cmd_seek(s.pos_ms + c.arg / 1000) }
-        else if c.what == "setpos" { s.cmd_seek(c.arg / 1000) }
-    }
+/// mpv has gone on to the next song by itself.
+fn Server.went_on(mut s: Server) needs { lane.C, Net } {
+    let id = std.mem.replace(mut s.appended, "")
+    let n = s.following()
+    let b: [u8] = id
+    if n >= s.queue.len() || s.queue[n].part(ID) != b { return }
+    s.idx = n.to_i64()
+    s.pos_ms = 0
+    s.dur_ms = s.queue[n].dur.to_i64() * 1000
+    s.pos_at = unix_ms()
+    s.told_pos = 0
+    s.counted = ""
+    if s.passer.fresh(id, lane.unix()) is .Some(i) { s.level(i) }
+    s.mpris.jumped(0)
+    s.tell_state()
+    s.dirty()
+    s.mpv.order("\"playlist-remove\",0") // the one that is over
+    s.sync_next()
+    s.preload()
 }
+
+fn Server.on_taps(mut s: Server) needs { lane.C, Net } {
+    for t in std.mem.take(mut s.mpris.taps) {
+        match t.what {
+            .Play => s.pause(false),
+            .Pause => s.pause(true),
+            .Toggle => s.toggle(),
+            .Stop => s.halt(true),
+            .Next => s.next(),
+            .Previous => s.previous(),
+            .Seek => s.seek(s.pos_ms + t.us / 1000),
+            .SetPosition => s.seek(t.us / 1000),
+        }
+    }
+    s.mpris.flush()
+}
+
+// The loop
 
 fn Server.on(mut s: Server, fd: i32, what: u32) needs { lane.C, Net } {
     if s.port.on(fd, what, s.now, { => Phone {} }) { s.take(); return }
-    if s.mpv.on(fd, what) { s.drain_mpv(); return }
-    if s.proxy.on(mut s.http, fd, what, s.now) { return }
-    if s.http.on(fd, what, s.now) {
-        let evs = s.http.drain()
-        for ev in evs { s.on_http_event(ev) }
+    if s.mpv.on(fd, what, mut s.room) { s.hear(); return }
+    if s.passer.on(mut s.web, fd, what, s.now, mut s.room) { return }
+    if s.web.on(fd, s.now) is .Some(r) {
+        if r < s.web.reqs.len() && s.web.reqs[r].flows() && !s.web.reqs[r].got.is_empty() && s.web.reqs[r].step != .Head { s.passer.pass(mut s.web, r, s.now) }
+        s.settle()
         return
     }
-    if s.mpris.on(fd, what, s.now) { s.drain_mpris(); return }
-    if s.kids.find(fd) is .Some(k) { s.on_kid(k, fd, what); return }
+    if s.mpris.on(fd, what, s.now, mut s.room) { s.on_taps(); return }
+    if s.kids.find(fd) is .Some(k) { s.on_kid(k, fd, what) }
 }
+fn Server.settle(mut s: Server) needs { lane.C, Net } { while s.web.done(s.now) is .Some(a) { s.on_answer(a) } }
 
+fn soonest(mut next: i64, at: i64) { next = std.num.min(next, at) }
+
+/// Does what is due. When something will be next.
 fn Server.tend(mut s: Server) -> i64 needs { lane.C, Net } {
     let next = lane.NEVER
-    if s.find_at <= s.now {
-        s.find_at = lane.NEVER
-        if s.kids.run(["tailscale", "ip", "-4"], KidAbout { kind: .Addressing }, false, true, s.now, 5 * lane.SECOND) == 0 {
-            s.find_at = s.now + 2 * lane.SECOND
-        }
-    }
-    next = std.num.min(next, s.find_at)
+    if s.find_at <= s.now { s.find_at = if s.kids.run(["tailscale", "ip", "-4"], KidJob.new(.Address), false, true, s.now, 5 * lane.SECOND) == 0 { s.now + 2 * lane.SECOND } else { lane.NEVER } }
+    soonest(mut next, s.find_at)
 
-    // Keep persistent mpv alive
-    if s.mpv_kid == 0 && s.mpv_start_at <= s.now {
-        Net.unlink(lane.z(s.mpv.sock_path))
-        s.mpv_kid = s.kids.run(s.mpv.argv(), KidAbout { kind: .MpvProc }, false, true, s.now, lane.NEVER)
-        s.mpv_start_at = s.now + 2 * lane.SECOND
-        s.mpv.connect_at = s.now + 40 * lane.MS
+    if s.mpv_kid == 0 {
+        if s.mpv_at <= s.now {
+            Net.unlink(lane.z(s.mpv.path))
+            s.mpv_kid = s.kids.run(s.mpv.words(), KidJob.new(.Mpv), false, true, s.now, lane.NEVER)
+            s.mpv_at = s.now + 2 * lane.SECOND
+            s.mpv.connect_at = s.now + 40 * lane.MS
+        }
+        if s.mpv_kid == 0 { soonest(mut next, s.mpv_at) }
     }
-    if s.mpv_kid == 0 { next = std.num.min(next, s.mpv_start_at) }
     if s.mpv_kid != 0 && s.mpv.fd < 0 {
-        if s.mpv.connect_at <= s.now {
-            s.mpv.try_connect(s.now)
-            s.drain_mpv()
+        if s.mpv.connect_at <= s.now { s.mpv.connect(s.now) }
+        if s.mpv.fd < 0 { soonest(mut next, s.mpv.connect_at) }
+    }
+    if !s.testing && s.controls == 0 {
+        if s.controls_at <= s.now {
+            s.controls = s.kids.run(["duo", "controls"], KidJob.new(.Controls), true, true, s.now, lane.NEVER)
+            s.controls_at = s.now + 3 * lane.SECOND
         }
-        if s.mpv.fd < 0 { next = std.num.min(next, s.mpv.connect_at) }
+        if s.controls == 0 { soonest(mut next, s.controls_at) }
+    }
+    if !s.solver_path.is_empty() && s.solver == 0 {
+        if s.solver_at <= s.now {
+            s.solver = s.kids.run(["/usr/bin/bun", s.solver_path.clone()], KidJob.new(.Solver), true, true, s.now, lane.NEVER)
+            s.solver_at = s.now + 5 * lane.SECOND
+        }
+        if s.solver == 0 { soonest(mut next, s.solver_at) }
     }
 
-    // Keep persistent duo controls open (in live mode)
-    if !s.test_mode && s.ctrl_kid == 0 && s.ctrl_start_at <= s.now {
-        s.ctrl_kid = s.kids.run(["duo", "controls"], KidAbout { kind: .Controls }, true, true, s.now, lane.NEVER)
-        s.ctrl_start_at = s.now + 3 * lane.SECOND
-    }
-    if !s.test_mode && s.ctrl_kid == 0 { next = std.num.min(next, s.ctrl_start_at) }
-
-    // Keep warm persistent solver.js alive (for 295 kbps Premium Opus in ~250 ms cold / <8 ms preloaded!)
-    if !s.solver_path.is_empty() && s.solver_kid == 0 && s.solver_start_at <= s.now {
-        s.solver_kid = s.kids.run(["/usr/bin/bun", s.solver_path.clone()], KidAbout { kind: .Solver }, true, true, s.now, lane.NEVER)
-        s.solver_start_at = s.now + 5 * lane.SECOND
-    }
-    if !s.solver_path.is_empty() && s.solver_kid == 0 { next = std.num.min(next, s.solver_start_at) }
-
-    // Pre-warm Home, Playlists, Liked Songs, Solver player JS, and System Volume shortly after startup
     if s.warm_at <= s.now {
         s.warm_at = lane.NEVER
-        if !s.solver_path.is_empty() { s.start_player_bootstrap() }
-        if !s.test_mode {
-            s.fetch_home()
-            s.fetch_playlists()
-            s.sync_liked()
-            s.poll_sys_vol()
-        }
+        if !s.solver_path.is_empty() { s.start_solver() }
+        if !s.testing { s.ask_home(); s.ask_playlists(); s.ask_liked(); s.ask_volume() }
     }
-    next = std.num.min(next, s.warm_at)
+    soonest(mut next, s.warm_at)
+    if s.save_at <= s.now { s.save() }
+    soonest(mut next, s.save_at)
+    if s.trim_at <= s.now { s.trim_at = lane.NEVER; Net.trim(0); () }
+    soonest(mut next, s.trim_at)
 
-    if s.state_dirty && s.save_at <= s.now { s.save_state() }
-    next = std.num.min(next, s.save_at)
-
-    next = std.num.min(next, s.port.tend(s.now))
+    soonest(mut next, s.port.tend(s.now))
     if !s.port.inbox.is_empty() || !s.port.gone.is_empty() { s.take() }
-    next = std.num.min(next, s.http.tend(s.now))
-    let evs = s.http.drain()
-    for ev in evs { s.on_http_event(ev) }
-    next = std.num.min(next, s.mpris.tend(s.now))
-    std.num.min(next, s.kids.tend(s.now))
+    soonest(mut next, s.web.tend(s.now))
+    s.settle()
+    soonest(mut next, s.mpris.tend(s.now))
+    soonest(mut next, s.kids.tend(s.now))
+    next
 }
+
+fn setting(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, lane.C, Net } {
         lane.stay_in_memory()
-        let env = [std.text.from_utf8_lossy(e) for e in std.os.environ_bytes()]
+        lean_heap()
         let home = std.sys.Env.var("HOME") ?? "/home/acephos"
-        let run_dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
-        let test_mode = (std.sys.Env.var("MUSIC_TEST") ?? "") == "1"
-        let sock_path = std.sys.Env.var("MUSIC_SOCK") ?? "$run_dir/apportd-music-mpv-${lane.C.me()}.sock"
-        let state_path = std.sys.Env.var("MUSIC_STATE") ?? (if test_mode { "" } else { "$home/.config/apportd-music/state.json" })
-        let cache_dir = "$home/.cache/apportd-music"
-        let solver_path = if test_mode && (std.sys.Env.var("MUSIC_SOLVER") ?? "").is_empty() { "" } else { find_solver_path(home) }
+        let run = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
+        let testing = setting("MUSIC_TEST") == "1"
         let ep = lane.C.epoll(0x80000)
         let now = lane.us()
-
-        let auth = Auth {}
-        auth.load(home)
-
-        let proxy = StreamProxy { ep }
-        proxy.start(now)
-
         let s = Server {
-            now, ep, home: home.clone(), test_mode, state_path, cache_dir,
-            port: lane.Port { ep, name: "apportd-music" },
-            kids: lane.Kids { ep, env },
-            http: HttpPool.new(ep),
-            auth,
-            proxy,
-            mpv: Mpv.new(ep, sock_path, test_mode || (std.sys.Env.var("MUSIC_AUDIO") ?? "") == "null"),
-            mpris: Mpris.new(ep, !test_mode && (std.sys.Env.var("MUSIC_NO_MPRIS") ?? "") != "1"),
-            art: ArtCache.new(home),
-            solver_path,
-            rng_state: now.to_u64() ^ 0xA5A55A5AF0F00F0F,
-            warm_at: now + 50 * lane.MS,
+            now, ep, testing, cache: "$home/.cache/apportd-music"
+            state_path: std.sys.Env.var("MUSIC_STATE") ?? (if testing { "" } else { "$home/.config/apportd-music/state.json" })
+            port: lane.Port { ep, name: "apportd-music" }
+            kids: lane.Kids { ep, env: [std.text.from_utf8_lossy(e) for e in std.os.environ_bytes()] }
+            web: Web.new<Job>(ep)
+            auth: Auth.load(home)
+            passer: Passer.start(ep, now)
+            mpv: Mpv { ep, path: std.sys.Env.var("MUSIC_SOCK") ?? "$run/apportd-music-mpv-${lane.C.me()}.sock", silent: testing || setting("MUSIC_AUDIO") == "null" }
+            mpris: Mpris { ep, on: !testing && setting("MUSIC_NO_MPRIS") != "1", path: "${std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/run/user/1000"}/bus" }
+            solver_path: if testing && setting("MUSIC_SOLVER").is_empty() { "" } else { find_solver(home) }
+            random: now.to_u64() ^ 0xA5A55A5AF0F00F0F
+            warm_at: now + 50 * lane.MS
+            home
         }
-        s.load_state()
+        s.load()
         if std.sys.Env.var("MUSIC_BIND") is .Some(bind) {
             let .Some(at) = lane.address(bind) else { lane.log("MUSIC_BIND is no address"); return 1 }
             s.port.doors.push(lane.Door { at, name: bind })
             s.find_at = lane.NEVER
-        } else {
-            s.port.doors.push(lane.Door { at: lane.Address { port: net_port(PORT), ip: 0x0100007F }, name: "127.0.0.1:$PORT" })
-        }
+        } else { s.port.doors.push(lane.Door { at: lane.Address { port: net_port(PORT), ip: 0x0100007F }, name: "127.0.0.1:$PORT" }) }
 
         let on = lane.Events { at: [lane.Event {}; 64] }
         while true {
             s.now = lane.us()
             let next = s.tend()
-            let left = std.num.min(std.num.max(next - s.now, 0), 3600 * lane.SECOND)
-            let n = lane.C.wait(s.ep, mut on, 64, ((left + 999) / 1000).to_i32())
+            let left = std.num.clamp(next - s.now, 0, 3600 * lane.SECOND)
+            let n = lane.C.wait(ep, mut on, 64, ((left + 999) / 1000).to_i32())
             s.now = lane.us()
             for i in 0..std.num.max(n, 0).to_u64() { s.on(on.at[i].fd, on.at[i].what) }
         }

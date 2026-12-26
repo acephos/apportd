@@ -1,355 +1,253 @@
-/// Loopback HTTP Range Proxy (`127.0.0.1:<ephemeral>`) feeding mpv.
-///
-/// Why this exists:
-/// 1. YouTube throttles unranged GETs to ~25 KB/s; fetching in 1 MiB ranges over pooled keep-alive
-///    TLS hits ~1.5+ MB/s.
-/// 2. Preloading the first 256 KiB of upcoming/visible tracks into RAM means mpv reads byte 0
-///    from loopback memory in <0.5 ms -> tap-to-sound on omace drops to ~30-40 ms!
+/// Passes songs on to mpv over this computer's own network. YouTube slows a song down that is asked for in one piece, so
+/// it is fetched in ranges; and the first 256 KB of what may be played next lie in memory, so that a tap is heard at
+/// once.
 namespace music
 
-pub const PROXY_HEAD: u64 = 262144 // 256 KiB preloaded per track
-pub const PROXY_FIRST: u64 = 65536 // 64 KiB first uncached range for instant start
-pub const PROXY_CHUNK: u64 = 1048576 // 1 MiB subsequent ranges
-pub const PROXY_MAX_ENTRIES: u64 = 16
+const HEAD: u64 = 262144 // kept of each song
+const FIRST: u64 = 65536 // asked for first, when nothing is kept
+const PIECE: u64 = 1048576 // and then
+const SONGS: u64 = 16
 
-pub struct ProxyEntry {
-    stream: StreamInfo
-    head: Vec<u8> = []
-    head_done: bool = false
-    head_req: u64 = 0 // in-flight HttpPool req id warming `head`
-    touched: i64 = 0
+/// What a request to the web is for.
+@derive(Copy, Eq) pub enum Ask {
+    Head, Song, Art // a song's beginning, a piece of one that plays, a cover
+    Home, Mood, Explore, Playlists, Library, Liked, Page, Search, Suggest, Radio, RadioChip, Shared
+    Rate, Subscribe, EditPlaylist, CreatePlaylist, DeletePlaylist, Tell // tells YouTube that a song was played
+    LyricsNext, Lyrics, Lrclib, Remix, Vision, Ios, Frame, Script // the last two: which player YouTube has, and that
+}
+pub struct Job {
+    ask: Ask
+    conn: u64 = 0 // the phone it is for
+    tag: str = "" // what the phone calls its question
+    id: str = "" // of the song
+    a: str = ""
+    b: str = ""
+    play: bool = false // as soon as it is known
+    again: bool = false
 }
 
-struct MpClient {
+pub struct Ready { stream: Stream, head: std.bytes.Bytes = std.bytes.Bytes.new(), had: bool = false, req: u64 = 0, touched: i64 }
+
+/// mpv, listening to one song.
+struct Ear {
+    n: u64
     fd: i32
     watched: u32 = lane.IN
-    got: std.bytes.Bytes
-    out: std.bytes.Bytes
-    id: str = ""
+    got: std.bytes.Bytes = std.bytes.Bytes.new()
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    song: str = ""
     pos: u64 = 0
-    end: u64 = 0 // inclusive byte end
-    length: u64 = 0
-    headers_sent: bool = false
-    upstream_req: u64 = 0
-    upstream_end: u64 = 0
+    end: u64 = 0 // behind the last byte it wants
+    told: bool = false // whether it was answered
+    req: u64 = 0
     done: bool = false
 }
 
-pub struct StreamProxy {
-    ep: i32
-    listen_fd: i32 = -1
-    port: u16 = 0
-    secret: str = ""
-    entries: Vec<ProxyEntry> = []
-    clients: Vec<MpClient> = []
-    room: Vec<u8> = std.Vec.zeroed_u8(8192)
-}
+pub struct Passer { ep: i32, fd: i32 = -1, before: str = "", all: Vec<Ready> = [], ears: Vec<Ear> = [], count: u64 = 0 }
 
-pub fn StreamProxy.start(mut sp: StreamProxy, now: i64) -> bool needs { lane.C, Net } {
+pub fn Passer.start(ep: i32, now: i64) -> Passer needs { lane.C, Net } {
+    let p = Passer { ep }
     let fd = lane.C.socket(2, lane.APART | 1, 0)
-    if fd < 0 { return false }
     lane.yes(fd, 1, 2) // SO_REUSEADDR
-    let at = lane.Address { port: 0, ip: 0x0100007F } // 127.0.0.1:0
-    if lane.C.bind(fd, at, 16) != 0 || lane.C.listen(fd, 32) != 0 {
-        lane.C.close(fd)
-        return false
+    let at = lane.Address { ip: 0x0100007F }
+    if lane.C.bind(fd, at, 16) != 0 || lane.C.listen(fd, 32) != 0 { lane.C.close(fd); return p }
+    let len = lane.Int { v: 16 }
+    Net.sockname(fd, mut at, mut len)
+    p.fd = fd
+    p.before = "http://127.0.0.1:${net_port(at.port)}/${lane.C.me()}x${now % 1000000007}/"
+    lane.C.watch(ep, 1, fd, lane.Event { what: lane.IN, fd })
+    p
+}
+
+/// Where mpv finds a song.
+pub fn Passer.url(p: Passer, id: str) -> str { "${p.before}$id" }
+pub fn Passer.find(p: Passer, id: [u8]) -> Option<u64> { for i in 0..p.all.len() { let b: [u8] = p.all[i].stream.id; if b == id { return .Some(i) } }; .None }
+/// Whether its beginning lies here.
+pub fn Passer.has(p: Passer, id: str) -> bool { if p.find(id) is .Some(i) { p.all[i].had && !p.all[i].head.is_empty() } else { false } }
+/// A song whose address is good for another five minutes.
+pub fn Passer.fresh(p: Passer, id: str, unix: u64) -> Option<u64> {
+    let .Some(i) = p.find(id) else { return .None }
+    let until = p.all[i].stream.expires
+    if until == 0 || until > unix + 300 { .Some(i) } else { .None }
+}
+
+/// Remembers where a song is; what is kept of it stays when it is the same file. Which one it is.
+pub fn Passer.know(mut p: Passer, move s: Stream, now: i64) -> u64 {
+    if p.find(s.id) is .Some(i) {
+        if p.all[i].stream.length != s.length || p.all[i].stream.itag != s.itag { p.all[i].head = std.bytes.Bytes.new(); p.all[i].had = false; p.all[i].req = 0 }
+        p.all[i].stream = s
+        p.all[i].touched = now
+        return i
     }
-    let bound = lane.Address {}
-    let blen = lane.Int { v: 16 }
-    Net.sockname(fd, mut bound, mut blen)
-    // Convert network byte order port back to host order
-    let raw_p = bound.port
-    sp.port = ((raw_p / 256) | ((raw_p % 256) * 256))
-    sp.listen_fd = fd
-    sp.secret = "${lane.C.me()}x${now % 1000000007}"
-    lane.C.watch(sp.ep, 1, fd, lane.Event { what: lane.IN, fd })
-    true
-}
-
-pub fn StreamProxy.url_for(sp: StreamProxy, video_id: str) -> str {
-    "http://127.0.0.1:${sp.port}/${sp.secret}/$video_id"
-}
-
-pub fn StreamProxy.has_head(sp: StreamProxy, video_id: str) -> bool {
-    for e in sp.entries { if e.stream.id == video_id && e.head_done && !e.head.is_empty() { return true } }
-    false
-}
-
-pub fn StreamProxy.get_stream(sp: StreamProxy, video_id: str, now_unix: u64) -> Option<StreamInfo> {
-    for e in sp.entries {
-        if e.stream.id == video_id {
-            if e.stream.expires_at == 0 || e.stream.expires_at > now_unix + 300 {
-                return .Some(e.stream.clone())
-            }
-        }
+    if p.all.len() >= SONGS {
+        let oldest = p.all.len()
+        for i in 0..p.all.len() { if p.all[i].req == 0 && (oldest == p.all.len() || p.all[i].touched < p.all[oldest].touched) { oldest = i } }
+        if oldest < p.all.len() { let _ = try p.all.remove(oldest) }
     }
-    .None
+    p.all.push(Ready { stream: s, touched: now })
+    p.all.len() - 1
 }
 
-/// Registers a resolved stream (preserving preloaded head if identical length & itag).
-pub fn StreamProxy.register(mut sp: StreamProxy, s: StreamInfo, now: i64) {
-    for e in mut sp.entries {
-        if e.stream.id == s.id {
-            let same = e.stream.length == s.length && e.stream.itag == s.itag
-            e.stream = s.clone()
-            e.touched = now
-            if !same { e.head.clear(); e.head_done = false; e.head_req = 0 }
-            return
-        }
-    }
-    if sp.entries.len() >= PROXY_MAX_ENTRIES {
-        // Evict least recently touched entry without an active head_req
-        let oldest_i: u64 = 0
-        let oldest_t = lane.NEVER
-        for i in 0..sp.entries.len() {
-            if sp.entries[i].head_req == 0 && sp.entries[i].touched < oldest_t {
-                oldest_t = sp.entries[i].touched
-                oldest_i = i
-            }
-        }
-        if oldest_t < lane.NEVER { let _ = try sp.entries.remove(oldest_i) }
-    }
-    sp.entries.push(ProxyEntry { stream: s.clone(), touched: now })
-}
+fn range(s: Stream, from: u64, to: u64) -> str { "User-Agent: ${s.agent()}\r\nRange: bytes=$from-$to\r\n" }
 
-/// Starts preloading the first 256 KiB of `video_id` into RAM over pooled TLS.
-pub fn StreamProxy.warm(mut sp: StreamProxy, mut http: HttpPool, video_id: str, now: i64) needs { lane.C, Net } {
-    for e in mut sp.entries {
-        if e.stream.id != video_id { continue }
-        if e.head_done || e.head_req != 0 || e.stream.length == 0 { return }
-        let want = std.num.min(PROXY_HEAD, e.stream.length) - 1
-        let hdrs: Vec<(str, str)> = [
-            ("User-Agent", e.stream.ua.clone())
-            ("Range", "bytes=0-$want")
-        ]
-        e.head_req = http.start("GET", e.stream.url.clone(), hdrs, [], false, 12 * lane.SECOND, now)
-        e.touched = now
+/// Fetches the beginning of song `i`.
+pub fn Passer.warm(mut p: Passer, mut web: Web<Job>, i: u64, now: i64) needs { lane.C, Net } {
+    let length = p.all[i].stream.length
+    if p.all[i].had || p.all[i].req != 0 || length == 0 { return }
+    p.all[i].req = web.ask(false, p.all[i].stream.url, range(p.all[i].stream, 0, std.num.min(HEAD, length) - 1), "", false, 12 * lane.SECOND, now, Job { ask: .Head })
+    p.all[i].touched = now
+}
+/// It has come, or not.
+pub fn Passer.warmed(mut p: Passer, move a: Answer<Job>) {
+    for r in mut p.all {
+        if r.req != a.id { continue }
+        r.req = 0
+        if a.ok && (a.status == 200 || a.status == 206) { r.head = a.body; r.had = true }
         return
     }
 }
 
-/// Handles an epoll event if `fd` belongs to the proxy listener or an mpv client socket.
-pub fn StreamProxy.on(mut sp: StreamProxy, mut http: HttpPool, fd: i32, what: u32, now: i64) -> bool needs { lane.C, Net } {
-    if sp.listen_fd >= 0 && fd == sp.listen_fd {
+/// Something happens at one of its sockets: whether it was one of these.
+pub fn Passer.on(mut p: Passer, mut web: Web<Job>, fd: i32, what: u32, now: i64, mut room: Vec<u8>) -> bool needs { lane.C, Net } {
+    if fd == p.fd {
         while true {
             let from = lane.Address {}
             let len = lane.Int { v: 16 }
-            let cfd = lane.C.accept(fd, mut from, mut len, lane.APART)
-            if cfd < 0 { break }
-            lane.yes(cfd, 6, 1) // TCP_NODELAY
-            lane.C.watch(sp.ep, 1, cfd, lane.Event { what: lane.IN, fd: cfd })
-            sp.clients.push(MpClient { fd: cfd, got: std.bytes.Bytes.new(), out: std.bytes.Bytes.new() })
+            let new = lane.C.accept(fd, mut from, mut len, lane.APART)
+            if new < 0 { return true }
+            lane.yes(new, 6, 1) // TCP_NODELAY
+            lane.C.watch(p.ep, 1, new, lane.Event { what: lane.IN, fd: new })
+            p.count += 1
+            p.ears.push(Ear { n: p.count, fd: new })
         }
+    }
+    for i in 0..p.ears.len() {
+        if p.ears[i].fd != fd { continue }
+        if (what & lane.GONE) != 0 { p.ears[i].done = true } else {
+            if (what & lane.OUT) != 0 { p.ears[i].flush(p.ep) }
+            if (what & lane.IN) != 0 {
+                let more = false
+                if !lane.pull(fd, mut room, mut p.ears[i].got, mut more) { p.ears[i].done = true; p.ears[i].out.clear() }
+                else if p.ears[i].told { p.ears[i].got.clear() } else { p.answer(i, now) }
+            }
+            p.pump(mut web, i, now)
+        }
+        p.close_done(mut web, i)
         return true
     }
-    let i: u64 = 0
-    while i < sp.clients.len() {
-        if sp.clients[i].fd == fd {
-            sp.on_client(mut http, i, what, now)
-            if sp.clients[i].done {
-                let c = sp.clients.remove(i) catch { _ => return true }
-                if c.upstream_req != 0 { http.cancel(c.upstream_req) }
-                lane.C.watch(sp.ep, 2, c.fd, lane.Event {})
-                lane.C.close(c.fd)
-            }
-            return true
-        }
-        i += 1
-    }
     false
 }
-
-/// Processes HttpPool events belonging to the proxy (either head warms or streaming ranges).
-pub fn StreamProxy.on_http(mut sp: StreamProxy, mut http: HttpPool, ev: HttpEvent, now: i64) -> bool needs { lane.C, Net } {
-    // Check head warm requests
-    for e in mut sp.entries {
-        if e.head_req == ev.id {
-            if ev.kind == 1 {
-                if ev.status == 200 || ev.status == 206 {
-                    e.head = ev.body.clone()
-                    e.head_done = true
-                }
-                e.head_req = 0
-            } else if ev.kind == 2 {
-                e.head_req = 0
-            }
-            return true
-        }
-    }
-    // Check active client upstream streams
-    let i: u64 = 0
-    while i < sp.clients.len() {
-        if sp.clients[i].upstream_req == ev.id {
-            if ev.kind == 4 {
-                if ev.status != 200 && ev.status != 206 {
-                    if !sp.clients[i].headers_sent {
-                        sp.clients[i].out.push_str("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                        sp.clients[i].headers_sent = true
-                    }
-                    sp.clients[i].done = true
-                }
-            } else if ev.kind == 3 {
-                // Stream chunk straight into mpv's socket buffer!
-                sp.clients[i].out.push_bytes(ev.body)
-                sp.clients[i].pos += ev.body.len()
-                sp.flush_client(i)
-            } else if ev.kind == 1 {
-                sp.clients[i].upstream_req = 0
-                sp.pump_client(mut http, i, now)
-            } else if ev.kind == 2 {
-                sp.clients[i].upstream_req = 0
-                sp.clients[i].done = true
-            }
-            if sp.clients[i].done && sp.clients[i].out.is_empty() {
-                let c = sp.clients.remove(i) catch { _ => return true }
-                if c.upstream_req != 0 { http.cancel(c.upstream_req) }
-                lane.C.watch(sp.ep, 2, c.fd, lane.Event {})
-                lane.C.close(c.fd)
-            }
-            return true
-        }
-        i += 1
-    }
-    false
+fn Passer.close_done(mut p: Passer, mut web: Web<Job>, i: u64) needs { lane.C, Net } {
+    if !p.ears[i].done || !p.ears[i].out.is_empty() { return }
+    let c = p.ears.remove(i) catch { _ => return }
+    if c.req != 0 { web.cancel(c.req) }
+    lane.C.watch(p.ep, 2, c.fd, lane.Event {})
+    lane.C.close(c.fd)
+    ()
 }
 
-fn StreamProxy.on_client(mut sp: StreamProxy, mut http: HttpPool, i: u64, what: u32, now: i64) needs { lane.C, Net } {
-    if (what & lane.GONE) != 0 { sp.clients[i].done = true; return }
-    if (what & lane.OUT) != 0 {
-        sp.flush_client(i)
-        if !sp.clients[i].done && sp.clients[i].headers_sent { sp.pump_client(mut http, i, now) }
-    }
-    if (what & lane.IN) != 0 && !sp.clients[i].headers_sent {
-        let more = false
-        let room = std.mem.take(mut sp.room)
-        let open = lane.pull(sp.clients[i].fd, mut room, mut sp.clients[i].got, mut more)
-        sp.room = room
-        if !open { sp.clients[i].done = true; return }
-        if find_head_end(sp.clients[i].got) is .Some(end) {
-            let head = std.text.from_utf8_lossy(sp.clients[i].got.view_of()[0..end])
-            sp.clients[i].got.clear()
-            sp.handle_http_req(mut http, i, head, now)
-        } else if sp.clients[i].got.len() > 16384 {
-            sp.clients[i].done = true
-        }
-    }
-}
-
-fn StreamProxy.handle_http_req(mut sp: StreamProxy, mut http: HttpPool, i: u64, head: str, now: i64) needs { lane.C, Net } {
-    let lines = head.split("\r\n")
-    if lines.is_empty() { sp.clients[i].done = true; return }
-    let req_parts = lines[0].split(" ")
-    if req_parts.len() < 2 { sp.clients[i].done = true; return }
-    let path = req_parts[1]
-    let prefix = "/${sp.secret}/"
-    if !path.starts_with(prefix) {
-        sp.clients[i].out.push_str("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-        sp.clients[i].headers_sent = true
-        sp.clients[i].done = true
-        sp.flush_client(i)
-        return
-    }
-    let vid = path[prefix.len()..path.len()].clone()
-    let entry_idx: i64 = -1
-    for j in 0..sp.entries.len() { if sp.entries[j].stream.id == vid { entry_idx = j.to_i64(); break } }
-    if entry_idx < 0 {
-        sp.clients[i].out.push_str("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-        sp.clients[i].headers_sent = true
-        sp.clients[i].done = true
-        sp.flush_client(i)
-        return
-    }
-    sp.entries[entry_idx.to_u64()].touched = now
-    let e_total = sp.entries[entry_idx.to_u64()].stream.length
-    let e_mime = sp.entries[entry_idx.to_u64()].stream.mime.clone()
-    let e_head_done = sp.entries[entry_idx.to_u64()].head_done
-    let e_head_len = sp.entries[entry_idx.to_u64()].head.len()
-    let total = e_total
-    let start: u64 = 0
-    let end: u64 = if total > 0 { total - 1 } else { 0 }
+/// mpv has asked for a song, or for a part of it.
+fn Passer.answer(mut p: Passer, i: u64, now: i64) needs { lane.C } {
+    let end = seek(p.ears[i].got.view_of(), "\r\n\r\n")
+    if end == p.ears[i].got.len() { if end > 16384 { p.ears[i].done = true }; return }
+    let got = std.mem.replace(mut p.ears[i].got, move std.bytes.Bytes.new())
+    p.ears[i].told = true
+    let b = got.view_range(0, end)
+    let at: u64 = 0
+    let first = piece(b, mut at, '\n')
+    let k: u64 = 0
+    piece(first, mut k, ' ')
+    let path = if k <= first.len() { piece(first, mut k, ' ') } else { b[0..0] }
+    let ours: [u8] = p.before
+    let ours = ours[7 + std.bytes.find_byte(ours[7..ours.len()], 0, ours.len() - 7, '/')..ours.len()]
+    let song: Option<u64> = if starts(path, ours) { p.find(path[ours.len()..path.len()]) } else { .None }
+    let .Some(s) = song else { p.ears[i].refuse("404 Not Found", p.ep); return }
+    p.all[s].touched = now
+    let total = p.all[s].stream.length
+    let from: u64 = 0
+    let to = total // behind the last byte
     let ranged = false
-    for k in 1..lines.len() {
-        if lane.split(lines[k], ":") is .Some((hk, hv)) {
-            if std.text.ascii_lower_str(hk.trim()) == "range" {
-                let rv = hv.trim()
-                if rv.starts_with("bytes=") {
-                    ranged = true
-                    let spec = rv[6..rv.len()]
-                    if lane.split(spec, "-") is .Some((a, b)) {
-                        if !a.is_empty() { start = lane.number(a) ?? 0 }
-                        if !b.is_empty() { if lane.number(b) is .Some(bn) { end = std.num.min(bn, end) } }
-                    }
-                }
-            }
-        }
+    while at <= b.len() {
+        let .Some(v) = header(piece(b, mut at, '\n'), "range") else { continue }
+        if !starts(v, "bytes=") { continue }
+        ranged = true
+        let k: u64 = 6
+        from = std.num.max(whole(piece(v, mut k, '-')), 0).to_u64()
+        let last = if k < v.len() { whole(v[k..v.len()]) } else { -1 }
+        if last >= 0 { to = std.num.min(to, last.to_u64() + 1) }
     }
-    if total == 0 || start > end || start >= total {
-        sp.clients[i].out.push_str("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-        sp.clients[i].headers_sent = true
-        sp.clients[i].done = true
-        sp.flush_client(i)
-        return
+    if from >= to { p.ears[i].refuse("416 Range Not Satisfiable", p.ep); return }
+    p.ears[i].song = p.all[s].stream.id.clone()
+    p.ears[i].end = to
+    add(mut p.ears[i].out, ["HTTP/1.1 ", if ranged { "206 Partial Content" } else { "200 OK" }, "\r\nContent-Type: ", p.all[s].stream.mime, "\r\nAccept-Ranges: bytes\r\n"])
+    if ranged { add(mut p.ears[i].out, ["Content-Range: bytes $from-${to - 1}/$total\r\n"]) }
+    add(mut p.ears[i].out, ["Content-Length: ${to - from}\r\nConnection: close\r\n\r\n"])
+    // What lies here goes at once, straight from where it is.
+    let here = std.num.min(p.all[s].head.len(), to)
+    if p.all[s].had && from < here {
+        p.ears[i].flush(p.ep)
+        let n = if p.ears[i].out.is_empty() { lane.push(p.ears[i].fd, p.all[s].head.view_range(from, here)) } else { 0 }
+        if n < 0 { p.ears[i].done = true; return }
+        p.ears[i].out.push_bytes(p.all[s].head.view_range(from + n.to_u64(), here))
+        from = here
     }
-    let clen = end - start + 1
-    sp.clients[i].id = vid
-    sp.clients[i].pos = start
-    sp.clients[i].end = end
-    sp.clients[i].length = total
-    sp.clients[i].headers_sent = true
-    if ranged {
-        sp.clients[i].out.push_str("HTTP/1.1 206 Partial Content\r\nContent-Type: $e_mime\r\nAccept-Ranges: bytes\r\nContent-Range: bytes $start-$end/$total\r\nContent-Length: $clen\r\nConnection: close\r\n\r\n")
-    } else {
-        sp.clients[i].out.push_str("HTTP/1.1 200 OK\r\nContent-Type: $e_mime\r\nAccept-Ranges: bytes\r\nContent-Length: $clen\r\nConnection: close\r\n\r\n")
-    }
-    // Serve immediately from preloaded RAM head if covered!
-    if e_head_done && start < e_head_len {
-        let avail = std.num.min(e_head_len, end + 1)
-        if avail > start {
-            let slice = sp.entries[entry_idx.to_u64()].head[start..avail].to_vec()
-            sp.clients[i].out.push_bytes(slice)
-            sp.clients[i].pos = avail
-        }
-    }
-    sp.flush_client(i)
-    sp.pump_client(mut http, i, now)
+    p.ears[i].pos = from
+    p.ears[i].flush(p.ep)
+}
+fn Ear.refuse(mut e: Ear, why: str, ep: i32) needs { lane.C } {
+    add(mut e.out, ["HTTP/1.1 ", why, "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"])
+    e.done = true
+    e.flush(ep)
 }
 
-fn StreamProxy.pump_client(mut sp: StreamProxy, mut http: HttpPool, i: u64, now: i64) needs { lane.C, Net } {
-    if sp.clients[i].done { return }
-    if sp.clients[i].pos > sp.clients[i].end {
-        if sp.clients[i].out.is_empty() { sp.clients[i].done = true }
+/// A piece of a song has come: it goes straight on.
+pub fn Passer.pass(mut p: Passer, mut web: Web<Job>, r: u64, now: i64) needs { lane.C, Net } {
+    let n = web.reqs[r].job.conn
+    for i in 0..p.ears.len() {
+        if p.ears[i].n != n { continue }
+        let status = web.reqs[r].status
+        if status == 200 || status == 206 {
+            p.ears[i].out.push_bytes(web.reqs[r].got.view_of())
+            p.ears[i].pos += web.reqs[r].got.len()
+        } else if status != 0 { p.ears[i].done = true }
+        web.reqs[r].got.clear()
+        p.ears[i].flush(p.ep)
+        p.close_done(mut web, i)
         return
     }
-    if sp.clients[i].upstream_req != 0 { return }
-    // Apply backpressure if mpv hasn't drained 1.5 MiB already queued
-    if sp.clients[i].out.len() > 1536 * 1024 { return }
-    let vid = sp.clients[i].id
-    let url = ""
-    let ua = ""
-    for e in sp.entries { if e.stream.id == vid { url = e.stream.url.clone(); ua = e.stream.ua.clone(); break } }
-    if url.is_empty() { sp.clients[i].done = true; return }
-    let from = sp.clients[i].pos
-    let chunk_sz = if from == 0 { PROXY_FIRST } else { PROXY_CHUNK }
-    let to = std.num.min(sp.clients[i].end, from + chunk_sz - 1)
-    let hdrs: Vec<(str, str)> = [
-        ("User-Agent", ua)
-        ("Range", "bytes=$from-$to")
-    ]
-    sp.clients[i].upstream_end = to
-    sp.clients[i].upstream_req = http.start("GET", url, hdrs, [], true, 15 * lane.SECOND, now)
+}
+/// A piece of a song is all there, or won't come.
+pub fn Passer.passed(mut p: Passer, mut web: Web<Job>, a: Answer<Job>, now: i64) needs { lane.C, Net } {
+    for i in 0..p.ears.len() {
+        if p.ears[i].n != a.job.conn { continue }
+        p.ears[i].req = 0
+        if a.ok { p.pump(mut web, i, now) } else { p.ears[i].done = true }
+        p.close_done(mut web, i)
+        return
+    }
 }
 
-fn StreamProxy.flush_client(mut sp: StreamProxy, i: u64) needs { lane.C } {
-    while !sp.clients[i].out.is_empty() {
-        let n = lane.push(sp.clients[i].fd, sp.clients[i].out)
-        if n < 0 { sp.clients[i].done = true; sp.clients[i].out.clear(); return }
+/// Asks for the next piece, unless mpv has enough waiting.
+fn Passer.pump(mut p: Passer, mut web: Web<Job>, i: u64, now: i64) needs { lane.C, Net } {
+    if !p.ears[i].told || p.ears[i].done { return }
+    let from = p.ears[i].pos
+    if from >= p.ears[i].end { p.ears[i].done = p.ears[i].out.is_empty(); return }
+    if p.ears[i].req != 0 || p.ears[i].out.len() > 1536 * 1024 { return }
+    let .Some(s) = p.find(p.ears[i].song) else { p.ears[i].done = true; return }
+    let to = std.num.min(p.ears[i].end, from + (if from == 0 { FIRST } else { PIECE }))
+    p.ears[i].req = web.ask(false, p.all[s].stream.url, range(p.all[s].stream, from, to - 1), "", true, 15 * lane.SECOND, now, Job { ask: .Song, conn: p.ears[i].n })
+}
+
+fn Ear.flush(mut e: Ear, ep: i32) needs { lane.C } {
+    while !e.out.is_empty() {
+        let n = lane.push(e.fd, e.out)
+        if n < 0 { e.done = true; e.out.clear(); return }
         if n == 0 { break }
-        lane.consume(mut sp.clients[i].out, n.to_u64())
+        lane.consume(mut e.out, n.to_u64())
     }
-    let want: u32 = if !sp.clients[i].out.is_empty() { lane.IN | lane.OUT } else { lane.IN }
-    if want != sp.clients[i].watched {
-        sp.clients[i].watched = want
-        lane.C.watch(sp.ep, 3, sp.clients[i].fd, lane.Event { what: want, fd: sp.clients[i].fd })
-        ()
-    }
+    let want: u32 = if e.out.is_empty() { lane.IN } else { lane.IN | lane.OUT }
+    if want == e.watched { return }
+    e.watched = want
+    lane.C.watch(ep, 3, e.fd, lane.Event { what: want, fd: e.fd })
+    ()
 }

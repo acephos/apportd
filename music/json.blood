@@ -1,0 +1,428 @@
+/// A JSON answer, read once from end to end and checked, then looked up where it lies: nothing in it is copied before
+/// somebody wants it. What is wanted as text goes, unescaped, into one buffer, and is a `Span` of that.
+/// Whatever is missing or of another kind reads as empty, so fields that YouTube renames never do harm.
+namespace music
+
+const OBJECT: u32 = 1
+const LIST: u32 = 2
+const TEXT: u32 = 3
+const ESCAPED: u32 = 4 // a text with a backslash in it
+const NUMBER: u32 = 5
+const TRUE: u32 = 6
+const OTHER: u32 = 7 // false or null
+const DEEPEST: u64 = 128
+const PAST: u64 = 64 // zeros behind the bytes, so that they can be looked at 32 at once
+
+/// Where a value begins, times 8, plus its kind; and where it ends: for an object or a list the number of the value
+/// behind it, for a text the place of its closing quote.
+@derive(Copy) struct Node { at: u32 = 0, end: u32 = 0 }
+
+/// A piece of `Doc.text`.
+@derive(Copy) pub struct Span { a: u32 = 0, b: u32 = 0 }
+pub fn Span.none(s: Span) -> bool { s.a == s.b }
+
+/// Values are known by their number: 0 is one that isn't there, 1 the whole.
+pub struct Doc {
+    raw: std.bytes.Bytes
+    all: Vec<Node> = []
+    text: std.bytes.Bytes
+}
+
+/// Reads an answer. When it is no JSON, nothing is in it.
+pub fn Doc.new(move raw: std.bytes.Bytes) -> Doc {
+    let d = Doc { raw, text: std.bytes.Bytes.new() }
+    if !std.bytes.is_valid_utf8(d.raw.view_of()) {
+        let mended = std.text.from_utf8_lossy(d.raw.view_of())
+        d.raw.clear()
+        d.raw.push_str(mended)
+    }
+    if !d.read() { d.all.truncate(1); d.all.push(Node {}) }
+    d
+}
+
+pub fn Doc.of(s: [u8]) -> Doc {
+    let raw = std.bytes.Bytes.with_capacity(s.len() + PAST)
+    raw.push_bytes(s)
+    Doc.new(move raw)
+}
+
+/// Whether it was JSON.
+pub fn Doc.good(d: Doc) -> bool { d.kind(1) != 0 }
+
+fn hex(c: u8) -> u32 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u32() }
+    let l = c | 32
+    if l >= 'a' && l <= 'f' { (l - 'a').to_u32() + 10 } else { 16 }
+}
+fn hex4(b: [u8], at: u64) -> u32 {
+    let n: u32 = 0
+    for i in at..at + 4 { let h = hex(b[i]); if h > 15 { return 65536 }; n = n * 16 + h }
+    n
+}
+
+/// The first quote, backslash or control byte from `at` on. The zeros behind the bytes end every search.
+@inline @overflow(wrap) fn special(b: [u8], at: u64) -> u64 {
+    let i = at
+    while true {
+        let v = std.simd.u8x32.load(b, i)
+        let m = (v == std.simd.u8x32.splat('"')).bitmask() | (v == std.simd.u8x32.splat('\\')).bitmask()
+            | (std.simd.u8x32.max(v, std.simd.u8x32.splat(31)) == std.simd.u8x32.splat(31)).bitmask()
+        if m != 0 { return i + m.trailing_zeros().to_u64() }
+        i += 32
+    }
+    i
+}
+
+/// Behind the escape at `at`, or 0 when it is none.
+fn escape_end(b: [u8], at: u64) -> u64 {
+    let c = b[at + 1]
+    if c != 'u' {
+        return if c == '"' || c == '\\' || c == '/' || c == 'n' || c == 't' || c == 'r' || c == 'b' || c == 'f' { at + 2 } else { 0 }
+    }
+    if hex4(b, at + 2) > 65535 { 0 } else { at + 6 }
+}
+
+fn number_end(b: [u8], at: u64) -> u64 {
+    let i = at
+    if b[i] == '-' { i += 1 }
+    if b[i] == '0' { i += 1 } else {
+        if !lane.digit(b[i]) { return 0 }
+        while lane.digit(b[i]) { i += 1 }
+    }
+    if b[i] == '.' {
+        i += 1
+        if !lane.digit(b[i]) { return 0 }
+        while lane.digit(b[i]) { i += 1 }
+    }
+    if (b[i] | 32) == 'e' {
+        i += 1
+        if b[i] == '+' || b[i] == '-' { i += 1 }
+        if !lane.digit(b[i]) { return 0 }
+        while lane.digit(b[i]) { i += 1 }
+    }
+    i
+}
+
+/// Places stay far below 2^28, so no sum here can go over.
+@overflow(wrap) fn Doc.read(mut d: Doc) -> bool {
+    let n = d.raw.len()
+    d.all.push(Node {})
+    if n >= 0x10000000 { return false }
+    d.raw.resize(n + PAST, 0)
+    d.all.reserve(n / 32 + 8)
+    let b = d.raw.view_of()
+    let i: u64 = 0
+    let around: u32 = 0 // the object or list we are in; its `end` says what is around that one
+    let object = false
+    let deep: u64 = 0
+    let want: u32 = 0 // 0 a value, 1 the first of a list, 2 a name, 3 the first name, 4 what stands behind a value
+    while true {
+        let c = b[i]
+        while c == ' ' || c == '\n' || c == '\r' || c == '\t' { i += 1; c = b[i] }
+        if want == 4 {
+            if around == 0 { return i == n }
+            if c == ',' { i += 1; want = if object { 2 } else { 0 }; continue }
+            if c != (if object { '}' } else { ']' }) { return false }
+            i += 1
+            let up = d.all[around.to_u64()].end
+            d.all[around.to_u64()].end = d.all.len().to_u32()
+            around = up
+            object = (d.all[up.to_u64()].at & 7) == OBJECT
+            deep -= 1
+            continue
+        }
+        let at = i.to_u32() << 3
+        if c == '"' {
+            let kind = TEXT
+            i += 1
+            while true {
+                i = special(b, i)
+                if b[i] == '"' { break }
+                if b[i] != '\\' { return false }
+                kind = ESCAPED
+                i = escape_end(b, i)
+                if i == 0 { return false }
+            }
+            d.all.push(Node { at: at | kind, end: i.to_u32() })
+            i += 1
+            if want < 2 { want = 4; continue }
+            while b[i] == ' ' || b[i] == '\n' || b[i] == '\r' || b[i] == '\t' { i += 1 }
+            if b[i] != ':' { return false }
+            i += 1
+            want = 0
+            continue
+        }
+        if want >= 2 {
+            if want == 3 && c == '}' { want = 4; continue }
+            return false
+        }
+        if c == '{' || c == '[' {
+            deep += 1
+            if deep > DEEPEST { return false }
+            object = c == '{'
+            let here = d.all.len().to_u32()
+            d.all.push(Node { at: at | (if object { OBJECT } else { LIST }), end: around })
+            around = here
+            i += 1
+            want = if object { 3 } else { 1 }
+            continue
+        }
+        if c == ']' && want == 1 { want = 4; continue }
+        if c == 't' && b[i + 1] == 'r' && b[i + 2] == 'u' && b[i + 3] == 'e' { i += 4; d.all.push(Node { at: at | TRUE, end: i.to_u32() }) }
+        else if c == 'n' && b[i + 1] == 'u' && b[i + 2] == 'l' && b[i + 3] == 'l' { i += 4; d.all.push(Node { at: at | OTHER, end: i.to_u32() }) }
+        else if c == 'f' && b[i + 1] == 'a' && b[i + 2] == 'l' && b[i + 3] == 's' && b[i + 4] == 'e' { i += 5; d.all.push(Node { at: at | OTHER, end: i.to_u32() }) }
+        else {
+            i = number_end(b, i)
+            if i == 0 { return false }
+            d.all.push(Node { at: at | NUMBER, end: i.to_u32() })
+        }
+        want = 4
+    }
+    false
+}
+
+// Looking up
+
+fn Doc.kind(d: Doc, v: u32) -> u32 { d.all[v.to_u64()].at & 7 }
+/// The value behind `v` and all that is in it.
+@inline @overflow(wrap) fn Doc.after(d: Doc, v: u32) -> u32 {
+    let n = d.all[v.to_u64()]
+    if (n.at & 7) <= LIST { n.end } else { v + 1 }
+}
+/// What stands between the quotes, or the digits.
+@inline @overflow(wrap) fn Doc.written(d: Doc, v: u32) -> [u8] from { d } {
+    let n = d.all[v.to_u64()]
+    let k = n.at & 7
+    d.raw.view_range(((n.at >> 3) + (if k == NUMBER { 0 } else { 1 })).to_u64(), n.end.to_u64())
+}
+@inline @overflow(wrap) fn Doc.named(d: Doc, k: u32, name: [u8]) -> bool {
+    let n = d.all[k.to_u64()]
+    if (n.at & 7) == TEXT { return n.end - (n.at >> 3) - 1 == name.len().to_u32() && d.written(k) == name }
+    let out = std.bytes.Bytes.new()
+    unescape(mut out, d.written(k))
+    out.view_of() == name
+}
+
+/// The field `name` of the object `v`.
+@overflow(wrap) pub fn Doc.get(d: Doc, v: u32, name: [u8]) -> u32 {
+    let o = d.all[v.to_u64()]
+    if (o.at & 7) != OBJECT { return 0 }
+    let k = v + 1
+    while k < o.end {
+        if d.named(k, name) { return k + 1 }
+        k = d.after(k + 1)
+    }
+    0
+}
+
+/// `a.b.c` below `v`.
+pub fn Doc.at(d: Doc, v: u32, path: [u8]) -> u32 {
+    let from: u64 = 0
+    let here = v
+    while here != 0 {
+        let dot = std.bytes.find_byte(path, from, path.len(), '.')
+        here = d.get(here, path[from..dot])
+        if dot == path.len() { break }
+        from = dot + 1
+    }
+    here
+}
+
+/// The entries of a list: `let i = d.first(l); while i != 0 { ...; i = d.next(l, i) }`.
+@overflow(wrap) pub fn Doc.first(d: Doc, l: u32) -> u32 { if d.kind(l) == LIST && d.all[l.to_u64()].end > l + 1 { l + 1 } else { 0 } }
+pub fn Doc.next(d: Doc, l: u32, i: u32) -> u32 { let n = d.after(i); if n < d.all[l.to_u64()].end { n } else { 0 } }
+
+/// Every object below `v` that has a field called `a` or `b`, as that field, in the order they stand in. What is in such
+/// an object isn't looked through. No deeper than `deep`.
+@overflow(wrap) pub fn Doc.find(d: Doc, v: u32, a: [u8], b: [u8], deep: u32, mut out: Vec<u32>) {
+    let o = d.all[v.to_u64()]
+    let kind = o.at & 7
+    if kind == OBJECT {
+        let k = v + 1
+        while k < o.end {
+            if d.named(k, a) || (b.len() != 0 && d.named(k, b)) { out.push(k + 1); return }
+            k = d.after(k + 1)
+        }
+    } else if kind != LIST { return }
+    if deep == 0 { return }
+    let i = if kind == OBJECT { v + 2 } else { v + 1 }
+    while i < o.end {
+        if d.kind(i) <= LIST { d.find(i, a, b, deep - 1, mut out) }
+        i = d.after(i)
+        if kind == OBJECT { i += 1 }
+    }
+}
+
+pub fn Doc.is_true(d: Doc, v: u32) -> bool { d.kind(v) == TRUE }
+/// Whether the text `v` is `s`. YouTube's own words, which have nothing to unescape.
+pub fn Doc.says(d: Doc, v: u32, s: [u8]) -> bool { d.is_text(v) && d.named(v, s) }
+pub fn Doc.is_text(d: Doc, v: u32) -> bool { let k = d.kind(v); k == TEXT || k == ESCAPED }
+
+/// A whole number, also when it stands in a text. What is behind the point falls away.
+pub fn Doc.number(d: Doc, v: u32) -> i64 {
+    if d.is_text(v) { return std.num.parse_i64(d.own(v)) ?? 0 }
+    if d.kind(v) == NUMBER { scaled(d.written(v), 0) } else { 0 }
+}
+/// The same, times ten to the power of `up`.
+pub fn Doc.number_up(d: Doc, v: u32, up: i64) -> i64 { if d.kind(v) == NUMBER || d.is_text(v) { scaled(d.written(v), up) } else { 0 } }
+
+/// A decimal number times ten to the power of `up`, cut to a whole one, and held inside what an i64 can say.
+pub fn scaled(b: [u8], up: i64) -> i64 {
+    let i: u64 = 0
+    let neg = b.len() > 0 && b[0] == '-'
+    if neg { i = 1 }
+    // Digits behind the point that `up` doesn't reach, and an exponent, move where the number is cut.
+    let last = i
+    let point: i64 = -1
+    while last < b.len() && (lane.digit(b[last]) || (b[last] == '.' && point < 0)) { if b[last] == '.' { point = last.to_i64() }; last += 1 }
+    let digits = last.to_i64() - i.to_i64() - (if point >= 0 { 1 } else { 0 })
+    let whole = if point >= 0 { point - i.to_i64() } else { digits }
+    if last < b.len() && (b[last] | 32) == 'e' {
+        let k = last + 1
+        let back = k < b.len() && b[k] == '-'
+        if k < b.len() && (b[k] == '-' || b[k] == '+') { k += 1 }
+        let e: i64 = 0
+        while k < b.len() && lane.digit(b[k]) { e = std.num.min(e * 10 + (b[k] - '0').to_i64(), 100000); k += 1 }
+        whole += if back { -e } else { e }
+    }
+    whole += up
+    let n: i64 = 0
+    while whole > 0 {
+        let c: i64 = 0
+        if i < last {
+            if b[i] == '.' { i += 1; if i == last { continue } }
+            c = (b[i] - '0').to_i64()
+            i += 1
+        } else if n == 0 { break }
+        if n > (9223372036854775807 - c) / 10 { return if neg { -9223372036854775807 - 1 } else { 9223372036854775807 } }
+        n = n * 10 + c
+        whole -= 1
+    }
+    if neg { -n } else { n }
+}
+
+// Text
+
+fn unescape(mut out: std.bytes.Bytes, b: [u8]) {
+    let i: u64 = 0
+    while i < b.len() {
+        let k = std.bytes.find_byte(b, i, b.len(), '\\')
+        out.push_bytes(b[i..k])
+        if k + 1 >= b.len() { return }
+        let c = b[k + 1]
+        i = k + 2
+        if c == 'u' {
+            let n = hex4(b, k + 2)
+            i = k + 6
+            if n >= 0xD800 && n < 0xE000 {
+                // One character in two halves; a half alone is none.
+                let low = if n < 0xDC00 && k + 12 <= b.len() && b[k + 6] == '\\' && b[k + 7] == 'u' { hex4(b, k + 8) } else { 0 }
+                if low >= 0xDC00 && low < 0xE000 { n = 0x10000 + ((n - 0xD800) << 10) + (low - 0xDC00); i = k + 12 } else { n = 0xFFFD }
+            }
+            out.push_scalar(n)
+        } else {
+            out.push_byte(if c == 'n' { 10 } else if c == 't' { 9 } else if c == 'r' { 13 } else if c == 'b' { 8 } else if c == 'f' { 12 } else { c })
+        }
+    }
+}
+
+pub fn Doc.mark(d: Doc) -> u32 { d.text.len().to_u32() }
+/// Everything added since `from`.
+pub fn Doc.since(d: Doc, from: u32) -> Span { Span { a: from, b: d.mark() } }
+pub fn Doc.add(mut d: Doc, v: u32) {
+    let k = d.kind(v)
+    if k == TEXT { let n = d.all[v.to_u64()]; d.text.push_bytes(d.raw.view_range(((n.at >> 3) + 1).to_u64(), n.end.to_u64())) }
+    else if k == ESCAPED { let n = d.all[v.to_u64()]; unescape(mut d.text, d.raw.view_range(((n.at >> 3) + 1).to_u64(), n.end.to_u64())) }
+}
+/// The text `v`, empty when it is none.
+pub fn Doc.words(mut d: Doc, v: u32) -> Span { let from = d.mark(); d.add(v); d.since(from) }
+pub fn Doc.see(d: Doc, s: Span) -> [u8] from { d } { d.text.view_range(s.a.to_u64(), s.b.to_u64()) }
+/// The text `v` as one of its own.
+pub fn Doc.own(d: Doc, v: u32) -> str {
+    if d.kind(v) == TEXT { return std.text.from_utf8_slice(d.written(v)) ?? "" }
+    if d.kind(v) != ESCAPED { return "" }
+    let out = std.bytes.Bytes.new()
+    unescape(mut out, d.written(v))
+    line(move out)
+}
+/// A piece as a text of its own.
+pub fn Doc.str(d: Doc, s: Span) -> str { std.text.from_utf8_slice(d.see(s)) ?? "" }
+
+/// `s` without the white space around it.
+pub fn Doc.trim(d: Doc, s: Span) -> Span {
+    let t = trimmed(d.see(s))
+    Span { a: s.a + t.0.to_u32(), b: s.a + t.1.to_u32() }
+}
+/// Where `b` begins and ends without the white space around it.
+fn trimmed(b: [u8]) -> (u64, u64) {
+    let i: u64 = 0
+    let n = b.len()
+    while i < n && blank(b[i]) { i += 1 }
+    while n > i && blank(b[n - 1]) { n -= 1 }
+    (i, n)
+}
+fn blank(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+pub fn trim(b: [u8]) -> [u8] from { b } { let t = trimmed(b); b[t.0..t.1] }
+
+pub fn starts(b: [u8], s: [u8]) -> bool { b.len() >= s.len() && b[0..s.len()] == s }
+pub fn ends(b: [u8], s: [u8]) -> bool { b.len() >= s.len() && b[b.len() - s.len()..b.len()] == s }
+/// Where `s` first stands in `b`, or its length.
+pub fn seek(b: [u8], s: [u8]) -> u64 {
+    let i: u64 = 0
+    while i + s.len() <= b.len() {
+        i = std.bytes.find_byte(b, i, b.len(), s[0])
+        if starts(b[i..b.len()], s) { return i }
+        i += 1
+    }
+    b.len()
+}
+/// The piece from `at` to the next `mark`; `at` moves behind that.
+pub fn piece(b: [u8], mut at: u64, mark: u8) -> [u8] from { b } {
+    let from = std.num.min(at, b.len())
+    let end = std.bytes.find_byte(b, from, b.len(), mark)
+    at = end + 1
+    b[from..end]
+}
+
+// Writing
+
+/// `b` as JSON.
+pub fn quote(mut out: std.bytes.Bytes, b: [u8]) {
+    out.push_byte('"')
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        // Most of it stands as it is: 32 bytes are looked at together.
+        if i + 32 <= b.len() {
+            let v = std.simd.u8x32.load(b, i)
+            let m = (v == std.simd.u8x32.splat('"')).bitmask() | (v == std.simd.u8x32.splat('\\')).bitmask()
+                | (std.simd.u8x32.max(v, std.simd.u8x32.splat(31)) == std.simd.u8x32.splat(31)).bitmask()
+            if m == 0 { i += 32; continue }
+            i += m.trailing_zeros().to_u64()
+        }
+        let c = b[i]
+        if c == '"' || c == '\\' || c < 32 {
+            out.push_bytes(b[from..i])
+            from = i + 1
+            out.push_byte('\\')
+            if c >= 32 { out.push_byte(c) } else {
+                out.push_str("u00")
+                out.push_byte('0' + c / 16)
+                let low = c % 16
+                out.push_byte(if low < 10 { '0' + low } else { 'a' + (low - 10) })
+            }
+        }
+        i += 1
+    }
+    out.push_bytes(b[from..b.len()])
+    out.push_byte('"')
+}
+
+/// `before`, then `b` as JSON.
+@inline(never) pub fn put(mut out: std.bytes.Bytes, before: [u8], b: [u8]) { out.push_bytes(before); quote(mut out, b) }
+@inline(never) pub fn put_num(mut out: std.bytes.Bytes, before: [u8], n: i64) { out.push_bytes(before); out.push_i64(n) }
+@inline(never) pub fn put_bool(mut out: std.bytes.Bytes, before: [u8], yes: bool) { out.push_bytes(before); out.push_str(if yes { "true" } else { "false" }) }
+/// Several pieces, one behind the other.
+@inline(never) pub fn add(mut out: std.bytes.Bytes, all: [[u8]]) { for s in all { out.push_bytes(s) } }
+/// What was written, as a line. It is made of whole texts, so it always is one.
+pub fn line(move out: std.bytes.Bytes) -> str { std.bytes.Bytes.into_str(move out) ?? "" }
