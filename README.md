@@ -26,13 +26,13 @@ packet on the Wi-Fi doesn't hold it up. The app updates itself, and its notices 
 
 ## What it costs
 
-Measured on 24 December 2026 on a Mac mini from 2014:
+Measured on 24 December 2026, size and memory on the 26th, on a Mac mini from 2014:
 
 | The server | |
 |:---|---:|
-| Memory | 1.1 MB |
+| Memory | 0.5 MB |
 | Processor at rest | nothing that can be measured in a minute |
-| Size of the program | 380 KB |
+| Size of the program | 156 KB |
 | A message, there and back | 0.08 ms |
 | A tap on a look, until the wall's program has it | 0.14 ms |
 
