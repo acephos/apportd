@@ -460,7 +460,7 @@ fn Server.ask_ytdlp(mut s: Server, id: str, play: bool) needs { lane.C, Net } {
     let words: Vec<str> = ["yt-dlp", "--no-warnings", "--no-playlist", "-f", "bestaudio[acodec=opus]/bestaudio", "--extractor-args", "youtube:player_client=web_music;player_skip=webpage;skip=hls,dash", "-j"]
     if s.auth.in() && write_cookies(s.auth.cookie, file) { words.push("--cookies"); words.push(file.clone()) } else { file = "" }
     words.push(txt(["https://www.youtube.com/watch?v=", id]))
-    if s.kids.run(words, KidJob { kid: .YtDlp, id: id.clone(), cookies: file.clone(), play }, false, true, s.now, 25 * lane.SECOND) == 0 { forget(file) }
+    if s.kids.go(words_of(words), KidJob { kid: .YtDlp, id: id.clone(), cookies: file.clone(), play }, false, true, s.now, 25 * lane.SECOND) == 0 { forget(file) }
 }
 fn forget(file: str) needs { Net } { if !file.is_empty() { Net.unlink(lane.z(file)); () } }
 
@@ -661,7 +661,7 @@ fn Server.mix(mut s: Server) needs { lane.C, Net } {
 fn Server.ask_volume(mut s: Server) needs { lane.C } {
     if s.testing { return }
     for k in s.kids.all { if k.job.kid == .Volume { return } }
-    s.kids.run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], KidJob { kid: .Volume }, false, true, s.now, 3 * lane.SECOND)
+    s.kids.go("wpctl\0get-volume\0@DEFAULT_AUDIO_SINK@\0", KidJob { kid: .Volume }, false, true, s.now, 3 * lane.SECOND)
     ()
 }
 
@@ -1321,13 +1321,13 @@ fn soonest(mut next: i64, at: i64) { next = std.num.min(next, at) }
 /// Does what is due. When something will be next.
 fn Server.tend(mut s: Server) -> i64 needs { lane.C, Net } {
     let next = lane.NEVER
-    if s.find_at <= s.now { s.find_at = if s.kids.run(["tailscale", "ip", "-4"], KidJob.new(.Address), false, true, s.now, 5 * lane.SECOND) == 0 { s.now + 2 * lane.SECOND } else { lane.NEVER } }
+    if s.find_at <= s.now { s.find_at = if s.kids.go("tailscale\0ip\0-4\0", KidJob.new(.Address), false, true, s.now, 5 * lane.SECOND) == 0 { s.now + 2 * lane.SECOND } else { lane.NEVER } }
     soonest(mut next, s.find_at)
 
     if s.mpv_kid == 0 {
         if s.mpv_at <= s.now {
             Net.unlink(lane.z(s.mpv.path))
-            s.mpv_kid = s.kids.run(s.mpv.words(), KidJob.new(.Mpv), false, true, s.now, lane.NEVER)
+            s.mpv_kid = s.kids.go(words_of(s.mpv.words()), KidJob.new(.Mpv), false, true, s.now, lane.NEVER)
             s.mpv_at = s.now + 2 * lane.SECOND
             s.mpv.connect_at = s.now + 40 * lane.MS
         }
@@ -1339,14 +1339,14 @@ fn Server.tend(mut s: Server) -> i64 needs { lane.C, Net } {
     }
     if !s.testing && s.controls == 0 {
         if s.controls_at <= s.now {
-            s.controls = s.kids.run(["duo", "controls"], KidJob.new(.Controls), true, true, s.now, lane.NEVER)
+            s.controls = s.kids.go("duo\0controls\0", KidJob.new(.Controls), true, true, s.now, lane.NEVER)
             s.controls_at = s.now + 3 * lane.SECOND
         }
         if s.controls == 0 { soonest(mut next, s.controls_at) }
     }
     if !s.solver_path.is_empty() && s.solver == 0 {
         if s.solver_at <= s.now {
-            s.solver = s.kids.run(["/usr/bin/bun", s.solver_path.clone()], KidJob.new(.Solver), true, true, s.now, lane.NEVER)
+            s.solver = s.kids.go(txt(["/usr/bin/bun\0", s.solver_path, "\0"]), KidJob.new(.Solver), true, true, s.now, lane.NEVER)
             s.solver_at = s.now + 5 * lane.SECOND
         }
         if s.solver == 0 { soonest(mut next, s.solver_at) }

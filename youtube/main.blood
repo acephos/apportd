@@ -141,13 +141,13 @@ fn Server.open_player(mut s: Server) needs { lane.C, Net } {
     if s.is_there() {
         s.end_here()
         if s.there != 0 { return }
-        s.there = s.kids.run(bridge_words(), KidJob.new(.There), true, false, s.now, lane.NEVER)
+        s.there = s.kids.go(words_of(bridge_words()), KidJob.new(.There), true, false, s.now, lane.NEVER)
         lane.log(txt(["yt: started remote mpv on acephos (kid=", num(s.there.to_i64()), ")"]))
     } else {
         s.end_there()
         if s.here != 0 { return }
         Net.unlink(lane.z(s.mpv.path))
-        s.here = s.kids.run(mpv_words(s.mpv.path, s.testing), KidJob.new(.Here), false, false, s.now, lane.NEVER)
+        s.here = s.kids.go(words_of(mpv_words(s.mpv.path, s.testing)), KidJob.new(.Here), false, false, s.now, lane.NEVER)
         s.mpv.connect_at = s.now + 50 * lane.MS
         lane.log(txt(["yt: started local mpv on omace (kid=", num(s.here.to_i64()), ")"]))
     }
@@ -219,7 +219,7 @@ fn Server.ask_ytdlp(mut s: Server, id: str, from: i64) needs { lane.C, Net } {
     let words: Vec<str> = ["yt-dlp", "--no-warnings", "--no-playlist", "-f", txt(["bestvideo[height<=", most, "][vcodec!=av01]+bestaudio/bestvideo[height<=", most, "]+bestaudio/best"]), "-j"]
     if s.auth.in() && write_cookies(s.auth.cookie, file) { words.push("--cookies"); words.push(file.clone()) } else { file = "" }
     words.push(txt(["https://www.youtube.com/watch?v=", id]))
-    if s.kids.run(words, KidJob { kid: .YtDlp, id: id.clone(), cookies: file.clone(), from }, false, true, s.now, 30 * lane.SECOND) == 0 { forget(file); s.fail() }
+    if s.kids.go(words_of(words), KidJob { kid: .YtDlp, id: id.clone(), cookies: file.clone(), from }, false, true, s.now, 30 * lane.SECOND) == 0 { forget(file); s.fail() }
 }
 fn forget(file: str) needs { Net } { if !file.is_empty() { Net.unlink(lane.z(file)); () } }
 
@@ -608,7 +608,7 @@ fn soonest(mut next: i64, at: i64) { next = std.num.min(next, at) }
 /// Does what is due. When something will be next.
 fn Server.tend(mut s: Server) -> i64 needs { lane.C, Net } {
     let next = lane.NEVER
-    if s.find_at <= s.now { s.find_at = if s.kids.run(["tailscale", "ip", "-4"], KidJob.new(.Address), false, true, s.now, 5 * lane.SECOND) == 0 { s.now + 2 * lane.SECOND } else { lane.NEVER } }
+    if s.find_at <= s.now { s.find_at = if s.kids.go("tailscale\0ip\0-4\0", KidJob.new(.Address), false, true, s.now, 5 * lane.SECOND) == 0 { s.now + 2 * lane.SECOND } else { lane.NEVER } }
     soonest(mut next, s.find_at)
     if s.here != 0 && s.mpv.fd < 0 {
         if s.mpv.connect_at <= s.now { s.mpv.connect(s.now) }
@@ -616,7 +616,7 @@ fn Server.tend(mut s: Server) -> i64 needs { lane.C, Net } {
     }
     if !s.testing && s.controls == 0 {
         if s.controls_at <= s.now {
-            s.controls = s.kids.run(["duo", "controls"], KidJob.new(.Controls), true, true, s.now, lane.NEVER)
+            s.controls = s.kids.go("duo\0controls\0", KidJob.new(.Controls), true, true, s.now, lane.NEVER)
             s.controls_at = s.now + 3 * lane.SECOND
         }
         if s.controls == 0 { soonest(mut next, s.controls_at) }
@@ -626,7 +626,7 @@ fn Server.tend(mut s: Server) -> i64 needs { lane.C, Net } {
         if !s.testing {
             s.browse("FEwhat_to_watch", Job { ask: .Home })
             s.browse("FEsubscriptions", Job { ask: .Subs })
-            s.kids.run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], KidJob.new(.Volume), false, true, s.now, 3 * lane.SECOND)
+            s.kids.go("wpctl\0get-volume\0@DEFAULT_AUDIO_SINK@\0", KidJob.new(.Volume), false, true, s.now, 3 * lane.SECOND)
             ()
         }
     }
