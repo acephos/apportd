@@ -1,248 +1,40 @@
-/// Dual-display video player bridge for `apportd-yt`:
-/// - On `omace`: drives local `mpv --fs --hwdec=auto-safe` over Unix JSON IPC socket.
-/// - On `acephos`: drives remote `mpv --fs --hwdec=auto-safe` over a single `ssh acephos`
-///   stdio<->mpv-IPC bridge so switching displays or closing the video leaves zero orphan windows!
+/// mpv for a video: on omace a program of ours that we talk to through its socket (mpv.blood); on acephos one at the
+/// far end of an ssh, so that when that ends, no window is left behind.
 namespace yt
 
-pub struct PlayerEvent {
-    kind: u8 // 1 = pos_ms, 2 = dur_ms, 3 = pause, 6 = end_file(eof=1, err=2)
-    num: i64 = 0
-    flag: bool = false
+/// What ssh runs on acephos: it starts mpv on the screen there, and passes on what we and mpv say to each other.
+const BRIDGE: str = "python3 -u -c 'import base64;exec(base64.b64decode(\"aW1wb3J0IG9zLHN5cyx0aW1lLHNvY2tldCxzZWxlY3Qsc3VicHJvY2VzcwplbnY9b3MuZW52aXJvbi5jb3B5KCkKZW52WydXQVlMQU5EX0RJU1BMQVknXT0nd2F5bGFuZC0xJwplbnZbJ1hER19SVU5USU1FX0RJUiddPScvcnVuL3VzZXIvMTAwMCcKZW52WydEQlVTX1NFU1NJT05fQlVTX0FERFJFU1MnXT0ndW5peDpwYXRoPS9ydW4vdXNlci8xMDAwL2J1cycKc29jaz1mJy9ydW4vdXNlci8xMDAwL2FwcG9ydGQteXQtbXB2LXtvcy5nZXRwaWQoKX0uc29jaycKaWYgb3MucGF0aC5leGlzdHMoc29jayk6IG9zLnVubGluayhzb2NrKQp0ZXN0PSctLXRlc3QnIGluIHN5cy5hcmd2CmFyZ3M9WydtcHYnLCctLWlkbGU9eWVzJywnLS15dGRsPW5vJywnLS10ZXJtaW5hbD1ubycsJy0tbm8tY29uZmlnJywnLS1jYWNoZT15ZXMnLCctLWRlbXV4ZXItbWF4LWJ5dGVzPTY0TWlCJywnLS1jYWNoZS1wYXVzZS1pbml0aWFsPW5vJyxmJy0taW5wdXQtaXBjLXNlcnZlcj17c29ja30nXQppZiB0ZXN0OgogIGFyZ3MrPVsnLS12bz1udWxsJywnLS1hbz1udWxsJywnLS1mb3JjZS13aW5kb3c9bm8nXQplbHNlOgogIGFyZ3MrPVsnLS1mcycsJy0taHdkZWM9YXV0by1zYWZlJywnLS1mb3JjZS13aW5kb3c9bm8nLCctLWtlZXAtb3Blbj15ZXMnXQpwPXN1YnByb2Nlc3MuUG9wZW4oYXJncyxlbnY9ZW52LHN0ZG91dD1zdWJwcm9jZXNzLkRFVk5VTEwpCnM9c29ja2V0LnNvY2tldChzb2NrZXQuQUZfVU5JWCxzb2NrZXQuU09DS19TVFJFQU0pCmZvciBfIGluIHJhbmdlKDEwMCk6CiAgdHJ5OiBzLmNvbm5lY3Qoc29jayk7IGJyZWFrCiAgZXhjZXB0IEV4Y2VwdGlvbjogdGltZS5zbGVlcCgwLjA1KQpmb3IgYyBpbiBbYid7ImNvbW1hbmQiOlsib2JzZXJ2ZV9wcm9wZXJ0eSIsMSwicGF1c2UiXX1cbicsYid7ImNvbW1hbmQiOlsib2JzZXJ2ZV9wcm9wZXJ0eSIsMiwidGltZS1wb3MiXX1cbicsYid7ImNvbW1hbmQiOlsib2JzZXJ2ZV9wcm9wZXJ0eSIsMywiZHVyYXRpb24iXX1cbiddOgogIHMuc2VuZGFsbChjKQp0cnk6CiAgd2hpbGUgcC5wb2xsKCkgaXMgTm9uZToKICAgIHIsXyxfPXNlbGVjdC5zZWxlY3QoWzAsc10sW10sW10sMS4wKQogICAgaWYgMCBpbiByOgogICAgICBkPW9zLnJlYWQoMCw2NTUzNikKICAgICAgaWYgbm90IGQ6IGJyZWFrCiAgICAgIHMuc2VuZGFsbChkKQogICAgaWYgcyBpbiByOgogICAgICBkPXMucmVjdig2NTUzNikKICAgICAgaWYgbm90IGQ6IGJyZWFrCiAgICAgIG9zLndyaXRlKDEsZCkKZXhjZXB0IEV4Y2VwdGlvbiBhcyBlOgogIHN5cy5zdGRlcnIud3JpdGUoZidicmlkZ2UgZXJyOiB7ZX1cbicpCmZpbmFsbHk6CiAgcC50ZXJtaW5hdGUoKQogIHRyeTogcC53YWl0KHRpbWVvdXQ9MikKICBleGNlcHQgRXhjZXB0aW9uOiBwLmtpbGwoKQogIGlmIG9zLnBhdGguZXhpc3RzKHNvY2spOiBvcy51bmxpbmsoc29jaykK\"))'"
+
+pub fn bridge_words() -> Vec<str> {
+    ["ssh", "-o", "BatchMode=yes", "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ServerAliveInterval=15", "acephos", BRIDGE]
 }
 
-/// Shell-safe single remote command run over `ssh acephos` that launches `mpv` on `acephos`'s
-/// `wayland-1` display and bridges stdin/stdout JSON IPC cleanly to mpv's Unix socket (killing mpv on EOF).
-pub fn acephos_bridge_cmd() -> str {
-    "python3 -u -c 'import base64;exec(base64.b64decode(\"aW1wb3J0IG9zLHN5cyx0aW1lLHNvY2tldCxzZWxlY3Qsc3VicHJvY2VzcwplbnY9b3MuZW52aXJvbi5jb3B5KCkKZW52WydXQVlMQU5EX0RJU1BMQVknXT0nd2F5bGFuZC0xJwplbnZbJ1hER19SVU5USU1FX0RJUiddPScvcnVuL3VzZXIvMTAwMCcKZW52WydEQlVTX1NFU1NJT05fQlVTX0FERFJFU1MnXT0ndW5peDpwYXRoPS9ydW4vdXNlci8xMDAwL2J1cycKc29jaz1mJy9ydW4vdXNlci8xMDAwL2FwcG9ydGQteXQtbXB2LXtvcy5nZXRwaWQoKX0uc29jaycKaWYgb3MucGF0aC5leGlzdHMoc29jayk6IG9zLnVubGluayhzb2NrKQp0ZXN0PSctLXRlc3QnIGluIHN5cy5hcmd2CmFyZ3M9WydtcHYnLCctLWlkbGU9eWVzJywnLS15dGRsPW5vJywnLS10ZXJtaW5hbD1ubycsJy0tbm8tY29uZmlnJywnLS1jYWNoZT15ZXMnLCctLWRlbXV4ZXItbWF4LWJ5dGVzPTY0TWlCJywnLS1jYWNoZS1wYXVzZS1pbml0aWFsPW5vJyxmJy0taW5wdXQtaXBjLXNlcnZlcj17c29ja30nXQppZiB0ZXN0OgogIGFyZ3MrPVsnLS12bz1udWxsJywnLS1hbz1udWxsJywnLS1mb3JjZS13aW5kb3c9bm8nXQplbHNlOgogIGFyZ3MrPVsnLS1mcycsJy0taHdkZWM9YXV0by1zYWZlJywnLS1mb3JjZS13aW5kb3c9bm8nLCctLWtlZXAtb3Blbj15ZXMnXQpwPXN1YnByb2Nlc3MuUG9wZW4oYXJncyxlbnY9ZW52LHN0ZG91dD1zdWJwcm9jZXNzLkRFVk5VTEwpCnM9c29ja2V0LnNvY2tldChzb2NrZXQuQUZfVU5JWCxzb2NrZXQuU09DS19TVFJFQU0pCmZvciBfIGluIHJhbmdlKDEwMCk6CiAgdHJ5OiBzLmNvbm5lY3Qoc29jayk7IGJyZWFrCiAgZXhjZXB0IEV4Y2VwdGlvbjogdGltZS5zbGVlcCgwLjA1KQpmb3IgYyBpbiBbYid7ImNvbW1hbmQiOlsib2JzZXJ2ZV9wcm9wZXJ0eSIsMSwicGF1c2UiXX1cbicsYid7ImNvbW1hbmQiOlsib2JzZXJ2ZV9wcm9wZXJ0eSIsMiwidGltZS1wb3MiXX1cbicsYid7ImNvbW1hbmQiOlsib2JzZXJ2ZV9wcm9wZXJ0eSIsMywiZHVyYXRpb24iXX1cbiddOgogIHMuc2VuZGFsbChjKQp0cnk6CiAgd2hpbGUgcC5wb2xsKCkgaXMgTm9uZToKICAgIHIsXyxfPXNlbGVjdC5zZWxlY3QoWzAsc10sW10sW10sMS4wKQogICAgaWYgMCBpbiByOgogICAgICBkPW9zLnJlYWQoMCw2NTUzNikKICAgICAgaWYgbm90IGQ6IGJyZWFrCiAgICAgIHMuc2VuZGFsbChkKQogICAgaWYgcyBpbiByOgogICAgICBkPXMucmVjdig2NTUzNikKICAgICAgaWYgbm90IGQ6IGJyZWFrCiAgICAgIG9zLndyaXRlKDEsZCkKZXhjZXB0IEV4Y2VwdGlvbiBhcyBlOgogIHN5cy5zdGRlcnIud3JpdGUoZidicmlkZ2UgZXJyOiB7ZX1cbicpCmZpbmFsbHk6CiAgcC50ZXJtaW5hdGUoKQogIHRyeTogcC53YWl0KHRpbWVvdXQ9MikKICBleGNlcHQgRXhjZXB0aW9uOiBwLmtpbGwoKQogIGlmIG9zLnBhdGguZXhpc3RzKHNvY2spOiBvcy51bmxpbmsoc29jaykK\"))'"
+/// OpenGL, because Vulkan has glitches on omace's graphics; no window before there is a picture.
+pub fn mpv_words(path: str, testing: bool) -> Vec<str> {
+    let w: Vec<str> = ["mpv", "--idle=yes", "--ytdl=no", "--terminal=no", "--no-config", "--cache=yes", "--demuxer-max-bytes=48MiB", "--cache-pause-initial=no", txt(["--input-ipc-server=", path])]
+    if testing { w.push("--vo=null"); w.push("--ao=null"); w.push("--force-window=no") } else {
+        w.push("--fs"); w.push("--vo=gpu"); w.push("--gpu-api=opengl"); w.push("--hwdec=auto-safe"); w.push("--force-window=no"); w.push("--keep-open=yes")
+    }
+    w
 }
 
-/// Command-line args for local `mpv` on omace (OpenGL to avoid Haswell Vulkan glitch, no black-screen pre-window).
-pub fn local_mpv_argv(sock_path: str, test_mode: bool) -> Vec<str> {
-    let args: Vec<str> = [
-        "mpv"
-        "--idle=yes"
-        "--ytdl=no"
-        "--terminal=no"
-        "--no-config"
-        "--cache=yes"
-        "--demuxer-max-bytes=48MiB"
-        "--cache-pause-initial=no"
-        "--input-ipc-server=$sock_path"
-    ]
-    if test_mode {
-        args.push("--vo=null")
-        args.push("--ao=null")
-        args.push("--force-window=no")
-    } else {
-        args.push("--fs")
-        args.push("--vo=gpu")
-        args.push("--gpu-api=opengl")
-        args.push("--hwdec=auto-safe")
-        args.push("--force-window=no")
-        args.push("--keep-open=yes")
-    }
-    args
-}
-
-pub fn build_load_video_cmd(video_url: str, audio_url: str, sub_url: str, ua: str, start_sec: i64, speed_hundredths: i64) -> str {
-    let out = std.bytes.Bytes.with_capacity(video_url.len() + audio_url.len() + 320)
-    if !ua.is_empty() {
-        out.push_str("{\"command\":[\"set_property\",\"user-agent\","); lane.quote(mut out, ua); out.push_str("]}\n")
-    }
-    // Load video with paired adaptive audio-file + optional subtitle + start time!
-    out.push_str("{\"command\":[\"loadfile\",")
-    lane.quote(mut out, video_url)
-    out.push_str(",\"replace\",-1,{")
-    let comma = false
-    if !audio_url.is_empty() {
-        out.push_str("\"audio-file\":"); lane.quote(mut out, audio_url)
-        comma = true
-    }
-    if !sub_url.is_empty() {
-        if comma { out.push_byte(',') }
-        out.push_str("\"sub-file\":"); lane.quote(mut out, sub_url)
-        comma = true
-    }
-    if start_sec > 1 {
-        if comma { out.push_byte(',') }
-        out.push_str("\"start\":\"+$start_sec\"")
-        comma = true
-    }
-    let _ = comma
-    out.push_str("}]}\n")
+/// A video: its picture, with its sound, its captions and where it begins, all in one piece.
+pub fn load_order(url: str, sound: str, captions: str, agent: str, from: i64, speed: i64) -> str {
+    let out = std.bytes.Bytes.with_capacity(url.len() + sound.len() + 320)
+    if !agent.is_empty() { put(mut out, "{\"command\":[\"set_property\",\"user-agent\",", agent); out.push_str("]}\n") }
+    put(mut out, "{\"command\":[\"loadfile\",", url)
+    let next = ",\"replace\",-1,{\""
+    if !sound.is_empty() { put(mut out, txt([next, "audio-file\":"]), sound); next = ",\"" }
+    if !captions.is_empty() { put(mut out, txt([next, "sub-file\":"]), captions); next = ",\"" }
+    if from > 1 { add(mut out, [next, "start\":\"+", num(from), "\""]); next = "" }
+    out.push_str(if next.len() > 2 { ",\"replace\",-1,{}]}\n" } else { "}]}\n" })
     out.push_str("{\"command\":[\"set_property\",\"pause\",false]}\n")
-    if speed_hundredths > 0 && speed_hundredths != 100 {
-        let w = speed_hundredths / 100
-        let f = speed_hundredths % 100
-        let pad = if f < 10 { "0$f" } else { "$f" }
-        out.push_str("{\"command\":[\"set_property\",\"speed\",$w.$pad]}\n")
-    }
-    out.to_str() ?? ""
+    if speed > 0 && speed != 100 { out.push_str(speed_order(speed)) }
+    line(move out)
 }
-
-pub fn build_speed_cmd(speed_hundredths: i64) -> str {
-    let c = std.num.clamp(speed_hundredths, 25, 300)
-    let w = c / 100
-    let f = c % 100
-    let pad = if f < 10 { "0$f" } else { "$f" }
-    "{\"command\":[\"set_property\",\"speed\",$w.$pad]}\n"
+pub fn speed_order(speed: i64) -> str { txt(["{\"command\":[\"set_property\",\"speed\",", num(speed / 100), ".", num(speed / 10 % 10), num(speed % 10), "]}\n"]) }
+pub fn seek_order(ms: i64) -> str { txt(["{\"command\":[\"seek\",", seconds(std.num.max(ms, 0)), ",\"absolute\"]}\n"]) }
+pub fn captions_order(url: str) -> str {
+    if url.is_empty() { return "{\"command\":[\"set_property\",\"sid\",\"no\"]}\n" }
+    txt(["{\"command\":[\"sub-add\",", lane.quoted(url), ",\"select\"]}\n"])
 }
-
-pub fn build_seek_cmd(ms: i64) -> str {
-    let secs = std.num.max(ms, 0) / 1000
-    let rem = std.num.max(ms, 0) % 1000
-    let pad = if rem < 10 { "00$rem" } else if rem < 100 { "0$rem" } else { "$rem" }
-    "{\"command\":[\"seek\",$secs.$pad,\"absolute\"]}\n"
-}
-
-pub fn build_sub_cmd(sub_url: str) -> str {
-    if sub_url.is_empty() {
-        return "{\"command\":[\"set_property\",\"sid\",\"no\"]}\n"
-    }
-    let out = std.bytes.Bytes.with_capacity(sub_url.len() + 64)
-    out.push_str("{\"command\":[\"sub-add\","); lane.quote(mut out, sub_url); out.push_str(",\"select\"]}\n")
-    out.to_str() ?? ""
-}
-
-fn parse_float_ms(v: [u8]) -> i64 {
-    if v.len() == 0 || v[0] == 'n' { return -1 }
-    let neg = false
-    let i: u64 = 0
-    if v[0] == '-' { neg = true; i = 1 }
-    let whole: i64 = 0
-    while i < v.len() && lane.digit(v[i]) { whole = whole * 10 + (v[i] - '0').to_i64(); i += 1 }
-    let frac: i64 = 0
-    let mul: i64 = 100
-    if i < v.len() && v[i] == '.' {
-        i += 1
-        while i < v.len() && lane.digit(v[i]) && mul > 0 {
-            frac += (v[i] - '0').to_i64() * mul
-            mul /= 10
-            i += 1
-        }
-    }
-    let ms = whole * 1000 + frac
-    if neg { -ms } else { ms }
-}
-
-/// Parses one JSON IPC line from either local or remote mpv.
-pub fn parse_mpv_ipc_line(line: str) -> Option<PlayerEvent> {
-    let b: [u8] = line
-    if !lane.is_object(b) { return .None }
-    let ev = std.text.from_utf8_slice(lane.inside(lane.field(b, "event"))) ?? ""
-    if ev == "property-change" {
-        let id = lane.count(lane.field(b, "id"))
-        let data = lane.field(b, "data")
-        if id == 1 { return .Some(PlayerEvent { kind: 3, flag: lane.is_true(data) }) }
-        if id == 2 {
-            let ms = parse_float_ms(data)
-            if ms >= 0 { return .Some(PlayerEvent { kind: 1, num: ms }) }
-        }
-        if id == 3 {
-            let ms = parse_float_ms(data)
-            if ms > 0 { return .Some(PlayerEvent { kind: 2, num: ms }) }
-        }
-    } else if ev == "end-file" {
-        let reason = std.text.from_utf8_slice(lane.inside(lane.field(b, "reason"))) ?? ""
-        let code: i64 = if reason == "eof" { 1 } else if reason == "error" { 2 } else { 0 }
-        return .Some(PlayerEvent { kind: 6, num: code })
-    }
-    .None
-}
-
-/// Local Unix socket client for omace's mpv.
-pub struct LocalMpv {
-    ep: i32
-    sock_path: str
-    fd: i32 = -1
-    watched: u32 = 0
-    connect_at: i64 = 0
-    got: std.bytes.Bytes
-    out: std.bytes.Bytes
-    pending: Vec<str> = []
-    events: Vec<PlayerEvent> = []
-    room: Vec<u8> = std.Vec.zeroed_u8(8192)
-}
-
-pub fn LocalMpv.new(ep: i32, sock_path: str) -> LocalMpv {
-    LocalMpv { ep, sock_path: sock_path.clone(), got: std.bytes.Bytes.new(), out: std.bytes.Bytes.new() }
-}
-
-pub fn LocalMpv.close(mut m: LocalMpv) needs { lane.C } {
-    if m.fd >= 0 {
-        lane.C.watch(m.ep, 2, m.fd, lane.Event {})
-        lane.C.close(m.fd)
-        m.fd = -1
-    }
-    m.watched = 0
-    m.got.clear()
-    m.out.clear()
-    m.pending.clear()
-}
-
-pub fn LocalMpv.try_connect(mut m: LocalMpv, now: i64) -> bool needs { lane.C } {
-    if m.fd >= 0 { return true }
-    let fd = lane.reach(m.sock_path)
-    if fd < 0 { m.connect_at = now + 50 * lane.MS; return false }
-    m.fd = fd
-    m.watched = lane.IN
-    lane.C.watch(m.ep, 1, fd, lane.Event { what: lane.IN, fd })
-    m.send("{\"command\":[\"observe_property\",1,\"pause\"]}\n")
-    m.send("{\"command\":[\"observe_property\",2,\"time-pos\"]}\n")
-    m.send("{\"command\":[\"observe_property\",3,\"duration\"]}\n")
-    let q = std.mem.take(mut m.pending)
-    for c in q { m.send(c) }
-    true
-}
-
-pub fn LocalMpv.send(mut m: LocalMpv, raw: str) needs { lane.C } {
-    if m.fd < 0 {
-        if m.pending.len() > 8 { let _ = try m.pending.remove(0) }
-        m.pending.push(raw.clone())
-        return
-    }
-    m.out.push_str(raw)
-    m.flush()
-}
-
-fn LocalMpv.flush(mut m: LocalMpv) needs { lane.C } {
-    if m.fd < 0 { return }
-    while !m.out.is_empty() {
-        let n = lane.push(m.fd, m.out)
-        if n < 0 { m.close(); return }
-        if n == 0 { break }
-        lane.consume(mut m.out, n.to_u64())
-    }
-    let want: u32 = if !m.out.is_empty() { lane.IN | lane.OUT } else { lane.IN }
-    if want != m.watched {
-        m.watched = want
-        lane.C.watch(m.ep, 3, m.fd, lane.Event { what: want, fd: m.fd })
-        ()
-    }
-}
-
-pub fn LocalMpv.on(mut m: LocalMpv, fd: i32, what: u32) -> bool needs { lane.C } {
-    if m.fd < 0 || fd != m.fd { return false }
-    if (what & lane.OUT) != 0 { m.flush() }
-    if m.fd < 0 { return true }
-    if (what & (lane.IN | lane.GONE)) != 0 {
-        let more = true
-        let open = true
-        while more && open {
-            let room = std.mem.take(mut m.room)
-            open = lane.pull(m.fd, mut room, mut m.got, mut more)
-            m.room = room
-        }
-        let got = std.mem.replace(mut m.got, move std.bytes.Bytes.new())
-        let at: u64 = 0
-        while lane.next_line(got, mut at) is .Some(l) {
-            if parse_mpv_ipc_line(std.text.from_utf8_lossy(l)) is .Some(ev) { m.events.push(ev) }
-        }
-        lane.consume(mut got, at)
-        m.got = got
-        if !open { m.close() }
-    }
-    true
-}
-
-pub fn LocalMpv.drain(mut m: LocalMpv) -> Vec<PlayerEvent> { std.mem.take(mut m.events) }

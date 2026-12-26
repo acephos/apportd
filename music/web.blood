@@ -1,0 +1,164 @@
+/// Addresses, and being signed in: what both programs that talk to YouTube need.
+namespace music
+
+/// With `%xx` and `+` undone.
+pub fn url_decode(b: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '%' && i + 2 < b.len() && hex(b[i + 1]) < 16 && hex(b[i + 2]) < 16 {
+            c = (hex(b[i + 1]) * 16 + hex(b[i + 2])).to_u8()
+            i += 2
+        } else if c == '+' { c = ' ' }
+        out.push_byte(c)
+        i += 1
+    }
+    line(move out)
+}
+
+pub fn url_encode(mut out: std.bytes.Bytes, b: [u8]) {
+    for i in 0..b.len() {
+        let c = b[i]
+        let l = c | 32
+        if (l >= 'a' && l <= 'z') || lane.digit(c) || c == '-' || c == '_' || c == '.' || c == '~' { out.push_byte(c) } else {
+            out.push_byte('%')
+            out.push_byte(hex_digit(c >> 4))
+            out.push_byte(hex_digit(c & 15))
+        }
+    }
+}
+
+/// The value of `key` in an address or a form, undone.
+pub fn param(q: [u8], key: [u8]) -> str {
+    let at = std.bytes.find_byte(q, 0, q.len(), '?') + 1
+    if at > q.len() { at = 0 }
+    while at <= q.len() {
+        let p = piece(q, mut at, '&')
+        if p.len() > key.len() && p[key.len()] == '=' && starts(p, key) { return url_decode(p[key.len() + 1..p.len()]) }
+    }
+    ""
+}
+
+/// The address with `key` set to `val`.
+pub fn with_param(url: [u8], key: str, val: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(url.len() + val.len() + 16)
+    let from = url.len()
+    let there = false
+    for sep in [txt(["&", key, "="]), txt(["?", key, "="])] {
+        let p = seek(url, sep)
+        if p < url.len() { from = p + sep.len(); there = true; break }
+    }
+    out.push_bytes(url[0..from])
+    if !there { add(mut out, [if seek(url, "?") < url.len() { "&" } else { "?" }, key, "="]) }
+    url_encode(mut out, val)
+    out.push_bytes(url[std.bytes.find_byte(url, from, url.len(), '&')..url.len()])
+    line(move out)
+}
+
+/// The `expire` of an address of YouTube's.
+pub fn expiry(url: [u8]) -> u64 {
+    for mark in ["&expire=", "?expire="] {
+        let p = seek(url, mark) + mark.len()
+        let end = p
+        while end < url.len() && lane.digit(url[end]) { end += 1 }
+        if end > p { return std.num.max(whole(url[p..end]), 0).to_u64() }
+    }
+    0
+}
+
+pub fn is_video_id(b: [u8]) -> bool {
+    if b.len() != 11 { return false }
+    for i in 0..11u64 { let c = b[i]; let l = c | 32; if !((l >= 'a' && l <= 'z') || lane.digit(c) || c == '-' || c == '_') { return false } }
+    true
+}
+
+/// Only digits, as a number; -1 for anything else.
+pub fn whole(b: [u8]) -> i64 {
+    if b.len() == 0 || b.len() > 11 { return -1 }
+    let n: i64 = 0
+    for i in 0..b.len() { if !lane.digit(b[i]) { return -1 }; n = n * 10 + (b[i] - '0').to_i64() }
+    n
+}
+
+pub fn picture_head(size: u64) -> str {
+    txt(["HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: ", num(size.to_i64()), "\r\nCache-Control: public, max-age=86400\r\nConnection: close\r\n\r\n"])
+}
+
+/// Whether `id` is one of them.
+pub fn holds(all: Vec<str>, id: [u8]) -> bool { for s in all { let b: [u8] = s; if b == id { return true } }; false }
+
+// What a phone says
+
+/// The first word of `b`, and what is behind it.
+fn word(b: [u8]) -> ([u8], [u8]) from { b } { let n = std.bytes.find_byte(b, 0, b.len(), ' '); (b[0..n], if n < b.len() { trim(b[n + 1..b.len()]) } else { b[n..n] }) }
+fn a_number(b: [u8], else_: i64) -> i64 { std.num.parse_i64(text_of(b)) ?? else_ }
+
+// Signed in
+
+pub struct Auth {
+    cookie: str = ""
+    sapisid: str = ""
+    visitor: str = ""
+    path: str = ""
+    visitor_path: str = ""
+    changed: i64 = 0 // when the cookie's file last did
+}
+
+pub fn Auth.in(a: Auth) -> bool { !a.cookie.is_empty() && !a.sapisid.is_empty() }
+
+/// The value of one of the cookies.
+pub fn cookie(all: [u8], name: [u8]) -> Option<[u8]> from { all } {
+    let at: u64 = 0
+    while at <= all.len() {
+        let p = trim(piece(all, mut at, ';'))
+        let k: u64 = 0
+        if trim(piece(p, mut k, '=')) == name && k <= p.len() { return .Some(trim(p[k..p.len()])) }
+    }
+    .None
+}
+
+/// A cookie as one line, with the consent that keeps the pages that ask for it away.
+pub fn clean_cookie(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 16)
+    let b = trim(raw)
+    for i in 0..b.len() { if b[i] != '\r' && b[i] != '\n' { out.push_byte(b[i]) } }
+    if !out.is_empty() && cookie(out.view_of(), "SOCS") is .None && cookie(out.view_of(), "CONSENT") is .None { out.push_str("; SOCS=CAI") }
+    line(move out)
+}
+
+/// Reads the cookie again when its file has changed.
+pub fn Auth.refresh(mut a: Auth) needs { lane.C } {
+    let st = lane.Stat { w: [0; 18] }
+    if lane.C.stat(lane.z(a.path), mut st) != 0 || (st.w[11] == a.changed && !a.cookie.is_empty()) { return }
+    let .Some(txt) = lane.slurp(a.path) else { return }
+    let d = Doc.of(txt)
+    let v = d.get(1, "cookie")
+    if !d.is_text(v) { return }
+    a.cookie = clean_cookie(d.own(v))
+    a.sapisid = text_of(cookie(a.cookie, "SAPISID") ?? b"")
+    a.changed = st.w[11]
+}
+
+/// What YouTube's sign-in is, made of the cookies and the hour.
+pub fn sapisid_hash(sapisid: str, origin: str, now: u64) -> str needs { Net } { txt(["SAPISIDHASH ", num(now.to_i64()), "_", sha1_hex(txt([num(now.to_i64()), " ", sapisid, " ", origin]))]) }
+
+/// The cookie as a file for yt-dlp, which only it can read.
+pub fn write_cookies(all: [u8], path: str) -> bool needs { lane.C, Net } {
+    let out = std.bytes.Bytes.with_capacity(all.len() + 1024)
+    out.push_str("# Netscape HTTP Cookie File\n")
+    let empty = out.len()
+    let at: u64 = 0
+    while at <= all.len() {
+        let p = trim(piece(all, mut at, ';'))
+        let k: u64 = 0
+        let name = trim(piece(p, mut k, '='))
+        if name.len() == 0 || k > p.len() { continue }
+        out.push_str(".youtube.com\tTRUE\t/\tTRUE\t2147483647\t")
+        out.push_bytes(name)
+        out.push_byte('\t')
+        out.push_bytes(trim(p[k..p.len()]))
+        out.push_byte('\n')
+    }
+    out.len() > empty && write_file(path, out.view_of(), 0x180)
+}

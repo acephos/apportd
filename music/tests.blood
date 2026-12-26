@@ -4,7 +4,7 @@ namespace music
 test "signs in the way YouTube wants it" {
     provide { Net } {
         assert sha1_hex("abc") == "a9993e364706816aba3e25717850c26c9cd0d89d"
-        let h = sapisid_hash("MY_SAPISID", 1700000000)
+        let h = sapisid_hash("MY_SAPISID", YTM, 1700000000)
         assert h.starts_with("SAPISIDHASH 1700000000_")
         assert h.len() == 23 + 40
     }

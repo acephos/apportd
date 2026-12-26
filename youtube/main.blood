@@ -1,125 +1,73 @@
-/// apportd-yt: pure 0-unsafe Blood YouTube backend for apportd (port 7671).
+/// apportd-yt: YouTube for the phone, played on the screen of omace or of acephos.
 ///
-/// Plays full YouTube videos on EITHER `omace` OR `acephos`, live-switchable from the phone with
-/// exact timestamp handoff!
-/// - Fast primary stream resolver: `IOS_PRODUCER` (~250 ms direct 1080p + AAC + captions for ALL
-///   YouTube videos, zero JS overhead, ~4 MB RSS!).
-/// - Automatic signed-in `yt-dlp` fallback for 1440p/4K or age-gated/members-only videos.
-/// - Features: Home, Subscriptions, Watch Later, History, Playlists, Search + Autocomplete,
-///   Chapters, Quality selector, Speed, Captions, SponsorBlock auto-skip, Like/Subscribe/Watch Later.
+/// - Listens on Tailscale's address and 127.0.0.1, port 7671 (or `YT_BIND`): `lane` for the phone, HTTP for pictures
+///   (`/thumb`) and `/health`.
+/// - A video is asked for as an iPhone app, which gets good addresses up to 1080p within 250 ms; yt-dlp, signed in,
+///   finds what is higher, or only for grown-ups or members.
+/// - Going from one screen to the other goes on at the same second. Advertising inside of videos is skipped.
+/// - json.blood, net.blood, http.blood, web.blood and mpv.blood are music's: build.sh takes them from there.
 namespace yt
 
 const PORT: u16 = 7671
 
-struct Phone {
-    ui: bool = false
-}
+struct Phone { ui: bool = false }
 
-@derive(Copy, Eq) enum KidKind {
-    Addressing // tailscale ip -4
-    LocalMpvProc // local mpv on omace
-    RemoteMpv // ssh acephos python3 bridge for acephos display
-    Controls // persistent duo controls (controls omace OR acephos volume!)
-    InitVol // wpctl get-volume on omace
-    YtDlp // signed-in yt-dlp for 1440p/4K or age-gated fallback
-}
+@derive(Copy, Eq) enum Kid { Address, Here, There, Controls, Volume, YtDlp }
+struct KidJob { kid: Kid, id: str = "", cookies: str = "", from: i64 = 0 }
+fn KidJob.new(kid: Kid) -> KidJob { KidJob { kid } }
 
-struct KidAbout {
-    kind: KidKind
-    video_id: str = ""
-    cookie_file: str = ""
-    start_ms: i64 = 0
-}
-
-fn kid_stays(k: KidKind) -> bool { k == .Controls || k == .RemoteMpv }
-
-@derive(Copy, Eq) enum ApiKind {
-    Home
-    Subs
-    Library
-    Playlist
-    Search
-    Suggest
-    PlayerIos
-    Next
-    SponsorBlock
-    Action
-}
-
-struct ApiJob {
-    req_id: u64
-    kind: ApiKind
-    conn: u64 = 0
-    client_req: str = ""
-    video_id: str = ""
-    extra: str = ""
-    start_ms: i64 = 0
-}
+/// What was asked of somebody, and for whom.
+@derive(Copy, Eq) enum Ask { Home, Subs, List, Suggest, Player, About, Skips, Tell, Picture }
+struct Job { ask: Ask, conn: u64 = 0, tag: str = "", id: str = "", from: i64 = 0 }
 
 struct Server {
     now: i64
     ep: i32
-    home: str
-    test_mode: bool
-    cache_dir: str
+    testing: bool // nothing outside this program is touched
+    cache: str
     port: lane.Port<Phone>
-    kids: lane.Kids<KidAbout>
-    http: HttpPool
+    kids: lane.Kids<KidJob>
+    web: Web<Job>
     auth: Auth
-    thumbs: ThumbCache
-    local_mpv: LocalMpv
+    mpv: Mpv
+    room: Vec<u8> = lane.new_room()
 
     find_at: i64 = 0
-    local_mpv_kid: u64 = 0
-    remote_mpv_kid: u64 = 0
-    remote_pending: Vec<str> = []
-    ctrl_kid: u64 = 0
-    ctrl_start_at: i64 = 0
-    ytdlp_seq: u64 = 0
-    api_jobs: Vec<ApiJob> = []
+    here: u64 = 0 // mpv on omace
+    there: u64 = 0 // the one on acephos
+    controls: u64 = 0
+    controls_at: i64 = 0
+    cookie_files: u64 = 0
 
-    // Playback state
-    display: str = "acephos" // "omace" or "acephos"
+    display: str = "acephos"
     active: bool = false
     playing: bool = false
     loading: bool = false
-    video_id: str = ""
-    title: str = ""
-    channel: str = ""
-    channel_id: str = ""
-    thumb: str = ""
-    subscribed: bool = false
-    liked: bool = false
-    disliked: bool = false
-    watch_later: bool = false
+    id: str = ""
+    video: Video = Video {} // the captions, and where it is
+    about: About = About {}
+    later: bool = false // it is on the list for later
     pos_ms: i64 = 0
-    dur_ms: i64 = 0
-    pos_at: i64 = 0
-    last_broadcast_pos: i64 = -99999
-    vol_omace: i64 = 50
-    vol_acephos: i64 = 50
-    pre_mute_vol: i64 = 50
+    pos_at: i64 = 0 // when that was so, in ms since 1970
+    told_pos: i64 = -99999
+    vol_here: i64 = 50
+    vol_there: i64 = 50
+    vol_before: i64 = 50 // it was muted
     muted: bool = false
-    quality_cap: u32 = 1080 // 1080 (instant ~250ms), 720, 480, or 1440/2160 (via yt-dlp)
-    active_height: u32 = 0
-    avail_heights: Vec<u32> = [2160, 1440, 1080, 720, 480]
-    speed_100: i64 = 100
-    captions: Vec<CaptionTrack> = []
-    caption_idx: i64 = -1
-    chapters: Vec<Chapter> = []
-    related: Vec<VideoCard> = []
-    sponsorblock: bool = true
-    sponsors: Vec<SponsorSeg> = []
-    last_sb_skip: i64 = -1
-    cur_video_url: str = ""
-    cur_audio_url: str = ""
-    cur_ua: str = ""
+    most: i64 = 1080 // lines: 1080 and less come at once, 1440 and 2160 through yt-dlp
+    speed: i64 = 100
+    caption: i64 = -1
+    related: str = "REL []"
+    related_first: str = ""
+    skipping: bool = true
+    skips: Vec<Skip> = []
+    skipped: i64 = -1 // where the last one began
     err: str = ""
 
-    // Cached feeds
-    home_json: str = ""
-    subs_json: str = ""
+    home_line: str = ""
+    subs_line: str = ""
     warm_at: i64 = 0
+    trim_at: i64 = lane.NEVER
 }
 
 fn unix_ms() -> i64 needs { lane.C } {
@@ -128,562 +76,389 @@ fn unix_ms() -> i64 needs { lane.C } {
     t.s * 1000 + t.ns / 1000000
 }
 
-fn Server.active_vol(s: Server) -> i64 {
-    if s.display == "omace" { s.vol_omace } else { s.vol_acephos }
-}
+fn Server.vol(s: Server) -> i64 { if s.display == "omace" { s.vol_here } else { s.vol_there } }
 
 fn Server.state_line(s: Server) -> str {
     let out = std.bytes.Bytes.with_capacity(1024)
-    out.push_str("P {\"display\":"); lane.quote(mut out, s.display)
-    out.push_str(",\"active\":"); out.push_str(if s.active { "true" } else { "false" })
-    out.push_str(",\"playing\":"); out.push_str(if s.playing { "true" } else { "false" })
-    out.push_str(",\"loading\":"); out.push_str(if s.loading { "true" } else { "false" })
-    out.push_str(",\"id\":"); lane.quote(mut out, s.video_id)
-    out.push_str(",\"title\":"); lane.quote(mut out, s.title)
-    out.push_str(",\"channel\":"); lane.quote(mut out, s.channel)
-    out.push_str(",\"channel_id\":"); lane.quote(mut out, s.channel_id)
-    out.push_str(",\"thumb\":"); lane.quote(mut out, jpeg_thumb_url(s.thumb))
-    out.push_str(",\"subscribed\":"); out.push_str(if s.subscribed { "true" } else { "false" })
-    out.push_str(",\"liked\":"); out.push_str(if s.liked { "true" } else { "false" })
-    out.push_str(",\"disliked\":"); out.push_str(if s.disliked { "true" } else { "false" })
-    out.push_str(",\"wl\":"); out.push_str(if s.watch_later { "true" } else { "false" })
-    out.push_str(",\"pos\":"); out.push_i64(s.pos_ms)
-    out.push_str(",\"dur\":"); out.push_i64(s.dur_ms)
-    out.push_str(",\"at\":"); out.push_i64(s.pos_at)
-    out.push_str(",\"vol\":"); out.push_i64(s.active_vol())
-    out.push_str(",\"muted\":"); out.push_str(if s.muted { "true" } else { "false" })
-    out.push_str(",\"quality\":"); out.push_u64(s.quality_cap.to_u64())
-    out.push_str(",\"height\":"); out.push_u64(s.active_height.to_u64())
-    out.push_str(",\"heights\":[2160,1440,1080,720,480]")
-    out.push_str(",\"speed\":"); out.push_i64(s.speed_100)
-    out.push_str(",\"caption\":"); out.push_i64(s.caption_idx)
+    put(mut out, "P {\"display\":", s.display)
+    put_bool(mut out, ",\"active\":", s.active)
+    put_bool(mut out, ",\"playing\":", s.playing)
+    put_bool(mut out, ",\"loading\":", s.loading)
+    put(mut out, ",\"id\":", s.id)
+    put(mut out, ",\"title\":", s.video.title)
+    put(mut out, ",\"channel\":", s.video.channel)
+    put(mut out, ",\"channel_id\":", s.about.channel_id)
+    put(mut out, ",\"thumb\":", if s.id.is_empty() { "" } else { picture_of(s.id) })
+    put_bool(mut out, ",\"subscribed\":", s.about.subscribed)
+    put_bool(mut out, ",\"liked\":", s.about.liked)
+    put_bool(mut out, ",\"disliked\":", s.about.disliked)
+    put_bool(mut out, ",\"wl\":", s.later)
+    put_num(mut out, ",\"pos\":", s.pos_ms)
+    put_num(mut out, ",\"dur\":", s.video.dur)
+    put_num(mut out, ",\"at\":", s.pos_at)
+    put_num(mut out, ",\"vol\":", s.vol())
+    put_bool(mut out, ",\"muted\":", s.muted)
+    put_num(mut out, ",\"quality\":", s.most)
+    put_num(mut out, ",\"height\":", s.video.height)
+    put_num(mut out, ",\"heights\":[2160,1440,1080,720,480],\"speed\":", s.speed)
+    put_num(mut out, ",\"caption\":", s.caption)
     out.push_str(",\"captions\":[")
-    for i in 0..s.captions.len() {
-        if i > 0 { out.push_byte(',') }
-        out.push_str("{\"lang\":"); lane.quote(mut out, s.captions[i].lang)
-        out.push_str(",\"name\":"); lane.quote(mut out, s.captions[i].name)
-        out.push_byte('}')
-    }
-    out.push_str("],\"sb\":"); out.push_str(if s.sponsorblock { "true" } else { "false" })
+    let comma = "{\"lang\":"
+    for c in s.video.captions { put(mut out, comma, c.lang); put(mut out, ",\"name\":", c.name); comma = "},{\"lang\":" }
+    put_bool(mut out, if s.video.captions.is_empty() { "],\"sb\":" } else { "}],\"sb\":" }, s.skipping)
     out.push_str(",\"sponsors\":[")
-    for i in 0..s.sponsors.len() {
-        if i > 0 { out.push_byte(',') }
-        out.push_str("{\"cat\":"); lane.quote(mut out, s.sponsors[i].cat)
-        out.push_str(",\"a\":"); out.push_i64(s.sponsors[i].start_ms)
-        out.push_str(",\"b\":"); out.push_i64(s.sponsors[i].end_ms)
-        out.push_byte('}')
-    }
-    out.push_str("],\"chapters\":[")
-    for i in 0..s.chapters.len() {
-        if i > 0 { out.push_byte(',') }
-        out.push_str("{\"t\":"); lane.quote(mut out, s.chapters[i].title)
-        out.push_str(",\"ms\":"); out.push_i64(s.chapters[i].start_ms)
-        out.push_byte('}')
-    }
-    out.push_str("],\"err\":"); lane.quote(mut out, s.err)
+    comma = "{\"cat\":"
+    for k in s.skips { put(mut out, comma, k.what); put_num(mut out, ",\"a\":", k.from); put_num(mut out, ",\"b\":", k.to); comma = "},{\"cat\":" }
+    out.push_str(if s.skips.is_empty() { "],\"chapters\":[" } else { "}],\"chapters\":[" })
+    comma = "{\"t\":"
+    for c in s.about.chapters { put(mut out, comma, c.title); put_num(mut out, ",\"ms\":", c.at); comma = "},{\"t\":" }
+    put(mut out, if s.about.chapters.is_empty() { "],\"err\":" } else { "}],\"err\":" }, s.err)
     out.push_byte('}')
-    out.to_str() ?? "P {}"
+    line(move out)
 }
 
-fn Server.related_line(s: Server) -> str {
-    let out = std.bytes.Bytes.with_capacity(512 + s.related.len() * 140)
-    out.push_str("REL ")
-    write_cards_json(mut out, s.related)
-    out.to_str() ?? "REL []"
+// Saying things to the phone
+
+fn Server.tell_apps(mut s: Server, words: str) needs { lane.C } { for c in mut s.port.conns { if c.more.ui { c.say(words, s.now) } } }
+fn Server.tell_state(mut s: Server) needs { lane.C } { if s.port.conns.any({ c => c.more.ui }) { s.tell_apps(s.state_line()) } }
+fn Server.tell(mut s: Server, conn: u64, words: str) needs { lane.C } { for c in mut s.port.conns { if c.id == conn { c.say(words, s.now); return } } }
+
+// The two players
+
+fn Server.is_there(s: Server) -> bool { s.display == "acephos" && !s.testing }
+fn Server.end_here(mut s: Server) needs { lane.C } { if s.here != 0 { s.mpv.close(); s.mpv.waiting.clear(); s.kids.stop(s.here); s.here = 0 } }
+fn Server.end_there(mut s: Server) needs { lane.C } { if s.there != 0 { s.kids.leave(s.there, s.now); s.there = 0 } }
+
+/// Orders for mpv, whole lines.
+fn Server.order(mut s: Server, words: str) needs { lane.C } {
+    if s.is_there() { s.kids.tell(s.there, words); return }
+    s.mpv.say(words)
+    s.mpv.flush()
 }
 
-fn Server.broadcast_ui(mut s: Server, line: str) needs { lane.C } {
-    for c in mut s.port.conns { if c.more.ui { c.say(line, s.now) } }
-}
-
-fn Server.broadcast_state(mut s: Server) needs { lane.C } { s.broadcast_ui(s.state_line()) }
-
-fn Server.say_to(mut s: Server, conn: u64, line: str) needs { lane.C } {
-    for c in mut s.port.conns { if c.id == conn { c.say(line, s.now); return } }
-}
-
-// ---------------------------------------------------------------- Dual-display player control
-
-fn Server.stop_all_players(mut s: Server) needs { lane.C } {
-    if s.local_mpv_kid != 0 {
-        s.local_mpv.close()
-        s.kids.stop(s.local_mpv_kid)
-        s.local_mpv_kid = 0
-    }
-    if s.remote_mpv_kid != 0 {
-        s.kids.leave(s.remote_mpv_kid, s.now)
-        s.remote_mpv_kid = 0
-        s.remote_pending.clear()
-    }
-}
-
-fn Server.send_player_ipc(mut s: Server, raw: str) needs { lane.C } {
-    if s.display == "acephos" && !s.test_mode {
-        if s.remote_mpv_kid != 0 {
-            s.kids.tell(s.remote_mpv_kid, raw)
-            ()
-        } else {
-            s.remote_pending.push(raw.clone())
-        }
+/// Starts mpv where it is wanted, and ends the other one.
+fn Server.open_player(mut s: Server) needs { lane.C, Net } {
+    if s.is_there() {
+        s.end_here()
+        if s.there != 0 { return }
+        s.there = s.kids.run(bridge_words(), KidJob.new(.There), true, false, s.now, lane.NEVER)
+        lane.log(txt(["yt: started remote mpv on acephos (kid=", num(s.there.to_i64()), ")"]))
     } else {
-        s.local_mpv.send(raw)
+        s.end_there()
+        if s.here != 0 { return }
+        Net.unlink(lane.z(s.mpv.path))
+        s.here = s.kids.run(mpv_words(s.mpv.path, s.testing), KidJob.new(.Here), false, false, s.now, lane.NEVER)
+        s.mpv.connect_at = s.now + 50 * lane.MS
+        lane.log(txt(["yt: started local mpv on omace (kid=", num(s.here.to_i64()), ")"]))
     }
 }
 
-fn Server.ensure_display_player(mut s: Server) needs { lane.C, Net } {
-    if s.display == "acephos" && !s.test_mode {
-        if s.local_mpv_kid != 0 {
-            s.local_mpv.close()
-            s.kids.stop(s.local_mpv_kid)
-            s.local_mpv_kid = 0
-        }
-        if s.remote_mpv_kid == 0 {
-            let args: Vec<str> = [
-                "ssh", "-o", "BatchMode=yes", "-o", "ControlMaster=no", "-o", "ControlPath=none",
-                "-o", "ServerAliveInterval=15", "acephos", acephos_bridge_cmd(),
-            ]
-            s.remote_mpv_kid = s.kids.run(args, KidAbout { kind: .RemoteMpv }, true, false, s.now, lane.NEVER)
-            lane.log("yt: started remote mpv on acephos (kid=${s.remote_mpv_kid})")
-        }
-    } else {
-        if s.remote_mpv_kid != 0 {
-            s.kids.leave(s.remote_mpv_kid, s.now)
-            s.remote_mpv_kid = 0
-            s.remote_pending.clear()
-        }
-        if s.local_mpv_kid == 0 {
-            Net.unlink(lane.z(s.local_mpv.sock_path))
-            s.local_mpv_kid = s.kids.run(local_mpv_argv(s.local_mpv.sock_path, s.test_mode), KidAbout { kind: .LocalMpvProc }, false, false, s.now, lane.NEVER)
-            s.local_mpv.connect_at = s.now + 50 * lane.MS
-            lane.log("yt: started local mpv on omace (kid=${s.local_mpv_kid})")
-        }
-    }
-}
-
-fn Server.launch_and_load(mut s: Server, vurl: str, aurl: str, ua: str, start_ms: i64) needs { lane.C, Net } {
-    s.ensure_display_player()
-    let sub_url = if s.caption_idx >= 0 && s.caption_idx.to_u64() < s.captions.len() {
-        s.captions[s.caption_idx.to_u64()].url.clone()
-    } else { "" }
-    let cmd = build_load_video_cmd(vurl, aurl, sub_url, ua, start_ms / 1000, s.speed_100)
-    s.send_player_ipc(cmd)
+/// Plays what `video` says, from `from` on.
+fn Server.load(mut s: Server, from: i64) needs { lane.C, Net } {
+    s.open_player()
+    let captions = if s.caption >= 0 && s.caption < s.video.captions.len().to_i64() { s.video.captions[s.caption.to_u64()].url.clone() } else { "" }
+    s.order(load_order(s.video.url, s.video.sound, captions, s.video.agent, from / 1000, s.speed))
     s.active = true
     s.loading = false
     s.playing = true
-    s.pos_ms = start_ms
+    s.pos_ms = from
     s.pos_at = unix_ms()
-    s.last_broadcast_pos = start_ms
+    s.told_pos = from
     s.err = ""
-    s.broadcast_state()
+    s.tell_state()
 }
 
-fn Server.on_player_event(mut s: Server, ev: PlayerEvent) needs { lane.C } {
-    if ev.kind == 1 { // time-pos
-        s.pos_ms = ev.num
-        s.pos_at = unix_ms()
-        if s.sponsorblock && s.playing && !s.sponsors.is_empty() {
-            for seg in s.sponsors {
-                if ev.num >= seg.start_ms && ev.num < seg.end_ms - 600 && s.last_sb_skip != seg.start_ms {
-                    s.last_sb_skip = seg.start_ms
-                    s.pos_ms = seg.end_ms
-                    s.send_player_ipc(build_seek_cmd(seg.end_ms))
-                    s.broadcast_ui("SB Skipped ${seg.cat}")
-                    s.broadcast_state()
+fn Server.heard(mut s: Server, e: Said) needs { lane.C } {
+    match e {
+        .Position { ms } => {
+            s.pos_ms = ms
+            s.pos_at = unix_ms()
+            if s.skipping && s.playing {
+                for i in 0..s.skips.len() {
+                    let (from, to) = (s.skips[i].from, s.skips[i].to)
+                    if ms < from || ms >= to - 600 || s.skipped == from { continue }
+                    s.skipped = from
+                    s.pos_ms = to
+                    s.order(seek_order(to))
+                    s.tell_apps(txt(["SB Skipped ", s.skips[i].what]))
+                    s.tell_state()
                     return
                 }
             }
-        }
-        if (ev.num - s.last_broadcast_pos).abs() >= 5000 {
-            s.last_broadcast_pos = ev.num
-            s.broadcast_state()
-        }
-    } else if ev.kind == 2 { // duration
-        if ev.num > 0 && (ev.num - s.dur_ms).abs() > 500 {
-            s.dur_ms = ev.num
-            s.broadcast_state()
-        }
-    } else if ev.kind == 3 { // pause
-        if s.active && !s.loading && s.playing == ev.flag {
-            s.playing = !ev.flag
-            s.pos_at = unix_ms()
-            s.broadcast_state()
-        }
+            if (ms - s.told_pos).abs() >= 5000 { s.told_pos = ms; s.tell_state() }
+        },
+        .Length { ms } => { if (ms - s.video.dur).abs() > 500 { s.video.dur = ms; s.tell_state() } },
+        .Pause { on } => { if s.active && !s.loading && s.playing == on { s.playing = !on; s.pos_at = unix_ms(); s.tell_state() } },
+        _ => (),
     }
 }
 
-// ---------------------------------------------------------------- YouTube API fetches & yt-dlp fallback
+// What we ask YouTube
 
-fn Server.spawn_ytdlp(mut s: Server, vid: str, start_ms: i64) needs { lane.C, Net } {
-    s.auth.reload_cookie()
-    s.ytdlp_seq += 1
-    let cfile = "/tmp/apportd-yt-c-${lane.C.me()}-${s.ytdlp_seq}.txt"
-    let cap = if s.quality_cap > 0 { s.quality_cap } else { 1440 }
-    let fmt = "bestvideo[height<=$cap][vcodec!=av01]+bestaudio/bestvideo[height<=$cap]+bestaudio/best"
-    let args: Vec<str> = [
-        "yt-dlp", "--no-warnings", "--no-playlist", "-f", fmt, "-j",
-    ]
-    if s.auth.signed_in() && write_netscape_cookies(s.auth.cookie, cfile) {
-        args.push("--cookies"); args.push(cfile.clone())
-    } else {
-        cfile = ""
-    }
-    args.push("https://www.youtube.com/watch?v=$vid")
-    let n = s.kids.run(args, KidAbout { kind: .YtDlp, video_id: vid.clone(), cookie_file: cfile.clone(), start_ms }, false, true, s.now, 30 * lane.SECOND)
-    if n == 0 {
-        if !cfile.is_empty() { Net.unlink(lane.z(cfile)); () }
-        s.loading = false; s.playing = false; s.err = "Could not play this video"; s.broadcast_state()
-    }
+fn Server.ask(mut s: Server, what: str, body: std.bytes.Bytes, limit: i64, move job: Job) needs { lane.C, Net } {
+    s.auth.refresh()
+    s.web.ask(true, txt([YOUTUBE, "/youtubei/v1/", what, "?prettyPrint=false"]), s.auth.head(), body.view_of(), false, limit * lane.SECOND, s.now, job)
+    ()
+}
+fn Server.browse(mut s: Server, id: str, move job: Job) needs { lane.C, Net } { s.ask("browse", asking("{\"browseId\":", id, ","), 12, job) }
+/// Changes something of the owner's, for which we have to be signed in.
+fn Server.change(mut s: Server, what: str, body: std.bytes.Bytes) needs { lane.C, Net } { s.auth.refresh(); if s.auth.in() { s.ask(what, body, 10, Job { ask: .Tell }) } }
+
+fn Server.fail(mut s: Server) needs { lane.C } {
+    s.loading = false
+    s.playing = false
+    s.err = "Could not play this video"
+    s.tell_state()
 }
 
-fn Server.fetch_home(mut s: Server) needs { lane.C, Net } {
-    s.auth.reload_cookie()
-    let rid = s.http.start("POST", "$YT_ORIGIN/youtubei/v1/browse?prettyPrint=false", s.auth.yt_headers(), body_browse("FEwhat_to_watch", ""), false, 12 * lane.SECOND, s.now)
-    if rid != 0 { s.api_jobs.push(ApiJob { req_id: rid, kind: .Home }) }
+fn Server.ask_ytdlp(mut s: Server, id: str, from: i64) needs { lane.C, Net } {
+    s.auth.refresh()
+    s.cookie_files += 1
+    let file = txt(["/tmp/apportd-yt-c-", num(lane.C.me().to_i64()), "-", num(s.cookie_files.to_i64()), ".txt"])
+    let most = num(s.most)
+    let words: Vec<str> = ["yt-dlp", "--no-warnings", "--no-playlist", "-f", txt(["bestvideo[height<=", most, "][vcodec!=av01]+bestaudio/bestvideo[height<=", most, "]+bestaudio/best"]), "-j"]
+    if s.auth.in() && write_cookies(s.auth.cookie, file) { words.push("--cookies"); words.push(file.clone()) } else { file = "" }
+    words.push(txt(["https://www.youtube.com/watch?v=", id]))
+    if s.kids.run(words, KidJob { kid: .YtDlp, id: id.clone(), cookies: file.clone(), from }, false, true, s.now, 30 * lane.SECOND) == 0 { forget(file); s.fail() }
 }
+fn forget(file: str) needs { Net } { if !file.is_empty() { Net.unlink(lane.z(file)); () } }
 
-fn Server.fetch_subs(mut s: Server) needs { lane.C, Net } {
-    s.auth.reload_cookie()
-    let rid = s.http.start("POST", "$YT_ORIGIN/youtubei/v1/browse?prettyPrint=false", s.auth.yt_headers(), body_browse("FEsubscriptions", ""), false, 12 * lane.SECOND, s.now)
-    if rid != 0 { s.api_jobs.push(ApiJob { req_id: rid, kind: .Subs }) }
-}
-
-fn Server.fetch_library(mut s: Server, conn: u64, req_id: str, tab: str) needs { lane.C, Net } {
-    let bid = if tab == "wl" { "VLWL" } else if tab == "playlists" { "FEplaylist_aggregation" } else { "FEhistory" }
-    s.auth.reload_cookie()
-    let rid = s.http.start("POST", "$YT_ORIGIN/youtubei/v1/browse?prettyPrint=false", s.auth.yt_headers(), body_browse(bid, ""), false, 12 * lane.SECOND, s.now)
-    if rid != 0 { s.api_jobs.push(ApiJob { req_id: rid, kind: .Library, conn, client_req: req_id.clone(), extra: tab.clone() }) }
-}
-
-fn Server.fetch_playlist(mut s: Server, conn: u64, req_id: str, pid: str) needs { lane.C, Net } {
-    let bid = if pid.starts_with("VL") { pid.clone() } else { "VL$pid" }
-    s.auth.reload_cookie()
-    let rid = s.http.start("POST", "$YT_ORIGIN/youtubei/v1/browse?prettyPrint=false", s.auth.yt_headers(), body_browse(bid, ""), false, 12 * lane.SECOND, s.now)
-    if rid != 0 { s.api_jobs.push(ApiJob { req_id: rid, kind: .Playlist, conn, client_req: req_id.clone(), extra: pid.clone() }) }
-}
-
-fn Server.fetch_search(mut s: Server, conn: u64, req_id: str, q: str) needs { lane.C, Net } {
-    s.auth.reload_cookie()
-    let rid = s.http.start("POST", "$YT_ORIGIN/youtubei/v1/search?prettyPrint=false", s.auth.yt_headers(), body_search(q), false, 10 * lane.SECOND, s.now)
-    if rid != 0 { s.api_jobs.push(ApiJob { req_id: rid, kind: .Search, conn, client_req: req_id.clone(), extra: q.clone() }) }
-}
-
-fn Server.fetch_suggest(mut s: Server, conn: u64, req_id: str, q: str) needs { lane.C, Net } {
-    let url = "https://suggestqueries-clients6.youtube.com/complete/search?client=youtube&ds=yt&q=${url_encode(q)}"
-    let hdrs: Vec<(str, str)> = [("User-Agent", WEB_UA)]
-    let rid = s.http.start("GET", url, hdrs, [], false, 5 * lane.SECOND, s.now)
-    if rid != 0 { s.api_jobs.push(ApiJob { req_id: rid, kind: .Suggest, conn, client_req: req_id.clone() }) }
-}
-
-fn Server.play_video(mut s: Server, vid: str, start_ms: i64, keep_meta: bool) needs { lane.C, Net } {
-    if !is_video_id(vid) { return }
-    s.video_id = vid.clone()
+/// Plays a video from `from` on. `same`: it is the one that is on, with another quality or on the other screen.
+fn Server.play(mut s: Server, id: str, from: i64, same: bool) needs { lane.C, Net } {
+    if !is_video_id(id) { return }
+    s.id = id.clone()
     s.active = true
     s.loading = true
     s.playing = true
-    s.pos_ms = start_ms
+    s.pos_ms = from
     s.pos_at = unix_ms()
-    s.last_sb_skip = -1
+    s.skipped = -1
     s.err = ""
-    if !keep_meta {
-        s.thumb = "https://i.ytimg.com/vi/$vid/hqdefault.jpg"
-        s.chapters.clear()
-        s.sponsors.clear()
-        s.captions.clear()
-        s.caption_idx = -1
-        s.related.clear()
-        s.liked = false
-        s.disliked = false
-        s.watch_later = false
-        s.cur_video_url = ""
-        s.cur_audio_url = ""
-        s.cur_ua = ""
+    if !same {
+        // The name, channel and length stay until the new ones are known.
+        s.video.captions.clear()
+        s.video.url = ""
+        s.video.sound = ""
+        s.video.agent = ""
+        s.caption = -1
+        s.about.chapters.clear()
+        s.about.liked = false
+        s.about.disliked = false
+        s.skips.clear()
+        s.related = "REL []"
+        s.related_first = ""
+        s.later = false
     }
-    s.broadcast_state()
+    s.tell_state()
 
-    // If user explicitly chose 1440p/4K, go straight to signed-in yt-dlp; otherwise fast 250ms IOS_PRODUCER!
-    if s.quality_cap > 1080 {
-        s.spawn_ytdlp(vid, start_ms)
-    } else {
-        let (hdrs, body) = ios_producer_player_request(vid)
-        let rid = s.http.start("POST", "$YT_ORIGIN/youtubei/v1/player?prettyPrint=false&alt=json", hdrs, body, false, 10 * lane.SECOND, s.now)
-        if rid != 0 { s.api_jobs.push(ApiJob { req_id: rid, kind: .PlayerIos, video_id: vid.clone(), start_ms }) }
-        else { s.spawn_ytdlp(vid, start_ms) }
+    if s.most > 1080 { s.ask_ytdlp(id, from) } else {
+        let body = std.bytes.Bytes.with_capacity(512)
+        put(mut body, "{\"videoId\":", id)
+        body.push_str(PHONE_CONTEXT)
+        if s.web.ask(true, txt([YOUTUBE, "/youtubei/v1/player?prettyPrint=false&alt=json"]), PHONE_HEAD, body.view_of(), false, 10 * lane.SECOND, s.now, Job { ask: .Player, id: id.clone(), from }) == 0 { s.ask_ytdlp(id, from) }
     }
-
-    if !keep_meta {
-        s.auth.reload_cookie()
-        let rid2 = s.http.start("POST", "$YT_ORIGIN/youtubei/v1/next?prettyPrint=false", s.auth.yt_headers(), body_next(vid), false, 10 * lane.SECOND, s.now)
-        if rid2 != 0 { s.api_jobs.push(ApiJob { req_id: rid2, kind: .Next, video_id: vid.clone() }) }
-
-        if !s.test_mode {
-            let sb_url = "https://sponsor.ajay.app/api/skipSegments?videoID=$vid&categories=%5B%22sponsor%22%2C%22intro%22%2C%22outro%22%2C%22selfpromo%22%2C%22interaction%22%5D"
-            let rid3 = s.http.start("GET", sb_url, [("User-Agent", "apportd-yt/1.0")], [], false, 5 * lane.SECOND, s.now)
-            if rid3 != 0 { s.api_jobs.push(ApiJob { req_id: rid3, kind: .SponsorBlock, video_id: vid.clone() }) }
-        }
-    }
+    if same { return }
+    s.ask("next", asking("{\"videoId\":", id, ","), 10, Job { ask: .About, id: id.clone() })
+    if s.testing { return }
+    s.web.ask(false, txt(["https://sponsor.ajay.app/api/skipSegments?videoID=", id, "&categories=%5B%22sponsor%22%2C%22intro%22%2C%22outro%22%2C%22selfpromo%22%2C%22interaction%22%5D"]), "User-Agent: apportd-yt/1.0\r\n", "", false, 5 * lane.SECOND, s.now, Job { ask: .Skips, id: id.clone() })
+    ()
 }
 
-fn Server.cmd_vol(mut s: Server, v: i64) needs { lane.C } {
-    let clamped = std.num.clamp(v, 0, 90)
-    if clamped > 0 { s.pre_mute_vol = clamped }
-    if s.display == "omace" { s.vol_omace = clamped } else { s.vol_acephos = clamped }
-    s.muted = clamped == 0
-    if !s.test_mode && s.ctrl_kid != 0 {
-        s.kids.tell(s.ctrl_kid, "${s.display} volume $clamped\n")
-        ()
-    }
-    s.broadcast_state()
+fn Server.volume(mut s: Server, v: i64) needs { lane.C } {
+    let to = std.num.clamp(v, 0, 90)
+    if !s.testing && s.controls != 0 { s.kids.tell(s.controls, txt([s.display, " volume ", num(to), "\n"])); () }
+    if to > 0 { s.vol_before = to }
+    if s.display == "omace" { s.vol_here = to } else { s.vol_there = to }
+    s.muted = to == 0
+    s.tell_state()
 }
 
-// ---------------------------------------------------------------- HTTP event handler
+// What they answer
 
-fn normalize_card_thumbs(mut cards: Vec<VideoCard>) {
-    for c in mut cards { c.thumb = jpeg_thumb_url(c.thumb) }
+/// What is known of a video goes over what was; what isn't stays.
+fn Server.take_video(mut s: Server, move v: Video) {
+    if v.title.is_empty() { v.title = std.mem.take(mut s.video.title) }
+    if v.channel.is_empty() { v.channel = std.mem.take(mut s.video.channel) }
+    if v.dur == 0 { v.dur = s.video.dur }
+    if v.captions.is_empty() { v.captions = std.mem.take(mut s.video.captions) }
+    if !v.channel_id.is_empty() { s.about.channel_id = std.mem.take(mut v.channel_id) }
+    if v.url.is_empty() {
+        v.url = std.mem.take(mut s.video.url)
+        v.sound = std.mem.take(mut s.video.sound)
+        v.agent = std.mem.take(mut s.video.agent)
+        v.height = s.video.height
+    }
+    s.video = v
 }
 
-fn Server.on_http_event(mut s: Server, ev: HttpEvent) needs { lane.C, Net } {
-    if s.thumbs.on_http(ev.clone()) is .Some((cid, bytes)) {
-        s.reply_thumb(cid, bytes)
-        return
+fn Server.on_answer(mut s: Server, move a: Answer<Job>) needs { lane.C, Net } {
+    s.trim_at = s.now + 2 * lane.SECOND
+    let Answer { job, ok, status, body, .. } = move a
+    let good = ok && status == 200
+    if job.ask == .Picture { s.send_picture(job, if good { body.view_of() } else { "" }); return }
+    if job.ask == .Tell || (!job.id.is_empty() && job.id != s.id) { return }
+    let out = std.bytes.Bytes.with_capacity(4096)
+    let first = ""
+    if !job.tag.is_empty() { add(mut out, ["A ", job.tag, " "]) }
+    match job.ask {
+        .Player => {
+            if good {
+                let d = Doc.new(move body)
+                let v = d.player(s.most)
+                let some = !v.url.is_empty()
+                if some { v.agent = PHONE_AGENT }
+                s.take_video(v)
+                if some { s.load(job.from); return }
+            }
+            s.ask_ytdlp(job.id, job.from)
+        },
+        .List => {
+            if !good { out.push_str("{\"err\":\"could not load\"}") } else {
+                out.push_str("{\"items\":")
+                let d = Doc.new(move body)
+                out = d.cards(move out, 40, mut first)
+                out.push_byte('}')
+            }
+            s.tell(job.conn, line(move out))
+        },
+        _ => { if good { s.on_page(job, move body, move out) } },
     }
-    let idx: i64 = -1
-    for i in 0..s.api_jobs.len() { if s.api_jobs[i].req_id == ev.id { idx = i.to_i64(); break } }
-    if idx < 0 { return }
-    if ev.kind != 1 && ev.kind != 2 { return }
-    let job = s.api_jobs.remove(idx.to_u64()) catch { _ => return }
-    let raw = if ev.kind == 1 { std.text.from_utf8_lossy(ev.body) } else { "" }
-
-    match job.kind {
-        .Home => {
-            if ev.kind == 1 && ev.status == 200 {
-                let cards = parse_yt_feed(raw, 30)
-                normalize_card_thumbs(mut cards)
-                let out = std.bytes.Bytes.with_capacity(4096)
-                out.push_str("H ")
-                write_cards_json(mut out, cards)
-                s.home_json = out.to_str() ?? "H []"
-                s.broadcast_ui(s.home_json)
-                if !s.cache_dir.is_empty() && !s.test_mode {
-                    make_dirs(s.cache_dir)
-                    write_file_mode("${s.cache_dir}/home.wire", s.home_json, 0x1A4)
-                    ()
-                }
-            }
-            Net.trim(0); ()
-        },
-        .Subs => {
-            if ev.kind == 1 && ev.status == 200 {
-                let cards = parse_yt_feed(raw, 40)
-                normalize_card_thumbs(mut cards)
-                let out = std.bytes.Bytes.with_capacity(4096)
-                out.push_str("SUBS ")
-                write_cards_json(mut out, cards)
-                s.subs_json = out.to_str() ?? "SUBS []"
-                s.broadcast_ui(s.subs_json)
-            }
-            Net.trim(0); ()
-        },
-        .Library | .Playlist | .Search => {
-            if ev.kind != 1 || ev.status != 200 {
-                s.say_to(job.conn, "A ${job.client_req} {\"err\":\"could not load\"}")
-                return
-            }
-            let cards = parse_yt_feed(raw, 40)
-            normalize_card_thumbs(mut cards)
-            let out = std.bytes.Bytes.with_capacity(4096)
-            out.push_str("A ${job.client_req} {\"items\":")
-            write_cards_json(mut out, cards)
-            out.push_byte('}')
-            s.say_to(job.conn, out.to_str() ?? "A ${job.client_req} {\"items\":[]}")
-            Net.trim(0); ()
-        },
+}
+fn Server.on_page(mut s: Server, job: Job, move body: std.bytes.Bytes, move out: std.bytes.Bytes) needs { lane.C, Net } {
+    let first = ""
+    match job.ask {
         .Suggest => {
-            if ev.kind == 1 && ev.status == 200 {
-                let sugs = parse_yt_suggest(raw)
-                let out = std.bytes.Bytes.with_capacity(512)
-                out.push_str("A ${job.client_req} {\"suggestions\":[")
-                for i in 0..sugs.len() { if i > 0 { out.push_byte(',') }; lane.quote(mut out, sugs[i]) }
-                out.push_str("]}")
-                s.say_to(job.conn, out.to_str() ?? "A ${job.client_req} {\"suggestions\":[]}")
-            }
+            out.push_str("{\"suggestions\":[")
+            suggestions(mut out, body.view_of())
+            out.push_str("]}")
+            s.tell(job.conn, line(move out))
+            return
         },
-        .PlayerIos => {
-            if job.video_id != s.video_id { return }
-            if ev.kind == 1 && ev.status == 200 {
-                let res = parse_yt_player(raw, job.video_id, s.quality_cap)
-                if !res.title.is_empty() { s.title = res.title }
-                if !res.channel.is_empty() { s.channel = res.channel }
-                if !res.channel_id.is_empty() { s.channel_id = res.channel_id }
-                if res.dur_s > 0 { s.dur_ms = (res.dur_s * 1000).to_i64() }
-                if !res.captions.is_empty() { s.captions = res.captions }
-                if res.status == "OK" && res.video is .Some(vp) && !vp.base_url.is_empty() {
-                    let aurl = if res.audio is .Some(ap) { ap.base_url } else { "" }
-                    s.active_height = vp.height
-                    s.cur_video_url = vp.base_url.clone()
-                    s.cur_audio_url = aurl.clone()
-                    s.cur_ua = IOS_PROD_UA
-                    s.launch_and_load(vp.base_url, aurl, IOS_PROD_UA, job.start_ms)
-                    Net.trim(0); ()
-                    return
-                }
-            }
-            // Fallback to signed-in yt-dlp (handles age-restricted / members-only / edge videos!)
-            s.spawn_ytdlp(job.video_id, job.start_ms)
-            Net.trim(0); ()
-        },
-        .Next => {
-            if job.video_id != s.video_id { return }
-            if ev.kind == 1 && ev.status == 200 {
-                let info = parse_yt_next(raw)
-                normalize_card_thumbs(mut info.related)
-                s.chapters = info.chapters
-                s.related = info.related
-                if !info.channel_id.is_empty() { s.channel_id = info.channel_id }
-                s.subscribed = info.subscribed
-                s.liked = info.liked
-                s.disliked = info.disliked
-                s.broadcast_state()
-                s.broadcast_ui(s.related_line())
-            }
-            Net.trim(0); ()
-        },
-        .SponsorBlock => {
-            if job.video_id != s.video_id { return }
-            if ev.kind == 1 && ev.status == 200 {
-                s.sponsors = parse_sponsorblock(raw)
-                if !s.sponsors.is_empty() { s.broadcast_state() }
-            }
-        },
-        .Action => (),
+        .Skips => { let d = Doc.new(move body); s.skips = d.skips(); if !s.skips.is_empty() { s.tell_state() }; return },
+        _ => (),
     }
+    let d = Doc.new(move body)
+    out.push_str(if job.ask == .Home { "H " } else if job.ask == .Subs { "SUBS " } else { "REL " })
+    let l = line(move d.cards(move out, if job.ask == .Home { 30 } else if job.ask == .Subs { 40 } else { 20 }, mut first))
+    if job.ask == .About {
+        let a = d.about()
+        if a.channel_id.is_empty() { a.channel_id = std.mem.take(mut s.about.channel_id) }
+        s.about = a
+        s.related_first = first
+        s.tell_state()
+        s.related = l.clone()
+    }
+    s.tell_apps(l)
+    if job.ask == .Home {
+        if !s.testing { write_file(txt([s.cache, "/home.wire"]), l, 0x1A4); () }
+        s.home_line = l
+    } else if job.ask == .Subs { s.subs_line = l }
 }
 
-// ---------------------------------------------------------------- Subprocesses
+fn Server.send_picture(mut s: Server, job: Job, b: [u8]) needs { lane.C, Net } {
+    let good = b.len() >= 3 && b[0] == 0xFF && b[1] == 0xD8
+    for c in mut s.port.conns {
+        if c.id != job.conn { continue }
+        if good { c.out.push_str(picture_head(b.len())); c.out.push_bytes(b) } else { c.out.push_str(lane.page("404 Not Found", "text/plain", "not found", false)) }
+        c.respond("", s.now)
+        break
+    }
+    if good { write_file(job.id, b, 0x1A4); () }
+}
+
+// The programs we run
 
 fn Server.on_kid(mut s: Server, at: u64, fd: i32, what: u32) needs { lane.C, Net } {
     let did = s.kids.on(at, fd, what)
-    let kind = s.kids.all[at].job.kind
-    if kid_stays(kind) && !s.kids.all[at].leaving {
+    let kid = s.kids.all[at].job.kid
+    if (kid == .Controls || kid == .There) && !s.kids.all[at].leaving {
         let got = std.mem.replace(mut s.kids.all[at].got, move std.bytes.Bytes.new())
         let from: u64 = 0
-        let lines: Vec<str> = []
-        while lane.next_line(got, mut from) is .Some(l) {
-            if kind == .RemoteMpv { lines.push(std.text.from_utf8_lossy(l)) }
-        }
+        while lane.next_line(got.view_of(), mut from) is .Some(l) { if kid == .There && hear(l) is .Some(e) { s.heard(e) } }
         lane.consume(mut got, from)
         s.kids.all[at].got = got
-        if kind == .RemoteMpv {
-            if !s.remote_pending.is_empty() && s.remote_mpv_kid != 0 {
-                let p = std.mem.take(mut s.remote_pending)
-                for cmd in p { s.kids.tell(s.remote_mpv_kid, cmd); () }
-            }
-            for ln in lines {
-                if parse_mpv_ipc_line(ln) is .Some(ev) { s.on_player_event(ev) }
-            }
-        }
     }
-    if did is .Ended { ok } {
-        let .Some(k) = s.kids.take(at) else { return }
-        let out = std.text.from_utf8_slice(k.got) ?? ""
-        match k.job.kind {
-            .Addressing => {
-                let ip = out.split("\n")[0].trim()
-                if ok && lane.address("$ip:$PORT") is .Some(addr) {
-                    s.port.doors.push(lane.Door { at: addr, name: "$ip:$PORT" })
-                } else {
-                    s.find_at = s.now + 2 * lane.SECOND
-                }
-            },
-            .LocalMpvProc => {
-                lane.log("yt: local mpv ended (ok=$ok)")
-                s.local_mpv_kid = 0
-                s.local_mpv.close()
-                if s.display == "omace" && s.active { s.active = false; s.playing = false; s.broadcast_state() }
-            },
-            .RemoteMpv => {
-                lane.log("yt: remote mpv on acephos ended (ok=$ok)")
-                s.remote_mpv_kid = 0
-                if s.display == "acephos" && s.active { s.active = false; s.playing = false; s.broadcast_state() }
-            },
-            .Controls => { s.ctrl_kid = 0; s.ctrl_start_at = s.now + 2 * lane.SECOND },
-            .InitVol => {
-                if ok && lane.split(out, "Volume:") is .Some((_, rest)) {
-                    let f = std.num.parse_f64(rest.trim().split(" ")[0]) catch { _ => -1.0 }
-                    if f >= 0.0 {
-                        s.vol_omace = std.num.clamp((f * 100.0 + 0.5).to_i64(), 0, 90)
-                        s.broadcast_state()
-                    }
-                }
-            },
-            .YtDlp => {
-                if !k.job.cookie_file.is_empty() { Net.unlink(lane.z(k.job.cookie_file)); () }
-                if k.job.video_id != s.video_id { return }
-                if ok && parse_ytdlp_video(out) is .Some((vurl, aurl, ua, h, title, chan, dur_s)) {
-                    if !title.is_empty() { s.title = title }
-                    if !chan.is_empty() { s.channel = chan }
-                    if dur_s > 0 { s.dur_ms = (dur_s * 1000).to_i64() }
-                    s.active_height = h
-                    s.cur_video_url = vurl.clone()
-                    s.cur_audio_url = aurl.clone()
-                    s.cur_ua = ua.clone()
-                    s.launch_and_load(vurl, aurl, ua, k.job.start_ms)
-                } else {
-                    s.loading = false; s.playing = false
-                    s.err = "Could not play this video"
-                    s.broadcast_state()
-                }
-            },
-        }
+    if !(did is .Ended { .. }) { return }
+    let ok = did is .Ended { ok: true }
+    let .Some(k) = s.kids.take(at) else { return }
+    let out = k.got.view_of()
+    match kid {
+        .Address => {
+            let n: u64 = 0
+            let name = txt([trim(piece(out, mut n, '\n')), ":", num(PORT.to_i64())])
+            if ok && lane.address(name) is .Some(a) { s.port.doors.push(lane.Door { at: a, name }) } else { s.find_at = s.now + 2 * lane.SECOND }
+        },
+        .Here | .There => {
+            lane.log(txt([if kid == .Here { "yt: local mpv ended (ok=" } else { "yt: remote mpv on acephos ended (ok=" }, if ok { "true)" } else { "false)" }]))
+            if kid == .Here { s.here = 0; s.mpv.close(); s.mpv.waiting.clear() } else { s.there = 0 }
+            if (s.display == "omace") == (kid == .Here) && s.active { s.active = false; s.playing = false; s.tell_state() }
+        },
+        .Controls => { s.controls = 0; s.controls_at = s.now + 2 * lane.SECOND },
+        .Volume => {
+            let n = seek(out, "Volume:") + 7
+            if !ok || n > out.len() { return }
+            let v = trim(out[n..out.len()])
+            if v.len() == 0 || !lane.digit(v[0]) { return }
+            s.vol_here = std.num.clamp((scaled(v, 3) + 5) / 10, 0, 90) // hundredths, rounded
+            s.tell_state()
+        },
+        .YtDlp => {
+            forget(k.job.cookies)
+            if k.job.id != s.id { return }
+            let d = Doc.of(if ok { out } else { "" })
+            let v = d.ytdlp()
+            if v.url.is_empty() { s.fail(); return }
+            s.take_video(v)
+            s.load(k.job.from)
+        },
     }
 }
 
-// ---------------------------------------------------------------- Phone protocol & HTTP
+// What the phone says
 
-fn Server.reply_thumb(mut s: Server, conn: u64, bytes: Vec<u8>) needs { lane.C } {
-    for c in mut s.port.conns {
-        if c.id != conn { continue }
-        if bytes.is_empty() {
-            c.respond(lane.page("404 Not Found", "text/plain", "not found", false), s.now)
-        } else {
-            let head = "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: ${bytes.len()}\r\nCache-Control: public, max-age=86400\r\nConnection: close\r\n\r\n"
-            c.kind = .Sending
-            c.out.push_str(head)
-            c.out.push_bytes(bytes)
-            c.flush(s.now)
+fn Server.on_request(mut s: Server, i: u64, req: str) needs { lane.C, Net } {
+    let n: u64 = 0
+    let first = trim(piece(req, mut n, '\n'))
+    n = 0
+    let head_only = piece(first, mut n, ' ') == b"HEAD"
+    let target = if n <= first.len() { piece(first, mut n, ' ') } else { first[0..0] }
+    let page = lane.page("404 Not Found", "text/plain", "not found", head_only && !starts(target, "/thumb?"))
+    if target.len() == 0 { page = lane.page("400 Bad Request", "text/plain", "bad request", false) }
+    else if target == b"/health" {
+        let out = std.bytes.Bytes.with_capacity(128)
+        put(mut out, "{\"ok\":true,\"display\":", s.display)
+        put_bool(mut out, ",\"active\":", s.active)
+        put_bool(mut out, ",\"playing\":", s.playing)
+        put_bool(mut out, ",\"signed_in\":", s.auth.in())
+        put_num(mut out, ",\"quality\":", s.most)
+        out.push_byte('}')
+        page = lane.page("200 OK", "application/json", line(move out), head_only)
+    } else if starts(target, "/thumb?") {
+        let url = param(target, "u")
+        if a_picture(url) {
+            let url = still(url)
+            let path = txt([s.cache, "/thumbs/", sha1_hex(url), ".jpg"])
+            let st = lane.Stat { w: [0; 18] }
+            let fd = if lane.C.stat(lane.z(path), mut st) == 0 && st.w[6] > 0 { lane.C.open(lane.z(path), lane.READ, 0) } else { -1 }
+            if fd >= 0 {
+                s.port.conns[i].send_file(fd, st.w[6].to_u64())
+                page = picture_head(st.w[6].to_u64())
+            } else if s.web.ask(false, url, txt(["User-Agent: ", AGENT, "\r\n"]), "", false, 8 * lane.SECOND, s.now, Job { ask: .Picture, conn: s.port.conns[i].id, id: path }) != 0 { return }
         }
-        return
     }
+    s.port.conns[i].respond(page, s.now)
 }
-
-fn Server.serve_http(mut s: Server, i: u64, req: str) needs { lane.C, Net } {
-    let first = req.split("\r\n")[0]
-    let parts = first.split(" ")
-    if parts.len() < 2 { s.port.conns[i].respond(lane.page("400 Bad Request", "text/plain", "bad request", false), s.now); return }
-    let head_only = parts[0] == "HEAD"
-    let target = parts[1]
-    if target == "/health" {
-        let body = "{\"ok\":true,\"display\":\"${s.display}\",\"active\":${if s.active { "true" } else { "false" }},\"playing\":${if s.playing { "true" } else { "false" }},\"signed_in\":${if s.auth.signed_in() { "true" } else { "false" }},\"quality\":${s.quality_cap}}"
-        s.port.conns[i].respond(lane.page("200 OK", "application/json", body, head_only), s.now)
-        return
-    }
-    if target.starts_with("/thumb?") {
-        let cid = s.port.conns[i].id
-        if s.thumbs.serve(mut s.http, cid, target, s.now) is .Some(bytes) { s.reply_thumb(cid, bytes) }
-        return
-    }
-    s.port.conns[i].respond(lane.page("404 Not Found", "text/plain", "not found", head_only), s.now)
+/// Only Google's own pictures: this isn't a way to have us fetch anything.
+fn a_picture(url: [u8]) -> bool {
+    let .Some(u) = read_url(url) else { return false }
+    u.tls && (ends(u.host, ".ytimg.com") || ends(u.host, ".googleusercontent.com") || ends(u.host, ".ggpht.com"))
 }
 
 fn Server.take(mut s: Server) needs { lane.C, Net } {
-    let news = std.mem.take(mut s.port.inbox)
-    for n in news {
+    for n in std.mem.take(mut s.port.inbox) {
         for i in 0..s.port.conns.len() {
             if s.port.conns[i].id != n.conn { continue }
-            match n.what {
-                .Joined => (),
-                .Line => s.act(i, n.line),
-                .Request => s.serve_http(i, n.line),
-            }
+            if n.what == .Line { s.act(i, n.line) } else if n.what == .Request { s.on_request(i, n.line) }
             break
         }
     }
@@ -691,302 +466,214 @@ fn Server.take(mut s: Server) needs { lane.C, Net } {
     s.port.gone.clear()
 }
 
-fn Server.act(mut s: Server, i: u64, line: str) needs { lane.C, Net } {
-    let cid = s.port.conns[i].id
-    if line == "P" || line == "ping" { s.port.conns[i].say("P", s.now); return }
-    if line == "S" {
-        s.port.conns[i].more.ui = true
-        s.port.conns[i].say(s.state_line(), s.now)
-        if !s.related.is_empty() { s.port.conns[i].say(s.related_line(), s.now) }
-        if !s.home_json.is_empty() { s.port.conns[i].say(s.home_json, s.now) } else { s.fetch_home() }
-        if !s.subs_json.is_empty() { s.port.conns[i].say(s.subs_json, s.now) }
-        return
+fn is_on(b: [u8]) -> bool { b == b"on" || b == b"1" || b == b"true" }
+
+fn Server.seek(mut s: Server, ms: i64) needs { lane.C } {
+    let to = std.num.max(0, if s.video.dur > 0 { std.num.min(ms, s.video.dur) } else { ms })
+    s.order(seek_order(to))
+    s.pos_ms = to
+    s.pos_at = unix_ms()
+    s.tell_state()
+}
+
+/// The phone wants something: a word, and for some what it is about.
+fn Server.act(mut s: Server, i: u64, words: str) needs { lane.C, Net } {
+    let b: [u8] = words
+    let conn = s.port.conns[i].id
+    let (what, rest) = word(b)
+    if what.len() == b.len() { s.act_word(i, b); return }
+    if what == b"SEEK" { s.seek(a_number(rest, 0)) }
+    else if what == b"SEEK_REL" { s.seek(s.pos_ms + std.num.clamp(a_number(rest, 0), -1000000000000, 1000000000000)) }
+    else if what == b"VOL" { s.volume(a_number(rest, s.vol())) }
+    else if what == b"VOL_DELTA" { s.volume(s.vol() + std.num.clamp(a_number(rest, 0), -100, 100)) }
+    else if starts(b, "MUTE") { s.mute() }
+    else if what == b"PLAY" || what == b"PLAY_URL" {
+        let id = shared_video(rest)
+        if !id.is_empty() { s.play(id, 0, false) } else if what == b"PLAY_URL" { s.tell(conn, "E Could not find a YouTube video in that link") }
     }
-    if line == "HOME" { s.fetch_home(); return }
-    if line == "SUBS" { s.fetch_subs(); return }
-    if line == "TOGGLE" {
-        if !s.active { return }
-        s.playing = !s.playing
-        s.pos_at = unix_ms()
-        s.send_player_ipc("{\"command\":[\"set_property\",\"pause\",${if s.playing { "false" } else { "true" }}]}\n")
-        s.broadcast_state()
-        return
+    else if what == b"DISPLAY" {
+        let to = text_of(rest)
+        if (to != "omace" && to != "acephos") || to == s.display { return }
+        s.display = to
+        if s.id.is_empty() { s.tell_state(); return }
+        s.end_here()
+        s.end_there()
+        let (id, at) = (s.id.clone(), s.pos_ms)
+        if s.video.url.is_empty() { s.play(id, at, true) } else { s.load(at) }
     }
-    if line == "CLOSE" {
-        s.stop_all_players()
-        s.active = false; s.playing = false; s.loading = false
-        s.broadcast_state()
-        return
+    else if what == b"QUALITY" {
+        let q = std.num.clamp(a_number(rest, 1080), 0, 4294967295)
+        s.most = if q == 0 { 1080 } else { q }
+        let (id, at) = (s.id.clone(), s.pos_ms)
+        if s.active && !id.is_empty() { s.play(id, at, true) } else { s.tell_state() }
     }
-    if line == "NEXT" {
-        if !s.related.is_empty() {
-            let next_id = s.related[0].id.clone()
-            s.play_video(next_id, 0, false)
+    else if what == b"SPEED" {
+        s.speed = std.num.clamp(a_number(rest, 100), 25, 300)
+        if s.active { s.order(speed_order(s.speed)) }
+        s.tell_state()
+    }
+    else if what == b"CAPTION" {
+        let k = if rest == b"off" { -1 } else { a_number(rest, -2) }
+        if k == -1 || (k >= 0 && k < s.video.captions.len().to_i64()) {
+            s.caption = k
+            if s.active { s.order(captions_order(if k < 0 { "" } else { s.video.captions[k.to_u64()].url })) }
         }
-        return
+        s.tell_state()
     }
-    if line.starts_with("DISPLAY ") {
-        let target = line[8..line.len()].trim()
-        if (target == "omace" || target == "acephos") && target != s.display {
-            s.display = target
-            if !s.video_id.is_empty() && !s.cur_video_url.is_empty() {
-                let resume_ms = s.pos_ms
-                s.stop_all_players()
-                let v = s.cur_video_url.clone()
-                let a = s.cur_audio_url.clone()
-                let ua = s.cur_ua.clone()
-                s.launch_and_load(v, a, ua, resume_ms)
-            } else if !s.video_id.is_empty() {
-                let vid = s.video_id.clone()
-                let at = s.pos_ms
-                s.stop_all_players()
-                s.play_video(vid, at, true)
-            } else {
-                s.broadcast_state()
-            }
-        }
-        return
-    }
-    if line.starts_with("PLAY ") {
-        let vid = extract_yt_video_id(line[5..line.len()].trim())
-        if !vid.is_empty() { s.play_video(vid, 0, false) }
-        return
-    }
-    if line.starts_with("PLAY_URL ") {
-        let vid = extract_yt_video_id(line[9..line.len()].trim())
-        if !vid.is_empty() { s.play_video(vid, 0, false) }
-        else { s.say_to(cid, "E Could not find a YouTube video in that link") }
-        return
-    }
-    if line.starts_with("SEEK ") {
-        let ms = std.num.parse_i64(line[5..line.len()].trim()) ?? 0
-        let cl = std.num.max(0, if s.dur_ms > 0 { std.num.min(ms, s.dur_ms) } else { ms })
-        s.pos_ms = cl; s.pos_at = unix_ms()
-        s.send_player_ipc(build_seek_cmd(cl))
-        s.broadcast_state()
-        return
-    }
-    if line.starts_with("SEEK_REL ") {
-        let d = std.num.parse_i64(line[9..line.len()].trim()) ?? 0
-        let cl = std.num.max(0, if s.dur_ms > 0 { std.num.min(s.pos_ms + d, s.dur_ms) } else { s.pos_ms + d })
-        s.pos_ms = cl; s.pos_at = unix_ms()
-        s.send_player_ipc(build_seek_cmd(cl))
-        s.broadcast_state()
-        return
-    }
-    if line.starts_with("QUALITY ") {
-        let q = (std.num.parse_i64(line[8..line.len()].trim()) ?? 1080).to_u32()
-        s.quality_cap = if q == 0 { 1080 } else { q }
-        if s.active && !s.video_id.is_empty() {
-            let vid = s.video_id.clone()
-            let at = s.pos_ms
-            s.play_video(vid, at, true)
-        } else {
-            s.broadcast_state()
-        }
-        return
-    }
-    if line.starts_with("SPEED ") {
-        let sp = std.num.clamp(std.num.parse_i64(line[6..line.len()].trim()) ?? 100, 25, 300)
-        s.speed_100 = sp
-        if s.active { s.send_player_ipc(build_speed_cmd(sp)) }
-        s.broadcast_state()
-        return
-    }
-    if line.starts_with("CAPTION ") {
-        let arg = line[8..line.len()].trim()
-        if arg == "off" || arg == "-1" {
-            s.caption_idx = -1
-            if s.active { s.send_player_ipc(build_sub_cmd("")) }
-        } else {
-            let ci = std.num.parse_i64(arg) ?? -1
-            if ci >= 0 && ci.to_u64() < s.captions.len() {
-                s.caption_idx = ci
-                if s.active { s.send_player_ipc(build_sub_cmd(s.captions[ci.to_u64()].url)) }
-            }
-        }
-        s.broadcast_state()
-        return
-    }
-    if line.starts_with("SPONSORBLOCK ") {
-        let arg = line[13..line.len()].trim()
-        s.sponsorblock = arg == "on" || arg == "1" || arg == "true"
-        s.broadcast_state()
-        return
-    }
-    if line.starts_with("VOL ") {
-        let v = std.num.parse_i64(line[4..line.len()].trim()) ?? s.active_vol()
-        s.cmd_vol(v)
-        return
-    }
-    if line.starts_with("VOL_DELTA ") {
-        let d = std.num.parse_i64(line[10..line.len()].trim()) ?? 0
-        s.cmd_vol(s.active_vol() + d)
-        return
-    }
-    if line.starts_with("MUTE") {
-        let want = !s.muted
-        if want { s.cmd_vol(0) } else { s.cmd_vol(if s.pre_mute_vol > 0 { s.pre_mute_vol } else { 40 }) }
-        return
-    }
-    if line.starts_with("LIB ") {
-        if lane.split(line[4..line.len()].trim(), " ") is .Some((rid, tab)) { s.fetch_library(cid, rid, tab.trim()) }
-        return
-    }
-    if line.starts_with("PLAYLIST ") {
-        if lane.split(line[9..line.len()].trim(), " ") is .Some((rid, pid)) { s.fetch_playlist(cid, rid, pid.trim()) }
-        return
-    }
-    if line.starts_with("SUGGEST ") {
-        if lane.split(line[8..line.len()].trim(), " ") is .Some((rid, q)) { if !q.trim().is_empty() { s.fetch_suggest(cid, rid, q.trim()) } }
-        return
-    }
-    if line.starts_with("SEARCH ") {
-        if lane.split(line[7..line.len()].trim(), " ") is .Some((rid, q)) { if !q.trim().is_empty() { s.fetch_search(cid, rid, q.trim()) } }
-        return
-    }
-    if line.starts_with("RATE ") {
-        let parts = line[5..line.len()].trim().split(" ")
-        if parts.len() >= 2 && is_video_id(parts[0]) {
-            let r = parts[1]
-            if parts[0] == s.video_id { s.liked = r == "like"; s.disliked = r == "dislike"; s.broadcast_state() }
-            s.auth.reload_cookie()
-            if s.auth.signed_in() {
-                let ep = if r == "like" { "like/like" } else if r == "dislike" { "like/dislike" } else { "like/removelike" }
-                let rid = s.http.start("POST", "$YT_ORIGIN/youtubei/v1/$ep?prettyPrint=false", s.auth.yt_headers(), body_like(parts[0]), false, 10 * lane.SECOND, s.now)
-                if rid != 0 { s.api_jobs.push(ApiJob { req_id: rid, kind: .Action }) }
-            }
-        }
-        return
-    }
-    if line.starts_with("SUBSCRIBE ") {
-        let parts = line[10..line.len()].trim().split(" ")
-        if parts.len() >= 2 && !parts[0].is_empty() {
-            let sub = parts[1] == "1" || parts[1] == "true"
-            if parts[0] == s.channel_id { s.subscribed = sub; s.broadcast_state() }
-            s.auth.reload_cookie()
-            if s.auth.signed_in() {
-                let ep = if sub { "subscription/subscribe" } else { "subscription/unsubscribe" }
-                let rid = s.http.start("POST", "$YT_ORIGIN/youtubei/v1/$ep?prettyPrint=false", s.auth.yt_headers(), body_subscribe(parts[0]), false, 10 * lane.SECOND, s.now)
-                if rid != 0 { s.api_jobs.push(ApiJob { req_id: rid, kind: .Action }) }
-            }
-        }
-        return
-    }
-    if line.starts_with("WATCH_LATER ") {
-        let parts = line[12..line.len()].trim().split(" ")
-        if parts.len() >= 2 && is_video_id(parts[0]) {
-            let add = parts[1] == "1" || parts[1] == "true"
-            if parts[0] == s.video_id { s.watch_later = add; s.broadcast_state() }
-            s.auth.reload_cookie()
-            if s.auth.signed_in() {
-                let rid = s.http.start("POST", "$YT_ORIGIN/youtubei/v1/browse/edit_playlist?prettyPrint=false", s.auth.yt_headers(), body_watch_later(parts[0], add), false, 10 * lane.SECOND, s.now)
-                if rid != 0 { s.api_jobs.push(ApiJob { req_id: rid, kind: .Action }) }
-            }
-        }
-        return
+    else if what == b"SPONSORBLOCK" { s.skipping = is_on(rest); s.tell_state() }
+    else {
+        let (one, more) = word(rest)
+        if one.len() == 0 || one.len() == rest.len() { return }
+        s.act_two(conn, what, text_of(one), more)
     }
 }
 
-// ---------------------------------------------------------------- Event loop
+/// What the phone wants with two words or more: `one`, mostly what it calls its question, and `more`.
+fn Server.act_two(mut s: Server, conn: u64, what: [u8], one: str, more: [u8]) needs { lane.C, Net } {
+    let how = word(more).0
+    let yes = how == b"1" || how == b"true"
+    let j = Job { ask: .List, conn, tag: one.clone() }
+    if what == b"LIB" { s.browse(if more == b"wl" { "VLWL" } else if more == b"playlists" { "FEplaylist_aggregation" } else { "FEhistory" }, j) }
+    else if what == b"PLAYLIST" { s.browse(if starts(more, "VL") { text_of(more) } else { txt(["VL", more]) }, j) }
+    else if what == b"SEARCH" { s.ask("search", asking("{\"query\":", more, ","), 10, j) }
+    else if what == b"SUGGEST" {
+        let url = std.bytes.Bytes.with_capacity(200)
+        url.push_str("https://suggestqueries-clients6.youtube.com/complete/search?client=youtube&ds=yt&q=")
+        url_encode(mut url, more)
+        s.web.ask(false, url.view_of(), txt(["User-Agent: ", AGENT, "\r\n"]), "", false, 5 * lane.SECOND, s.now, Job { ask: .Suggest, ..j })
+        ()
+    }
+    else if what == b"RATE" {
+        if !is_video_id(one) { return }
+        if one == s.id { s.about.liked = how == b"like"; s.about.disliked = how == b"dislike"; s.tell_state() }
+        s.change(if how == b"like" { "like/like" } else if how == b"dislike" { "like/dislike" } else { "like/removelike" }, asking("{\"target\":{\"videoId\":", one, "},"))
+    }
+    else if what == b"SUBSCRIBE" {
+        if one == s.about.channel_id { s.about.subscribed = yes; s.tell_state() }
+        s.change(if yes { "subscription/subscribe" } else { "subscription/unsubscribe" }, asking("{\"channelIds\":[", one, "],"))
+    }
+    else if what == b"WATCH_LATER" {
+        if !is_video_id(one) { return }
+        if one == s.id { s.later = yes; s.tell_state() }
+        s.change("browse/edit_playlist", asking(if yes { "{\"playlistId\":\"WL\",\"actions\":[{\"action\":\"ACTION_ADD_VIDEO\",\"addedVideoId\":" } else { "{\"playlistId\":\"WL\",\"actions\":[{\"action\":\"ACTION_REMOVE_VIDEO_BY_VIDEO_ID\",\"removedVideoId\":" }, one, "}],"))
+    }
+}
+
+fn Server.mute(mut s: Server) needs { lane.C } { s.volume(if !s.muted { 0 } else if s.vol_before > 0 { s.vol_before } else { 40 }) }
+
+/// What the phone says in one word.
+fn Server.act_word(mut s: Server, i: u64, w: [u8]) needs { lane.C, Net } {
+    let now = s.now
+    if w == b"TOGGLE" {
+        if !s.active { return }
+        s.order(if s.playing { "{\"command\":[\"set_property\",\"pause\",true]}\n" } else { "{\"command\":[\"set_property\",\"pause\",false]}\n" })
+        s.playing = !s.playing
+        s.pos_at = unix_ms()
+        s.tell_state()
+    }
+    else if starts(w, "MUTE") { s.mute() }
+    else if w == b"P" || w == b"ping" { s.port.conns[i].say("P", now) }
+    else if w == b"S" {
+        s.port.conns[i].more.ui = true
+        s.port.conns[i].say(s.state_line(), now)
+        if !s.related_first.is_empty() { s.port.conns[i].say(s.related, now) }
+        if s.home_line.is_empty() { s.browse("FEwhat_to_watch", Job { ask: .Home }) } else { s.port.conns[i].say(s.home_line, now) }
+        if !s.subs_line.is_empty() { s.port.conns[i].say(s.subs_line, now) }
+    }
+    else if w == b"HOME" { s.browse("FEwhat_to_watch", Job { ask: .Home }) }
+    else if w == b"SUBS" { s.browse("FEsubscriptions", Job { ask: .Subs }) }
+    else if w == b"CLOSE" {
+        s.end_here()
+        s.end_there()
+        s.active = false
+        s.playing = false
+        s.loading = false
+        s.tell_state()
+    }
+    else if w == b"NEXT" { let id = s.related_first.clone(); s.play(id, 0, false) }
+}
+
+// The loop
 
 fn Server.on(mut s: Server, fd: i32, what: u32) needs { lane.C, Net } {
     if s.port.on(fd, what, s.now, { => Phone {} }) { s.take(); return }
-    if s.local_mpv.on(fd, what) {
-        let evs = s.local_mpv.drain()
-        for e in evs { s.on_player_event(e) }
-        return
-    }
-    if s.http.on(fd, what, s.now) {
-        let evs = s.http.drain()
-        for ev in evs { s.on_http_event(ev) }
-        return
-    }
-    if s.kids.find(fd) is .Some(k) { s.on_kid(k, fd, what); return }
+    if s.mpv.on(fd, what, mut s.room) { while s.mpv.next() is .Some(e) { s.heard(e) }; return }
+    if s.web.on(fd, s.now) is .Some(_) { s.settle(); return }
+    if s.kids.find(fd) is .Some(k) { s.on_kid(k, fd, what) }
 }
+fn Server.settle(mut s: Server) needs { lane.C, Net } { while s.web.done(s.now) is .Some(a) { s.on_answer(a) } }
 
+fn soonest(mut next: i64, at: i64) { next = std.num.min(next, at) }
+
+/// Does what is due. When something will be next.
 fn Server.tend(mut s: Server) -> i64 needs { lane.C, Net } {
     let next = lane.NEVER
-    if s.find_at <= s.now {
-        s.find_at = lane.NEVER
-        if s.kids.run(["tailscale", "ip", "-4"], KidAbout { kind: .Addressing }, false, true, s.now, 5 * lane.SECOND) == 0 {
-            s.find_at = s.now + 2 * lane.SECOND
+    if s.find_at <= s.now { s.find_at = if s.kids.run(["tailscale", "ip", "-4"], KidJob.new(.Address), false, true, s.now, 5 * lane.SECOND) == 0 { s.now + 2 * lane.SECOND } else { lane.NEVER } }
+    soonest(mut next, s.find_at)
+    if s.here != 0 && s.mpv.fd < 0 {
+        if s.mpv.connect_at <= s.now { s.mpv.connect(s.now) }
+        if s.mpv.fd < 0 { soonest(mut next, s.mpv.connect_at) }
+    }
+    if !s.testing && s.controls == 0 {
+        if s.controls_at <= s.now {
+            s.controls = s.kids.run(["duo", "controls"], KidJob.new(.Controls), true, true, s.now, lane.NEVER)
+            s.controls_at = s.now + 3 * lane.SECOND
         }
+        if s.controls == 0 { soonest(mut next, s.controls_at) }
     }
-    next = std.num.min(next, s.find_at)
-
-    if s.local_mpv_kid != 0 && s.local_mpv.fd < 0 {
-        if s.local_mpv.connect_at <= s.now { s.local_mpv.try_connect(s.now) }
-        if s.local_mpv.fd < 0 { next = std.num.min(next, s.local_mpv.connect_at) }
-    }
-
-    if !s.test_mode && s.ctrl_kid == 0 && s.ctrl_start_at <= s.now {
-        s.ctrl_kid = s.kids.run(["duo", "controls"], KidAbout { kind: .Controls }, true, true, s.now, lane.NEVER)
-        s.ctrl_start_at = s.now + 3 * lane.SECOND
-    }
-    if !s.test_mode && s.ctrl_kid == 0 { next = std.num.min(next, s.ctrl_start_at) }
-
     if s.warm_at <= s.now {
         s.warm_at = lane.NEVER
-        if !s.test_mode {
-            s.fetch_home()
-            s.fetch_subs()
-            s.kids.run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], KidAbout { kind: .InitVol }, false, true, s.now, 3 * lane.SECOND)
+        if !s.testing {
+            s.browse("FEwhat_to_watch", Job { ask: .Home })
+            s.browse("FEsubscriptions", Job { ask: .Subs })
+            s.kids.run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], KidJob.new(.Volume), false, true, s.now, 3 * lane.SECOND)
             ()
         }
     }
-    next = std.num.min(next, s.warm_at)
-
-    next = std.num.min(next, s.port.tend(s.now))
+    soonest(mut next, s.warm_at)
+    if s.trim_at <= s.now { s.trim_at = lane.NEVER; Net.trim(0); () }
+    soonest(mut next, s.trim_at)
+    soonest(mut next, s.port.tend(s.now))
     if !s.port.inbox.is_empty() || !s.port.gone.is_empty() { s.take() }
-    next = std.num.min(next, s.http.tend(s.now))
-    let evs = s.http.drain()
-    for ev in evs { s.on_http_event(ev) }
-    std.num.min(next, s.kids.tend(s.now))
+    soonest(mut next, s.web.tend(s.now))
+    s.settle()
+    soonest(mut next, s.kids.tend(s.now))
+    next
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, lane.C, Net } {
+    provide { lane.C, Net } {
         lane.stay_in_memory()
-        let env = [std.text.from_utf8_lossy(e) for e in std.os.environ_bytes()]
-        let home = std.sys.Env.var("HOME") ?? "/home/acephos"
-        let run_dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
-        let test_mode = (std.sys.Env.var("YT_TEST") ?? "") == "1"
-        let sock_path = std.sys.Env.var("YT_SOCK") ?? "$run_dir/apportd-yt-mpv-${lane.C.me()}.sock"
-        let cache_dir = "$home/.cache/apportd-yt"
+        lean_heap()
+        let env = lane.surroundings()
+        let home = lane.value_of(env, "HOME") ?? "/home/acephos"
+        let testing = (lane.value_of(env, "YT_TEST") ?? "") == "1"
         let ep = lane.C.epoll(0x80000)
         let now = lane.us()
-
-        let auth = Auth {}
-        auth.load(home)
-
+        let sock = lane.value_of(env, "YT_SOCK") ?? txt([lane.value_of(env, "XDG_RUNTIME_DIR") ?? "/tmp", "/apportd-yt-mpv-", num(lane.C.me().to_i64()), ".sock"])
         let s = Server {
-            now, ep, home: home.clone(), test_mode, cache_dir: cache_dir.clone(),
-            port: lane.Port { ep, name: "apportd-yt" },
-            kids: lane.Kids { ep, env },
-            http: HttpPool.new(ep),
-            auth,
-            thumbs: ThumbCache.new(home),
-            local_mpv: LocalMpv.new(ep, sock_path),
-            warm_at: now + 50 * lane.MS,
+            now, ep, testing, cache: txt([home, "/.cache/apportd-yt"])
+            port: lane.Port { ep, name: "apportd-yt" }
+            kids: lane.Kids { ep, environ: env.clone() }
+            web: Web.new<Job>(ep)
+            auth: Auth { path: lane.value_of(env, "YT_COOKIE_JSON") ?? txt([home, "/.config/refryt/browser.json"]), visitor_path: "" }
+            mpv: Mpv { ep, path: sock, silent: testing, wants: 3 }
+            warm_at: now + 50 * lane.MS
         }
-        if !test_mode {
-            if lane.slurp("$cache_dir/home.wire") is .Some(h) && h.starts_with("H ") { s.home_json = h }
-        }
-        if std.sys.Env.var("YT_BIND") is .Some(bind) {
+        s.auth.refresh()
+        if !testing && lane.slurp(txt([s.cache, "/home.wire"])) is .Some(h) && h.starts_with("H ") { s.home_line = h }
+        if lane.value_of(env, "YT_BIND") is .Some(bind) {
             let .Some(at) = lane.address(bind) else { lane.log("YT_BIND is no address"); return 1 }
             s.port.doors.push(lane.Door { at, name: bind })
             s.find_at = lane.NEVER
-        } else {
-            s.port.doors.push(lane.Door { at: lane.Address { port: net_port(PORT), ip: 0x0100007F }, name: "127.0.0.1:$PORT" })
-        }
+        } else { s.port.doors.push(lane.Door { at: lane.Address { port: net_port(PORT), ip: 0x0100007F }, name: txt(["127.0.0.1:", num(PORT.to_i64())]) }) }
 
         let on = lane.Events { at: [lane.Event {}; 64] }
         while true {
             s.now = lane.us()
             let next = s.tend()
-            let left = std.num.min(std.num.max(next - s.now, 0), 3600 * lane.SECOND)
-            let n = lane.C.wait(s.ep, mut on, 64, ((left + 999) / 1000).to_i32())
+            let left = std.num.clamp(next - s.now, 0, 3600 * lane.SECOND)
+            let n = lane.C.wait(ep, mut on, 64, ((left + 999) / 1000).to_i32())
             s.now = lane.us()
             for i in 0..std.num.max(n, 0).to_u64() { s.on(on.at[i].fd, on.at[i].what) }
         }

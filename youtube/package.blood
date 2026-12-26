@@ -3,12 +3,12 @@ Package {
     entry: "yt.main"
     ffi: Ffi {
         symbols: [
-            "TLS_client_method", "SSL_CTX_new", "SSL_CTX_free", "SSL_CTX_set_default_verify_paths"
+            "TLS_client_method", "SSL_CTX_new", "SSL_CTX_set_default_verify_paths", "SSL_CTX_load_verify_dir"
             "SSL_CTX_set_verify", "SSL_CTX_ctrl", "SSL_new", "SSL_free", "SSL_set_fd"
             "SSL_set1_host", "SSL_ctrl", "SSL_connect", "SSL_read", "SSL_write", "SSL_get_error", "SSL_shutdown"
             "SHA1"
             "libdeflate_alloc_decompressor", "libdeflate_gzip_decompress", "libdeflate_free_decompressor"
-            "unlink", "mkdir", "getsockname", "chmod", "malloc_trim"
+            "unlink", "mkdir", "getsockname", "chmod", "malloc_trim", "mallopt"
         ]
         linux: Link { libs: ["ssl", "crypto", "deflate"] }
     }

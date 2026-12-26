@@ -17,35 +17,6 @@ pub fn Client.agent(c: Client) -> str {
     }
 }
 
-pub struct Auth {
-    cookie: str = ""
-    sapisid: str = ""
-    visitor: str = ""
-    path: str = ""
-    visitor_path: str = ""
-    changed: i64 = 0 // when the cookie's file last did
-}
-pub fn Auth.in(a: Auth) -> bool { !a.cookie.is_empty() && !a.sapisid.is_empty() }
-
-/// The value of one of the cookies.
-pub fn cookie(all: [u8], name: [u8]) -> Option<[u8]> from { all } {
-    let at: u64 = 0
-    while at <= all.len() {
-        let p = trim(piece(all, mut at, ';'))
-        let k: u64 = 0
-        if trim(piece(p, mut k, '=')) == name && k <= p.len() { return .Some(trim(p[k..p.len()])) }
-    }
-    .None
-}
-/// A cookie as one line, with the consent that keeps the pages that ask for it away.
-pub fn clean_cookie(raw: [u8]) -> str {
-    let out = std.bytes.Bytes.with_capacity(raw.len() + 16)
-    let b = trim(raw)
-    for i in 0..b.len() { if b[i] != '\r' && b[i] != '\n' { out.push_byte(b[i]) } }
-    if !out.is_empty() && cookie(out.view_of(), "SOCS") is .None && cookie(out.view_of(), "CONSENT") is .None { out.push_str("; SOCS=CAI") }
-    line(move out)
-}
-
 pub fn Auth.load(env: str, home: str) -> Auth needs { lane.C } {
     let a = Auth { path: lane.value_of(env, "MUSIC_COOKIE_JSON") ?? txt([home, "/.config/refryt/browser.json"]), visitor_path: txt([home, "/.config/apportd-music/visitor"]) }
     a.refresh()
@@ -55,19 +26,6 @@ pub fn Auth.load(env: str, home: str) -> Auth needs { lane.C } {
     a
 }
 
-/// Reads the cookie again when its file has changed.
-pub fn Auth.refresh(mut a: Auth) needs { lane.C } {
-    let st = lane.Stat { w: [0; 18] }
-    if lane.C.stat(lane.z(a.path), mut st) != 0 || (st.w[11] == a.changed && !a.cookie.is_empty()) { return }
-    let .Some(txt) = lane.slurp(a.path) else { return }
-    let d = Doc.of(txt)
-    let v = d.get(1, "cookie")
-    if !d.is_text(v) { return }
-    a.cookie = clean_cookie(d.own(v))
-    a.sapisid = text_of(cookie(a.cookie, "SAPISID") ?? b"")
-    a.changed = st.w[11]
-}
-
 pub fn Auth.keep_visitor(mut a: Auth, v: str) needs { lane.C, Net } {
     if v.is_empty() || v == a.visitor { return }
     a.visitor = v.clone()
@@ -75,13 +33,11 @@ pub fn Auth.keep_visitor(mut a: Auth, v: str) needs { lane.C, Net } {
     ()
 }
 
-pub fn sapisid_hash(sapisid: str, now: u64) -> str needs { Net } { txt(["SAPISIDHASH ", num(now.to_i64()), "_", sha1_hex(txt([num(now.to_i64()), " ", sapisid, " ", YTM]))]) }
-
 /// The headers of the web player, signed in when we are.
 pub fn Auth.head(a: Auth) -> str needs { lane.C, Net } {
     let out = std.bytes.Bytes.with_capacity(700 + a.cookie.len())
     out.push_str(REMIX_HEAD)
-    if a.in() { add(mut out, [a.cookie, "\r\nAuthorization: ", sapisid_hash(a.sapisid, lane.unix()), "\r\nX-Goog-AuthUser: 0\r\n"]) } else { out.push_str("SOCS=CAI\r\n") }
+    if a.in() { add(mut out, [a.cookie, "\r\nAuthorization: ", sapisid_hash(a.sapisid, YTM, lane.unix()), "\r\nX-Goog-AuthUser: 0\r\n"]) } else { out.push_str("SOCS=CAI\r\n") }
     line(move out)
 }
 
@@ -145,22 +101,3 @@ pub fn player_number(b: [u8]) -> str {
     ""
 }
 
-/// The cookie as a file for yt-dlp, which only it can read.
-pub fn write_cookies(all: [u8], path: str) -> bool needs { lane.C, Net } {
-    let out = std.bytes.Bytes.with_capacity(all.len() + 1024)
-    out.push_str("# Netscape HTTP Cookie File\n")
-    let empty = out.len()
-    let at: u64 = 0
-    while at <= all.len() {
-        let p = trim(piece(all, mut at, ';'))
-        let k: u64 = 0
-        let name = trim(piece(p, mut k, '='))
-        if name.len() == 0 || k > p.len() { continue }
-        out.push_str(".youtube.com\tTRUE\t/\tTRUE\t2147483647\t")
-        out.push_bytes(name)
-        out.push_byte('\t')
-        out.push_bytes(trim(p[k..p.len()]))
-        out.push_byte('\n')
-    }
-    out.len() > empty && write_file(path, out.view_of(), 0x180)
-}

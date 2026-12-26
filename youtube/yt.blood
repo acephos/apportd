@@ -1,324 +1,34 @@
-/// YouTube authentication (browser cookie + SAPISIDHASH) and InnerTube WEB / WEB_REMIX request builders.
-/// Never logs or exposes raw cookie values.
+/// How YouTube is asked: as its own website for pages, signed in as the owner, and as the iPhone app YouTube makes for
+/// producers for a video, because that gets addresses that are good as they are, within 250 ms.
 namespace yt
 
-pub const YT_ORIGIN: str = "https://www.youtube.com"
-pub const YTM_ORIGIN: str = "https://music.youtube.com"
-pub const WEB_VER: str = "2.20260101.00.00"
-pub const WEB_REMIX_VER: str = "1.20261201.01.00"
-pub const WEB_UA: str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-pub const IOS_PROD_VER: str = "0.147.945"
-pub const IOS_PROD_UA: str = "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+pub const YOUTUBE: str = "https://www.youtube.com"
+pub const AGENT: str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+pub const PHONE_AGENT: str = "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+const HEAD: str = "Content-Type: application/json\r\nUser-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\r\nOrigin: https://www.youtube.com\r\nX-Origin: https://www.youtube.com\r\nReferer: https://www.youtube.com/\r\nX-Youtube-Client-Name: 1\r\nX-Youtube-Client-Version: 2.20260101.00.00\r\nAccept-Encoding: gzip\r\nCookie: "
+const CONTEXT: str = "\"context\":{\"client\":{\"hl\":\"en\",\"gl\":\"US\",\"clientName\":\"WEB\",\"clientVersion\":\"2.20260101.00.00\",\"utcOffsetMinutes\":0},\"user\":{\"lockedSafetyMode\":false},\"request\":{\"useSsl\":true}}}"
+pub const PHONE_HEAD: str = "Content-Type: application/json\r\nUser-Agent: com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)\r\nX-Youtube-Client-Name: 92\r\nX-Youtube-Client-Version: 0.147.945\r\nAccept-Encoding: gzip\r\n"
+pub const PHONE_CONTEXT: str = ",\"contentCheckOk\":true,\"racyCheckOk\":true,\"context\":{\"client\":{\"hl\":\"en\",\"gl\":\"US\",\"clientName\":\"IOS_PRODUCER\",\"clientVersion\":\"0.147.945\",\"userAgent\":\"com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)\",\"deviceMake\":\"Apple\",\"deviceModel\":\"iPhone16,2\",\"osName\":\"iPhone\",\"osVersion\":\"18.3.2.22D82\",\"utcOffsetMinutes\":0},\"user\":{\"lockedSafetyMode\":false},\"request\":{\"useSsl\":true}}}"
 
-pub struct Auth {
-    cookie: str = ""
-    sapisid: str = ""
-    cookie_path: str = ""
-    cookie_mtime: i64 = 0
+pub fn Auth.head(a: Auth) -> str needs { lane.C, Net } {
+    if !a.in() { return txt([HEAD, "SOCS=CAI\r\n"]) }
+    txt([HEAD, a.cookie, "\r\nAuthorization: ", sapisid_hash(a.sapisid, YOUTUBE, lane.unix()), "\r\nX-Goog-AuthUser: 0\r\n"])
 }
 
-pub fn extract_sapisid(cookie: str) -> str {
-    for part in cookie.split(";") {
-        if lane.split(part.trim(), "=") is .Some((k, v)) {
-            if k.trim() == "SAPISID" { return v.trim().clone() }
-        }
-    }
-    ""
-}
-
-pub fn normalize_cookie(raw: str) -> str {
-    let clean = raw.trim().replace("\r", "").replace("\n", "")
-    if clean.is_empty() { return "" }
-    let has_consent = false
-    for p in clean.split(";") {
-        if lane.split(p.trim(), "=") is .Some((k, _)) {
-            let n = k.trim()
-            if n == "SOCS" || n == "CONSENT" { has_consent = true }
-        }
-    }
-    if has_consent { clean } else { "$clean; SOCS=CAI" }
-}
-
-pub fn Auth.load(mut a: Auth, home: str) needs { lane.C, std.sys.Env } {
-    if a.cookie_path.is_empty() {
-        a.cookie_path = std.sys.Env.var("YT_COOKIE_JSON") ?? "$home/.config/refryt/browser.json"
-    }
-    a.reload_cookie()
-}
-
-pub fn Auth.reload_cookie(mut a: Auth) needs { lane.C } {
-    let st = lane.Stat { w: [0; 18] }
-    if lane.C.stat(lane.z(a.cookie_path), mut st) != 0 { return }
-    let mtime = st.w[11]
-    if mtime == a.cookie_mtime && !a.cookie.is_empty() { return }
-    let .Some(txt) = lane.slurp(a.cookie_path) else { return }
-    try {
-        let c = std.json.Cursor.new(txt)
-        if c.get_field("cookie")? is .Some(v) && v.kind()? is .Str {
-            a.cookie = normalize_cookie(v.as_str()?)
-            a.sapisid = extract_sapisid(a.cookie)
-            a.cookie_mtime = mtime
-        }
-    } catch { _ => () }
-}
-
-pub fn Auth.signed_in(a: Auth) -> bool { !a.cookie.is_empty() && !a.sapisid.is_empty() }
-
-pub fn sapisid_hash(sapisid: str, origin: str, unix_sec: u64) -> str needs { Net } {
-    let h = sha1_hex("$unix_sec $sapisid $origin")
-    "SAPISIDHASH ${unix_sec}_$h"
-}
-
-/// Headers for `www.youtube.com/youtubei/v1/...` (Home, Subscriptions, History, Search, Next, Likes, Subscribe).
-pub fn Auth.yt_headers(a: Auth) -> Vec<(str, str)> needs { lane.C, Net } {
-    let h: Vec<(str, str)> = [
-        ("Content-Type", "application/json")
-        ("User-Agent", WEB_UA)
-        ("Origin", YT_ORIGIN)
-        ("X-Origin", YT_ORIGIN)
-        ("Referer", "$YT_ORIGIN/")
-        ("X-Youtube-Client-Name", "1")
-        ("X-Youtube-Client-Version", WEB_VER)
-        ("Accept-Encoding", "gzip")
-    ]
-    if a.signed_in() {
-        h.push(("Cookie", a.cookie.clone()))
-        h.push(("Authorization", sapisid_hash(a.sapisid, YT_ORIGIN, lane.unix())))
-        h.push(("X-Goog-AuthUser", "0"))
-    } else {
-        h.push(("Cookie", "SOCS=CAI"))
-    }
-    h
-}
-
-/// Headers for `music.youtube.com/youtubei/v1/player` (WEB_REMIX returns signatureCipher for 2160p/1440p/1080p + Opus!).
-pub fn Auth.player_headers(a: Auth) -> Vec<(str, str)> needs { lane.C, Net } {
-    let h: Vec<(str, str)> = [
-        ("Content-Type", "application/json")
-        ("User-Agent", WEB_UA)
-        ("Origin", YTM_ORIGIN)
-        ("X-Origin", YTM_ORIGIN)
-        ("Referer", "$YTM_ORIGIN/")
-        ("X-Youtube-Client-Name", "67")
-        ("X-Youtube-Client-Version", WEB_REMIX_VER)
-        ("Accept-Encoding", "gzip")
-    ]
-    if a.signed_in() {
-        h.push(("Cookie", a.cookie.clone()))
-        h.push(("Authorization", sapisid_hash(a.sapisid, YTM_ORIGIN, lane.unix())))
-        h.push(("X-Goog-AuthUser", "0"))
-    } else {
-        h.push(("Cookie", "SOCS=CAI"))
-    }
-    h
-}
-
-pub fn web_context() -> str {
-    "{\"client\":{\"hl\":\"en\",\"gl\":\"US\",\"clientName\":\"WEB\",\"clientVersion\":\"$WEB_VER\",\"utcOffsetMinutes\":0},\"user\":{\"lockedSafetyMode\":false},\"request\":{\"useSsl\":true}}"
-}
-
-pub fn web_remix_context() -> str {
-    "{\"client\":{\"hl\":\"en\",\"gl\":\"US\",\"clientName\":\"WEB_REMIX\",\"clientVersion\":\"$WEB_REMIX_VER\",\"utcOffsetMinutes\":0},\"user\":{\"lockedSafetyMode\":false},\"request\":{\"useSsl\":true}}"
-}
-
-pub fn body_browse(browse_id: str, params: str) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(256)
-    out.push_str("{\"browseId\":"); lane.quote(mut out, browse_id)
-    if !params.is_empty() { out.push_str(",\"params\":"); lane.quote(mut out, params) }
-    out.push_str(",\"context\":"); out.push_str(web_context()); out.push_byte('}')
-    std.bytes.Bytes.into_vec(move out)
-}
-
-pub fn body_search(query: str) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(256)
-    out.push_str("{\"query\":"); lane.quote(mut out, query)
-    out.push_str(",\"context\":"); out.push_str(web_context()); out.push_byte('}')
-    std.bytes.Bytes.into_vec(move out)
-}
-
-pub fn body_next(video_id: str) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(256)
-    out.push_str("{\"videoId\":"); lane.quote(mut out, video_id)
-    out.push_str(",\"context\":"); out.push_str(web_context()); out.push_byte('}')
-    std.bytes.Bytes.into_vec(move out)
-}
-
-pub fn body_player(video_id: str, sts: u64) -> Vec<u8> {
+/// `before`, a text, `after`, and then who asks.
+pub fn asking(before: str, a: [u8], after: str) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(384)
-    out.push_str("{\"videoId\":"); lane.quote(mut out, video_id)
-    out.push_str(",\"contentCheckOk\":true,\"racyCheckOk\":true,\"playbackContext\":{\"contentPlaybackContext\":{\"html5Preference\":\"HTML5_PREF_WANTS\"")
-    if sts > 0 { out.push_str(",\"signatureTimestamp\":"); out.push_u64(sts) }
-    out.push_str("}},\"context\":"); out.push_str(web_remix_context()); out.push_byte('}')
-    std.bytes.Bytes.into_vec(move out)
+    put(mut out, before, a)
+    add(mut out, [after, CONTEXT])
+    out
 }
 
-/// Builds headers + JSON body for `IOS_PRODUCER` `youtubei/v1/player` (fast ~250 ms direct URLs for ALL YouTube videos!).
-pub fn ios_producer_player_request(video_id: str) -> (Vec<(str, str)>, Vec<u8>) {
-    let h: Vec<(str, str)> = [
-        ("Content-Type", "application/json")
-        ("User-Agent", IOS_PROD_UA)
-        ("X-Youtube-Client-Name", "92")
-        ("X-Youtube-Client-Version", IOS_PROD_VER)
-        ("Accept-Encoding", "gzip")
-    ]
-    let out = std.bytes.Bytes.with_capacity(512)
-    out.push_str("{\"videoId\":"); lane.quote(mut out, video_id)
-    out.push_str(",\"contentCheckOk\":true,\"racyCheckOk\":true,\"context\":{\"client\":{\"hl\":\"en\",\"gl\":\"US\",\"clientName\":\"IOS_PRODUCER\",\"clientVersion\":\"$IOS_PROD_VER\",\"userAgent\":")
-    lane.quote(mut out, IOS_PROD_UA)
-    out.push_str(",\"deviceMake\":\"Apple\",\"deviceModel\":\"iPhone16,2\",\"osName\":\"iPhone\",\"osVersion\":\"18.3.2.22D82\",\"utcOffsetMinutes\":0},\"user\":{\"lockedSafetyMode\":false},\"request\":{\"useSsl\":true}}}")
-    (h, std.bytes.Bytes.into_vec(move out))
-}
-
-/// Writes a temporary Netscape cookie jar (0600) for signed-in yt-dlp fallback (4K/1440p or age-gated videos).
-pub fn write_netscape_cookies(cookie: str, path: str) -> bool needs { lane.C, Net } {
-    if cookie.is_empty() { return false }
-    let out = std.bytes.Bytes.with_capacity(cookie.len() + 256)
-    out.push_str("# Netscape HTTP Cookie File\n")
-    let any = false
-    for pair in cookie.split(";") {
-        if lane.split(pair.trim(), "=") is .Some((k, v)) {
-            let name = k.trim()
-            if !name.is_empty() {
-                out.push_str(".youtube.com\tTRUE\t/\tTRUE\t2147483647\t$name\t${v.trim()}\n")
-                any = true
-            }
-        }
-    }
-    if !any { return false }
-    write_file_mode(path, out, 0x180)
-}
-
-pub fn body_like(video_id: str) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(256)
-    out.push_str("{\"target\":{\"videoId\":"); lane.quote(mut out, video_id)
-    out.push_str("},\"context\":"); out.push_str(web_context()); out.push_byte('}')
-    std.bytes.Bytes.into_vec(move out)
-}
-
-pub fn body_subscribe(channel_id: str) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(256)
-    out.push_str("{\"channelIds\":["); lane.quote(mut out, channel_id)
-    out.push_str("],\"context\":"); out.push_str(web_context()); out.push_byte('}')
-    std.bytes.Bytes.into_vec(move out)
-}
-
-pub fn body_watch_later(video_id: str, add: bool) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(320)
-    out.push_str("{\"playlistId\":\"WL\",\"actions\":[")
-    if add {
-        out.push_str("{\"action\":\"ACTION_ADD_VIDEO\",\"addedVideoId\":"); lane.quote(mut out, video_id); out.push_byte('}')
-    } else {
-        out.push_str("{\"action\":\"ACTION_REMOVE_VIDEO_BY_VIDEO_ID\",\"removedVideoId\":"); lane.quote(mut out, video_id); out.push_byte('}')
-    }
-    out.push_str("],\"context\":"); out.push_str(web_context()); out.push_byte('}')
-    std.bytes.Bytes.into_vec(move out)
-}
-
-// ---------------------------------------------------------------- URL helpers
-
-fn hex_val(c: u8) -> i32 {
-    if c >= '0' && c <= '9' { (c - '0').to_i32() }
-    else if c >= 'a' && c <= 'f' { (c - 'a' + 10).to_i32() }
-    else if c >= 'A' && c <= 'F' { (c - 'A' + 10).to_i32() }
-    else { -1 }
-}
-
-pub fn url_decode(s: str) -> str {
-    let b: [u8] = s
-    let out = std.bytes.Bytes.with_capacity(b.len())
-    let i: u64 = 0
-    while i < b.len() {
-        if b[i] == '+' { out.push_byte(' '); i += 1 }
-        else if b[i] == '%' && i + 2 < b.len() {
-            let hi = hex_val(b[i + 1])
-            let lo = hex_val(b[i + 2])
-            if hi >= 0 && lo >= 0 { out.push_byte(((hi << 4) | lo).to_u8()); i += 3 }
-            else { out.push_byte(b[i]); i += 1 }
-        } else { out.push_byte(b[i]); i += 1 }
-    }
-    out.to_str() ?? s.clone()
-}
-
-pub fn url_encode(s: str) -> str {
-    let hex: [u8] = "0123456789ABCDEF"
-    let b: [u8] = s
-    let out = std.bytes.Bytes.with_capacity(b.len() + 16)
-    for i in 0..b.len() {
-        let c = b[i]
-        let safe = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~'
-        if safe { out.push_byte(c) }
-        else { out.push_byte('%'); out.push_byte(hex[(c >> 4).to_u64()]); out.push_byte(hex[(c & 15).to_u64()]) }
-    }
-    out.to_str() ?? ""
-}
-
-pub fn set_query_param(url: str, key: str, val: str) -> str {
-    let enc = url_encode(val)
-    for sep in ["&$key=", "?$key="] {
-        let p = url.find(sep) catch { NotFound {} => url.len() }
-        if p < url.len() {
-            let vstart = p + sep.len()
-            let vend = vstart
-            let b: [u8] = url
-            while vend < b.len() && b[vend] != '&' { vend += 1 }
-            return "${url[0..vstart]}$enc${url[vend..url.len()]}"
-        }
-    }
-    let join = if url.contains("?") { "&" } else { "?" }
-    "$url$join$key=$enc"
-}
-
-pub fn get_query_param(qs: str, key: str) -> str {
-    let body = if lane.split(qs, "?") is .Some((_, rest)) { rest } else { qs.clone() }
-    for part in body.split("&") {
-        if lane.split(part, "=") is .Some((k, v)) {
-            if k == key { return url_decode(v) }
-        }
-    }
-    ""
-}
-
-pub fn extract_player_id(raw: str) -> str {
-    for mark in ["player\\/", "player/"] {
-        let p = raw.find(mark) catch { NotFound {} => raw.len() }
-        if p < raw.len() {
-            let start = p + mark.len()
-            let end = start
-            let b: [u8] = raw
-            while end < b.len() {
-                let c = b[end]
-                let hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
-                if !hex { break }
-                end += 1
-            }
-            if end >= start + 6 && end <= start + 16 { return raw[start..end].clone() }
-        }
-    }
-    ""
-}
-
-pub fn is_video_id(s: str) -> bool {
-    let b: [u8] = s
-    if b.len() != 11 { return false }
-    for i in 0..11u64 {
-        let c = b[i]
-        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
-        if !ok { return false }
-    }
-    true
-}
-
-pub fn extract_yt_video_id(raw: str) -> str {
-    if is_video_id(raw.trim()) { return raw.trim() }
+/// The video in a link somebody shared, or in its own name.
+pub fn shared_video(b: [u8]) -> str {
+    if is_video_id(trim(b)) { return text_of(trim(b)) }
     for mark in ["?v=", "&v=", "youtu.be/", "/shorts/", "/live/"] {
-        let p = raw.find(mark) catch { NotFound {} => raw.len() }
-        if p < raw.len() {
-            let at = p + mark.len()
-            if at + 11 <= raw.len() {
-                let cand = raw[at..at + 11].clone()
-                if is_video_id(cand) { return cand }
-            }
-        }
+        let p = seek(b, mark) + mark.len()
+        if p + 11 <= b.len() && is_video_id(b[p..p + 11]) { return text_of(b[p..p + 11]) }
     }
     ""
 }

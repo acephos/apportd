@@ -39,14 +39,6 @@ pub fn Doc.runs_at(mut d: Doc, v: u32, path: [u8]) -> Span { let t = d.at(v, pat
 pub fn Doc.words_at(mut d: Doc, v: u32, path: [u8]) -> Span { let t = d.at(v, path); d.words(t) }
 pub fn Doc.keep(mut d: Doc, s: [u8]) -> Span { let from = d.mark(); d.text.push_bytes(s); d.since(from) }
 
-/// Only digits, as a number; -1 for anything else.
-pub fn whole(b: [u8]) -> i64 {
-    if b.len() == 0 || b.len() > 11 { return -1 }
-    let n: i64 = 0
-    for i in 0..b.len() { if !lane.digit(b[i]) { return -1 }; n = n * 10 + (b[i] - '0').to_i64() }
-    n
-}
-
 /// "3:45" or "1:02:10" in seconds; 0 when it is no duration.
 pub fn duration(s: [u8]) -> u64 {
     let b = trim(s)
@@ -270,7 +262,6 @@ fn Doc.says_name(d: Doc, v: u32, name: [u8]) -> bool { d.named(v - 1, name) }
 
 // Whole answers, as the phone gets them
 
-pub fn holds(all: Vec<str>, id: [u8]) -> bool { for s in all { let b: [u8] = s; if b == id { return true } }; false }
 
 pub fn song_json(mut out: std.bytes.Bytes, id: [u8], title: [u8], artist: [u8], album: [u8], dur: u64, art: [u8], liked: bool, set: [u8]) {
     put(mut out, "{\"id\":", id)
@@ -754,72 +745,6 @@ pub fn Doc.ytdlp(mut d: Doc, id: str) -> Option<(Stream, Item)> {
 
 // Addresses
 
-/// With `%xx` and `+` undone.
-pub fn url_decode(b: [u8]) -> str {
-    let out = std.bytes.Bytes.with_capacity(b.len())
-    let i: u64 = 0
-    while i < b.len() {
-        let c = b[i]
-        if c == '%' && i + 2 < b.len() && hex(b[i + 1]) < 16 && hex(b[i + 2]) < 16 {
-            c = (hex(b[i + 1]) * 16 + hex(b[i + 2])).to_u8()
-            i += 2
-        } else if c == '+' { c = ' ' }
-        out.push_byte(c)
-        i += 1
-    }
-    line(move out)
-}
-
-pub fn url_encode(mut out: std.bytes.Bytes, b: [u8]) {
-    for i in 0..b.len() {
-        let c = b[i]
-        let l = c | 32
-        if (l >= 'a' && l <= 'z') || lane.digit(c) || c == '-' || c == '_' || c == '.' || c == '~' { out.push_byte(c) } else {
-            out.push_byte('%')
-            out.push_byte(hex_digit(c >> 4))
-            out.push_byte(hex_digit(c & 15))
-        }
-    }
-}
-
-/// The value of `key` in an address or a form, undone.
-pub fn param(q: [u8], key: [u8]) -> str {
-    let at = std.bytes.find_byte(q, 0, q.len(), '?') + 1
-    if at > q.len() { at = 0 }
-    while at <= q.len() {
-        let p = piece(q, mut at, '&')
-        if p.len() > key.len() && p[key.len()] == '=' && starts(p, key) { return url_decode(p[key.len() + 1..p.len()]) }
-    }
-    ""
-}
-
-/// The address with `key` set to `val`.
-pub fn with_param(url: [u8], key: str, val: [u8]) -> str {
-    let out = std.bytes.Bytes.with_capacity(url.len() + val.len() + 16)
-    let from = url.len()
-    let there = false
-    for sep in [txt(["&", key, "="]), txt(["?", key, "="])] {
-        let p = seek(url, sep)
-        if p < url.len() { from = p + sep.len(); there = true; break }
-    }
-    out.push_bytes(url[0..from])
-    if !there { add(mut out, [if seek(url, "?") < url.len() { "&" } else { "?" }, key, "="]) }
-    url_encode(mut out, val)
-    out.push_bytes(url[std.bytes.find_byte(url, from, url.len(), '&')..url.len()])
-    line(move out)
-}
-
-/// The `expire` of an address of YouTube's.
-pub fn expiry(url: [u8]) -> u64 {
-    for mark in ["&expire=", "?expire="] {
-        let p = seek(url, mark) + mark.len()
-        let end = p
-        while end < url.len() && lane.digit(url[end]) { end += 1 }
-        if end > p { return std.num.max(whole(url[p..end]), 0).to_u64() }
-    }
-    0
-}
-
 /// A picture of Google's as a square JPEG of `size`.
 pub fn sized(url: [u8], size: str) -> str {
     if seek(url, "lh3.googleusercontent.com") == url.len() && seek(url, "yt3.ggpht.com") == url.len() { return text_of(url) }
@@ -834,12 +759,6 @@ pub fn sized(url: [u8], size: str) -> str {
     out.push_bytes(url[0..cut])
     add(mut out, ["=w", size, "-h", size, "-l90-rj"])
     line(move out)
-}
-
-pub fn is_video_id(b: [u8]) -> bool {
-    if b.len() != 11 { return false }
-    for i in 0..11u64 { let c = b[i]; let l = c | 32; if !((l >= 'a' && l <= 'z') || lane.digit(c) || c == '-' || c == '_') { return false } }
-    true
 }
 
 /// The song in a link somebody shared, "" when there is none.

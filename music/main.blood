@@ -1016,10 +1016,6 @@ fn Server.take(mut s: Server) needs { lane.C, Net } {
     s.port.gone.clear()
 }
 
-/// The first word of `b`, and what is behind it.
-fn word(b: [u8]) -> ([u8], [u8]) from { b } { let n = std.bytes.find_byte(b, 0, b.len(), ' '); (b[0..n], if n < b.len() { trim(b[n + 1..b.len()]) } else { b[n..n] }) }
-fn a_number(b: [u8], else_: i64) -> i64 { std.num.parse_i64(text_of(b)) ?? else_ }
-
 /// The phone wants something: a word, and for some what it is about.
 fn Server.act(mut s: Server, i: u64, words: str) needs { lane.C, Net } {
     let b: [u8] = words

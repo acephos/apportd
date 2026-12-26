@@ -12,6 +12,7 @@ pub struct Mpv {
     got: std.bytes.Bytes = std.bytes.Bytes.new()
     read: u64 = 0 // how much of `got` was taken
     out: std.bytes.Bytes = std.bytes.Bytes.new()
+    wants: i64 = 6 // how many of the things it can tell we want to hear of
     hold: bool = false // several orders are to go together
     waiting: Vec<str> = [] // what it is to do once it listens
 }
@@ -51,6 +52,7 @@ pub fn Mpv.connect(mut m: Mpv, now: i64) needs { lane.C } {
     lane.C.watch(m.ep, 1, m.fd, lane.Event { what: lane.IN, fd: m.fd })
     let n: i64 = 0
     for what in ["pause", "time-pos", "duration", "idle-active", "eof-reached", "playlist-pos"] {
+        if n == m.wants { break }
         n += 1
         put_num(mut m.out, "{\"command\":[\"observe_property\",", n)
         put(mut m.out, ",", what)
@@ -61,7 +63,7 @@ pub fn Mpv.connect(mut m: Mpv, now: i64) needs { lane.C } {
 }
 
 /// One line for it, which `flush` sends.
-fn Mpv.say(mut m: Mpv, words: str) {
+pub fn Mpv.say(mut m: Mpv, words: str) {
     if m.fd >= 0 { m.out.push_str(words); return }
     if m.waiting.len() > 8 { let _ = try m.waiting.remove(0) }
     m.waiting.push(words.clone())
@@ -94,7 +96,7 @@ pub fn Mpv.gain(mut m: Mpv, tenths: i64) needs { lane.C } {
     m.order(txt(["\"set_property\",\"af\",\"lavfi=[volume=", if t < 0 { "-" } else { "" }, num(t.abs() / 10), ".", num(t.abs() % 10), "dB]\""]))
 }
 pub fn Mpv.seek(mut m: Mpv, ms: i64) needs { lane.C } { m.order(txt(["\"seek\",", seconds(ms), ",\"absolute\""])) }
-fn seconds(ms: i64) -> str { let r = std.num.max(ms % 1000, 0); txt([num(ms / 1000), ".", num(r / 100), num(r / 10 % 10), num(r % 10)]) }
+pub fn seconds(ms: i64) -> str { let r = std.num.max(ms % 1000, 0); txt([num(ms / 1000), ".", num(r / 100), num(r / 10 % 10), num(r % 10)]) }
 
 /// Something happens at its socket: whether that was ours. `next` gives what it said.
 pub fn Mpv.on(mut m: Mpv, fd: i32, what: u32, mut room: Vec<u8>) -> bool needs { lane.C } {
@@ -121,7 +123,7 @@ pub fn Mpv.next(mut m: Mpv) -> Option<Said> needs { lane.C } {
     .None
 }
 
-fn hear(b: [u8]) -> Option<Said> {
+pub fn hear(b: [u8]) -> Option<Said> {
     if !lane.is_object(b) { return .None }
     let event = lane.inside(lane.field(b, "event"))
     if event == b"end-file" { return if lane.inside(lane.field(b, "reason")) == b"eof" { .Some(.Over) } else { .None } }
