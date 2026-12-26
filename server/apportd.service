@@ -8,6 +8,7 @@ ExecStart=%h/.local/bin/apportd-server
 Restart=always
 RestartSec=1
 # A tap comes before builds and other agents.
+MemorySwapMax=0
 CPUWeight=1000
 
 [Install]
