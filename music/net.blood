@@ -99,7 +99,7 @@ pub fn make_dirs(path: str) needs { Net } {
 
 /// Puts a new file in the place of the one at `path`, whole or not at all. The folder is made when it is missing.
 pub fn write_file(path: str, data: [u8], mode: u32) -> bool needs { lane.C, Net } {
-    let beside = lane.z("$path.tmp.${lane.C.me()}")
+    let beside = lane.z(txt([path, ".tmp.", num(lane.C.me().to_i64())]))
     let fd = lane.C.open(beside, 0x80241, mode) // O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC
     if fd < 0 { make_dirs(folder(path)); fd = lane.C.open(beside, 0x80241, mode) }
     if fd < 0 { return false }

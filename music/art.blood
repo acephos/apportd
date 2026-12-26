@@ -15,9 +15,9 @@ pub fn cover(dir: str, target: [u8]) -> Option<(str, str)> needs { Net } {
     let url = param(q, "u")
     if !a_cover(url) { return .None }
     let url = sized(url, if whole(param(q, "s")) >= 400 { "544" } else { "240" })
-    .Some((url.clone(), "$dir/art/${sha1_hex(url)}.jpg"))
+    .Some((url.clone(), txt([dir, "/art/", sha1_hex(url), ".jpg"])))
 }
 
 pub fn picture_head(size: u64) -> str {
-    "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: $size\r\nCache-Control: public, max-age=86400\r\nConnection: close\r\n\r\n"
+    txt(["HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: ", num(size.to_i64()), "\r\nCache-Control: public, max-age=86400\r\nConnection: close\r\n\r\n"])
 }

@@ -54,13 +54,13 @@ pub fn Passer.start(ep: i32, now: i64) -> Passer needs { lane.C, Net } {
     let len = lane.Int { v: 16 }
     Net.sockname(fd, mut at, mut len)
     p.fd = fd
-    p.before = "http://127.0.0.1:${net_port(at.port)}/${lane.C.me()}x${now % 1000000007}/"
+    p.before = txt(["http://127.0.0.1:", num(net_port(at.port).to_i64()), "/", num(lane.C.me().to_i64()), "x", num(now % 1000000007), "/"])
     lane.C.watch(ep, 1, fd, lane.Event { what: lane.IN, fd })
     p
 }
 
 /// Where mpv finds a song.
-pub fn Passer.url(p: Passer, id: str) -> str { "${p.before}$id" }
+pub fn Passer.url(p: Passer, id: str) -> str { txt([p.before, id]) }
 pub fn Passer.find(p: Passer, id: [u8]) -> Option<u64> { for i in 0..p.all.len() { let b: [u8] = p.all[i].stream.id; if b == id { return .Some(i) } }; .None }
 /// Whether its beginning lies here.
 pub fn Passer.has(p: Passer, id: str) -> bool { if p.find(id) is .Some(i) { p.all[i].had && !p.all[i].head.is_empty() } else { false } }
@@ -88,7 +88,7 @@ pub fn Passer.know(mut p: Passer, move s: Stream, now: i64) -> u64 {
     p.all.len() - 1
 }
 
-fn range(s: Stream, from: u64, to: u64) -> str { "User-Agent: ${s.agent()}\r\nRange: bytes=$from-$to\r\n" }
+fn range(s: Stream, from: u64, to: u64) -> str { txt(["User-Agent: ", s.agent(), "\r\nRange: bytes=", num(from.to_i64()), "-", num(to.to_i64()), "\r\n"]) }
 
 /// Fetches the beginning of song `i`.
 pub fn Passer.warm(mut p: Passer, mut web: Web<Job>, i: u64, now: i64) needs { lane.C, Net } {
@@ -180,8 +180,8 @@ fn Passer.answer(mut p: Passer, i: u64, now: i64) needs { lane.C } {
     p.ears[i].song = p.all[s].stream.id.clone()
     p.ears[i].end = to
     add(mut p.ears[i].out, ["HTTP/1.1 ", if ranged { "206 Partial Content" } else { "200 OK" }, "\r\nContent-Type: ", p.all[s].stream.mime, "\r\nAccept-Ranges: bytes\r\n"])
-    if ranged { add(mut p.ears[i].out, ["Content-Range: bytes $from-${to - 1}/$total\r\n"]) }
-    add(mut p.ears[i].out, ["Content-Length: ${to - from}\r\nConnection: close\r\n\r\n"])
+    if ranged { add(mut p.ears[i].out, ["Content-Range: bytes ", num(from.to_i64()), "-", num(to.to_i64() - 1), "/", num(total.to_i64()), "\r\n"]) }
+    add(mut p.ears[i].out, ["Content-Length: ", num((to - from).to_i64()), "\r\nConnection: close\r\n\r\n"])
     // What lies here goes at once, straight from where it is.
     let here = std.num.min(p.all[s].head.len(), to)
     if p.all[s].had && from < here {

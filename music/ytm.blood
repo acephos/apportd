@@ -46,10 +46,10 @@ pub fn clean_cookie(raw: [u8]) -> str {
     line(move out)
 }
 
-pub fn Auth.load(home: str) -> Auth needs { lane.C, std.sys.Env } {
-    let a = Auth { path: std.sys.Env.var("MUSIC_COOKIE_JSON") ?? "$home/.config/refryt/browser.json", visitor_path: "$home/.config/apportd-music/visitor" }
+pub fn Auth.load(env: str, home: str) -> Auth needs { lane.C } {
+    let a = Auth { path: lane.value_of(env, "MUSIC_COOKIE_JSON") ?? txt([home, "/.config/refryt/browser.json"]), visitor_path: txt([home, "/.config/apportd-music/visitor"]) }
     a.refresh()
-    for p in [a.visitor_path.clone(), "$home/.config/refryt/visitor"] {
+    for p in [a.visitor_path.clone(), txt([home, "/.config/refryt/visitor"])] {
         if a.visitor.is_empty() { a.visitor = text_of(trim(lane.slurp(p) ?? "")) }
     }
     a
@@ -75,7 +75,7 @@ pub fn Auth.keep_visitor(mut a: Auth, v: str) needs { lane.C, Net } {
     ()
 }
 
-pub fn sapisid_hash(sapisid: str, now: u64) -> str needs { Net } { "SAPISIDHASH ${now}_${sha1_hex("$now $sapisid $YTM")}" }
+pub fn sapisid_hash(sapisid: str, now: u64) -> str needs { Net } { txt(["SAPISIDHASH ", num(now.to_i64()), "_", sha1_hex(txt([num(now.to_i64()), " ", sapisid, " ", YTM]))]) }
 
 /// The headers of the web player, signed in when we are.
 pub fn Auth.head(a: Auth) -> str needs { lane.C, Net } {

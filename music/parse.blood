@@ -363,7 +363,7 @@ pub fn Doc.playlists(mut d: Doc, mut out: std.bytes.Bytes) {
         let id = d.see(c.id)
         if one_of(id, ["VLLM", "LM", "VLSE", "SE"]) || !(c.kind == .Playlist || starts(id, "VL") || starts(id, "PL")) { continue }
         let own = text_of(id)
-        put(mut out, "},{\"id\":", if starts(id, "VL") { own } else { "VL$own" })
+        put(mut out, "},{\"id\":", if starts(id, "VL") { own } else { txt(["VL", own]) })
         put(mut out, ",\"title\":", d.see(c.title))
         put(mut out, ",\"sub\":", d.see(c.sub))
         put(mut out, ",\"art\":", d.see(c.art))
@@ -730,7 +730,6 @@ pub fn Doc.player(mut d: Doc, id: str, by: Client, quality: str) -> Player {
     out
 }
 fn Doc.cipher(d: Doc, f: u32) -> str { let c = d.get(f, "signatureCipher"); d.own(if c != 0 { c } else { d.get(f, "cipher") }) }
-pub fn text_of(b: [u8]) -> str { std.text.from_utf8_slice(b) ?? "" }
 
 /// What `yt-dlp -j` says, for what no other way brings.
 pub fn Doc.ytdlp(mut d: Doc, id: str) -> Option<(Stream, Item)> {
@@ -799,7 +798,7 @@ pub fn with_param(url: [u8], key: str, val: [u8]) -> str {
     let out = std.bytes.Bytes.with_capacity(url.len() + val.len() + 16)
     let from = url.len()
     let there = false
-    for sep in ["&$key=", "?$key="] {
+    for sep in [txt(["&", key, "="]), txt(["?", key, "="])] {
         let p = seek(url, sep)
         if p < url.len() { from = p + sep.len(); there = true; break }
     }

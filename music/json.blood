@@ -434,5 +434,9 @@ pub fn piece(b: [u8], mut at: u64, mark: u8) -> [u8] from { b } {
 @inline(never) pub fn put_bool(mut out: std.bytes.Bytes, before: [u8], yes: bool) { out.push_bytes(before); out.push_str(if yes { "true" } else { "false" }) }
 /// Several pieces, one behind the other.
 @inline(never) pub fn add(mut out: std.bytes.Bytes, all: [[u8]]) { for s in all { out.push_bytes(s) } }
+/// Several pieces as one text. Like "$a$b", which costs its size anew at every place.
+@inline(never) pub fn txt(all: [[u8]]) -> str { let out = std.bytes.Bytes.with_capacity(64); add(mut out, all); text_of(out.view_of()) }
+@inline(never) pub fn num(n: i64) -> str { let out = std.bytes.Bytes.new(); out.push_i64(n); line(move out) }
+@inline(never) pub fn text_of(b: [u8]) -> str { std.text.from_utf8_slice(b) ?? "" }
 /// What was written, as a line. It is made of whole texts, so it always is one.
 pub fn line(move out: std.bytes.Bytes) -> str { std.bytes.Bytes.into_str(move out) ?? "" }

@@ -227,7 +227,7 @@ fn Server.tell_queue(mut s: Server) needs { lane.C } {
 fn Server.tell(mut s: Server, conn: u64, words: str) needs { lane.C } { for c in mut s.port.conns { if c.id == conn { c.say(words, s.now); return } } }
 /// The answer to a question of the phone's, which it called `tag`.
 fn answer(tag: str) -> std.bytes.Bytes { let out = std.bytes.Bytes.with_capacity(4096); add(mut out, ["A ", tag, " "]); out }
-fn Server.sorry(mut s: Server, j: Job, why: str) needs { lane.C } { s.tell(j.conn, "A ${j.tag} {\"err\":\"$why\"}") }
+fn Server.sorry(mut s: Server, j: Job, why: str) needs { lane.C } { s.tell(j.conn, txt(["A ", j.tag, " {\"err\":\"", why, "\"}"])) }
 
 /// What the desktop sees.
 fn Server.publish(mut s: Server) needs { lane.C } {
@@ -287,9 +287,9 @@ fn a_quality(q: str) -> bool { q == "high" || q == "normal" || q == "low" }
 
 fn Server.load(mut s: Server) needs { lane.C } {
     if !s.testing {
-        let h = lane.slurp("${s.cache}/home.wire") ?? ""
+        let h = lane.slurp(txt([s.cache, "/home.wire"])) ?? ""
         if h.starts_with("H ") { s.home_line = h }
-        let l = lane.slurp("${s.cache}/playlists.wire") ?? ""
+        let l = lane.slurp(txt([s.cache, "/playlists.wire"])) ?? ""
         if l.starts_with("L ") { s.playlists_line = l }
     }
     if s.state_path.is_empty() { return }
@@ -320,33 +320,32 @@ fn is_file(path: str, least: i64) -> bool needs { lane.C } {
     let st = lane.Stat { w: [0; 18] }
     lane.C.stat(lane.z(path), mut st) == 0 && st.w[6] >= least
 }
-fn find_solver(home: str) -> str needs { lane.C, std.sys.Env } {
-    if std.sys.Env.var("MUSIC_SOLVER") is .Some(p) { return p }
-    for p in ["$home/.local/lib/apportd-music/solver.js", "$home/Projects/apportd/music/solver.js"] { if is_file(p, 0) { return p.clone() } }
+fn find_solver(home: str) -> str needs { lane.C } {
+    for p in [txt([home, "/.local/lib/apportd-music/solver.js"]), txt([home, "/Projects/apportd/music/solver.js"])] { if is_file(p, 0) { return p.clone() } }
     ""
 }
 /// Has it read YouTube's player.
 fn Server.use_script(mut s: Server, path: str) needs { lane.C } {
     s.script = path.clone()
     if s.solver == 0 || !s.solver_up || path.is_empty() { return }
-    s.kids.tell(s.solver, "{\"id\":1,\"player_file\":${lane.quoted(path)}}\n")
+    s.kids.tell(s.solver, txt(["{\"id\":1,\"player_file\":", lane.quoted(path), "}\n"]))
     ()
 }
 /// The player from last time will do until we know which one YouTube has now.
 fn Server.start_solver(mut s: Server) needs { lane.C, Net } {
-    let old = "${s.cache}/tv-player-e03ac44d.js"
+    let old = txt([s.cache, "/tv-player-e03ac44d.js"])
     if is_file(old, 100001) { s.use_script(old) }
-    s.web.ask(false, "$YOUTUBE/iframe_api", s.plain_head(), "", false, 10 * lane.SECOND, s.now, Job { ask: .Frame })
+    s.web.ask(false, txt([YOUTUBE, "/iframe_api"]), s.plain_head(), "", false, 10 * lane.SECOND, s.now, Job { ask: .Frame })
     ()
 }
-fn Server.plain_head(s: Server) -> str { "User-Agent: $REMIX_AGENT\r\n$GZIP" }
+fn Server.plain_head(s: Server) -> str { txt(["User-Agent: ", REMIX_AGENT, "\r\n", GZIP]) }
 
 fn in_list(t: str) -> str { if t.is_empty() { "" } else { lane.quoted(t) } }
 /// Has the address of a song made good. False when nobody can.
 fn Server.solve(mut s: Server, move st: Stream, play: bool) -> bool needs { lane.C } {
     if s.solver == 0 || !s.solver_ready { return false }
     s.puzzle += 1
-    let words = "{\"id\":${s.puzzle},\"sigs\":[${in_list(st.sig)}],\"ns\":[${in_list(st.n)}]}\n"
+    let words = txt(["{\"id\":", num(s.puzzle.to_i64()), ",\"sigs\":[", in_list(st.sig), "],\"ns\":[", in_list(st.n), "]}\n"])
     s.puzzles.push(Puzzle { n: s.puzzle, play, stream: st })
     s.kids.tell(s.solver, words)
 }
@@ -411,8 +410,8 @@ fn Server.find(mut s: Server, id: str, play: bool) needs { lane.C, Net } {
     if s.is_finding(id, play) { return }
     s.auth.refresh()
     if s.auth.in() && s.solver_ready && s.solver_sts > 0 {
-        let body = asking_with("{\"videoId\":", id, "", "", ",\"contentCheckOk\":true,\"racyCheckOk\":true,\"playbackContext\":{\"contentPlaybackContext\":{\"html5Preference\":\"HTML5_PREF_WANTS\",\"signatureTimestamp\":${s.solver_sts}}},")
-        s.web.ask(true, "$YTM/youtubei/v1/player?prettyPrint=false&alt=json", s.auth.head(), body.view_of(), false, 10 * lane.SECOND, s.now, Job { ask: .Remix, id: id.clone(), play })
+        let body = asking_with("{\"videoId\":", id, "", "", txt([",\"contentCheckOk\":true,\"racyCheckOk\":true,\"playbackContext\":{\"contentPlaybackContext\":{\"html5Preference\":\"HTML5_PREF_WANTS\",\"signatureTimestamp\":", num(s.solver_sts), "}},"]))
+        s.web.ask(true, txt([YTM, "/youtubei/v1/player?prettyPrint=false&alt=json"]), s.auth.head(), body.view_of(), false, 10 * lane.SECOND, s.now, Job { ask: .Remix, id: id.clone(), play })
         return
     }
     s.ask_direct(id, .Vision, play, false)
@@ -420,7 +419,7 @@ fn Server.find(mut s: Server, id: str, play: bool) needs { lane.C, Net } {
 /// Asks as something whose addresses are good as they are.
 fn Server.ask_direct(mut s: Server, id: str, by: Client, play: bool, again: bool) needs { lane.C, Net } {
     let (head, body) = player_asking(id, by, if by == .Vision { s.auth.visitor } else { "" })
-    s.web.ask(true, "$YOUTUBE/youtubei/v1/player?prettyPrint=false&alt=json", head, body, false, 10 * lane.SECOND, s.now, Job { ask: if by == .Vision { .Vision } else { .Ios }, id: id.clone(), play, again })
+    s.web.ask(true, txt([YOUTUBE, "/youtubei/v1/player?prettyPrint=false&alt=json"]), head, body, false, 10 * lane.SECOND, s.now, Job { ask: if by == .Vision { .Vision } else { .Ios }, id: id.clone(), play, again })
     ()
 }
 
@@ -457,10 +456,10 @@ fn Server.ask_ytdlp(mut s: Server, id: str, play: bool) needs { lane.C, Net } {
     if n >= (if play { 2 } else { 1 }) { return }
     s.auth.refresh()
     s.cookie_files += 1
-    let file = "/tmp/apportd-music-c-${lane.C.me()}-${s.cookie_files}.txt"
+    let file = txt(["/tmp/apportd-music-c-", num(lane.C.me().to_i64()), "-", num(s.cookie_files.to_i64()), ".txt"])
     let words: Vec<str> = ["yt-dlp", "--no-warnings", "--no-playlist", "-f", "bestaudio[acodec=opus]/bestaudio", "--extractor-args", "youtube:player_client=web_music;player_skip=webpage;skip=hls,dash", "-j"]
     if s.auth.in() && write_cookies(s.auth.cookie, file) { words.push("--cookies"); words.push(file.clone()) } else { file = "" }
-    words.push("https://www.youtube.com/watch?v=$id")
+    words.push(txt(["https://www.youtube.com/watch?v=", id]))
     if s.kids.run(words, KidJob { kid: .YtDlp, id: id.clone(), cookies: file.clone(), play }, false, true, s.now, 25 * lane.SECOND) == 0 { forget(file) }
 }
 fn forget(file: str) needs { Net } { if !file.is_empty() { Net.unlink(lane.z(file)); () } }
@@ -495,7 +494,7 @@ fn Server.load_song(mut s: Server, i: u64) needs { lane.C } {
     s.mpv.hold = true
     s.level(i)
     let url = if s.passer.all[i].stream.length > 0 && s.passer.fd >= 0 { s.passer.url(s.passer.all[i].stream.id) } else { s.passer.all[i].stream.url.clone() }
-    s.mpv.order("\"loadfile\",${lane.quoted(url)},\"replace\"")
+    s.mpv.order(txt(["\"loadfile\",", lane.quoted(url), ",\"replace\""]))
     s.mpv.pause(false)
     if s.seek_to > 0 { s.mpv.seek(s.seek_to); s.seek_to = -1 }
     s.mpv.hold = false
@@ -623,7 +622,7 @@ fn Server.seek(mut s: Server, ms: i64) needs { lane.C } {
 }
 fn Server.volume(mut s: Server, v: i64) needs { lane.C } {
     let to = std.num.clamp(v, 0, 90)
-    if !s.testing && s.controls != 0 { s.kids.tell(s.controls, "omace volume $to\n"); () }
+    if !s.testing && s.controls != 0 { s.kids.tell(s.controls, txt(["omace volume ", num(to), "\n"])); () }
     if to > 0 { s.vol_before = to }
     s.vol = to
     s.muted = to == 0
@@ -669,7 +668,7 @@ fn Server.ask_volume(mut s: Server) needs { lane.C } {
 // What we ask YouTube Music
 
 fn Server.ask(mut s: Server, what: str, body: std.bytes.Bytes, limit: i64, move job: Job) needs { lane.C, Net } {
-    s.web.ask(true, "$YTM/youtubei/v1/$what?prettyPrint=false", s.auth.head(), body.view_of(), false, limit * lane.SECOND, s.now, job)
+    s.web.ask(true, txt([YTM, "/youtubei/v1/", what, "?prettyPrint=false"]), s.auth.head(), body.view_of(), false, limit * lane.SECOND, s.now, job)
     ()
 }
 fn Server.browse(mut s: Server, id: str, params: str, move job: Job) needs { lane.C, Net } {
@@ -752,8 +751,8 @@ fn Server.count(mut s: Server) needs { lane.C, Net } {
     let .Some(i) = s.passer.find(s.queue[s.cur()].part(ID)) else { return }
     if s.passer.all[i].stream.tracking.is_empty() { return }
     s.counted = s.passer.all[i].stream.id.clone()
-    let url = "${s.passer.all[i].stream.tracking}&cpn=apportd012345678&ver=2&c=WEB_REMIX&cver=$REMIX_VERSION"
-    s.web.ask(false, url, "User-Agent: $REMIX_AGENT\r\nOrigin: $YTM\r\nReferer: $YTM/\r\nCookie: ${s.auth.cookie}\r\n", "", false, 6 * lane.SECOND, s.now, Job { ask: .Tell })
+    let url = txt([s.passer.all[i].stream.tracking, "&cpn=apportd012345678&ver=2&c=WEB_REMIX&cver=", REMIX_VERSION])
+    s.web.ask(false, url, txt(["User-Agent: ", REMIX_AGENT, "\r\nOrigin: ", YTM, "\r\nReferer: ", YTM, "/\r\nCookie: ", s.auth.cookie, "\r\n"]), "", false, 6 * lane.SECOND, s.now, Job { ask: .Tell })
     ()
 }
 
@@ -838,14 +837,14 @@ fn Server.on_answer(mut s: Server, move a: Answer<Job>) needs { lane.C, Net } {
             put(mut out, "{\"browseId\":", d.see(u.lyrics))
             out.push_str(",\"context\":{\"client\":{\"hl\":\"en\",\"clientName\":\"ANDROID_MUSIC\",\"clientVersion\":\"7.21.50\"}}}")
             let j = Job { ask: .Lyrics, ..job }
-            s.web.ask(true, "$YTM/youtubei/v1/browse?prettyPrint=false", "Content-Type: application/json\r\nUser-Agent: com.google.android.apps.youtube.music/7.21.50 (Linux; U; Android 14) gzip\r\nAccept-Encoding: gzip\r\n", out.view_of(), false, 8 * lane.SECOND, s.now, j)
+            s.web.ask(true, txt([YTM, "/youtubei/v1/browse?prettyPrint=false"]), "Content-Type: application/json\r\nUser-Agent: com.google.android.apps.youtube.music/7.21.50 (Linux; U; Android 14) gzip\r\nAccept-Encoding: gzip\r\n", out.view_of(), false, 8 * lane.SECOND, s.now, j)
             ()
         },
         .Lyrics => { let all: Vec<Line> = []; let timed = d.lyrics(mut all); if all.is_empty() { s.ask_lrclib(job) } else { s.tell_lyrics(job, d, timed, all) } },
         .Lrclib => { let all: Vec<Line> = []; let timed = d.lrclib(mut all); s.tell_lyrics(job, d, timed, all) },
         .CreatePlaylist => {
             let id = d.own(d.get(1, "playlistId"))
-            put(mut out, "{\"ok\":true,\"id\":", if id.starts_with("VL") { id } else { "VL$id" })
+            put(mut out, "{\"ok\":true,\"id\":", if id.starts_with("VL") { id } else { txt(["VL", id]) })
             out.push_byte('}')
             s.tell(job.conn, line(move out))
             s.ask_playlists()
@@ -853,15 +852,15 @@ fn Server.on_answer(mut s: Server, move a: Answer<Job>) needs { lane.C, Net } {
         _ => (),
     }
 }
-fn Server.keep_line(s: Server, name: str, words: str) needs { lane.C, Net } { if !s.testing { write_file("${s.cache}/$name", words, 0x1A4); () } }
+fn Server.keep_line(s: Server, name: str, words: str) needs { lane.C, Net } { if !s.testing { write_file(txt([s.cache, "/", name]), words, 0x1A4); () } }
 
 /// Which player YouTube has now: that one is fetched, unless it is here.
 fn Server.on_frame(mut s: Server, b: [u8]) needs { lane.C, Net } {
     let n = player_number(b)
     if n.is_empty() { return }
-    let file = "${s.cache}/tv-player-$n.js"
+    let file = txt([s.cache, "/tv-player-", n, ".js"])
     if !is_file(file, 100001) {
-        s.web.ask(false, "$YOUTUBE/s/player/$n/tv-player-ias.vflset/tv-player-ias.js", s.plain_head(), "", false, 15 * lane.SECOND, s.now, Job { ask: .Script, a: file })
+        s.web.ask(false, txt([YOUTUBE, "/s/player/", n, "/tv-player-ias.vflset/tv-player-ias.js"]), s.plain_head(), "", false, 15 * lane.SECOND, s.now, Job { ask: .Script, a: file })
         ()
     } else if file != s.script { s.use_script(file) }
 }
@@ -921,7 +920,7 @@ fn Server.on_kid(mut s: Server, at: u64, fd: i32, what: u32) needs { lane.C, Net
         .Address => {
             let n: u64 = 0
             let ip = text_of(trim(piece(out, mut n, '\n')))
-            if ok && lane.address("$ip:$PORT") is .Some(a) { s.port.doors.push(lane.Door { at: a, name: "$ip:$PORT" }) } else { s.find_at = s.now + 2 * lane.SECOND }
+            if ok && lane.address(txt([ip, ":", num(PORT.to_i64())])) is .Some(a) { s.port.doors.push(lane.Door { at: a, name: txt([ip, ":", num(PORT.to_i64())]) }) } else { s.find_at = s.now + 2 * lane.SECOND }
         },
         .Mpv => { s.mpv_kid = 0; s.mpv.close(); s.mpv_at = s.now + lane.SECOND },
         .Controls => { s.controls = 0; s.controls_at = s.now + 2 * lane.SECOND },
@@ -976,7 +975,7 @@ fn Server.on_request(mut s: Server, i: u64, req: str) needs { lane.C, Net } {
         let st = lane.Stat { w: [0; 18] }
         let fd = if lane.C.stat(lane.z(path), mut st) == 0 && st.w[6] > 0 { lane.C.open(lane.z(path), lane.READ, 0) } else { -1 }
         if fd < 0 {
-            if s.web.ask(false, url, "User-Agent: $REMIX_AGENT\r\n", "", false, 8 * lane.SECOND, s.now, Job { ask: .Art, conn: s.port.conns[i].id, a: path }) == 0 { s.port.conns[i].respond(none, s.now) }
+            if s.web.ask(false, url, txt(["User-Agent: ", REMIX_AGENT, "\r\n"]), "", false, 8 * lane.SECOND, s.now, Job { ask: .Art, conn: s.port.conns[i].id, a: path }) == 0 { s.port.conns[i].respond(none, s.now) }
             return
         }
         s.port.conns[i].file = fd
@@ -1064,12 +1063,12 @@ fn Server.act(mut s: Server, i: u64, words: str) needs { lane.C, Net } {
     else if what == b"Q_ADD" { if two { s.add(one, more) } }
     else if what == b"Q_DEL" { s.remove(a_number(rest, -1)) }
     else if what == b"Q_MOVE" { s.move_song(a_number(one, -1), a_number(more, -1)) }
-    else if what == b"RADIO" { if is_video_id(rest) { let id = text_of(rest); s.ask_next(id, "RDAMVM$id", "wAEB", 10, Job { ask: .Radio }) } }
+    else if what == b"RADIO" { if is_video_id(rest) { let id = text_of(rest); s.ask_next(id, txt(["RDAMVM", id]), "wAEB", 10, Job { ask: .Radio }) } }
     else if what == b"RADIO_PL" { if rest.len() != 0 { s.ask_next("", text_of(rest), "wAEB", 10, Job { ask: .Radio }) } }
     else if what == b"RADIO_CHIP" {
         if !two { return }
         let id = if s.any() { text_of(s.queue[s.cur()].part(ID)) } else { "" }
-        let list = if one.len() != 0 { text_of(one) } else if !id.is_empty() { "RDAMVM$id" } else { return }
+        let list = if one.len() != 0 { text_of(one) } else if !id.is_empty() { txt(["RDAMVM", id]) } else { return }
         s.ask_next(id, list, if more.len() != 0 { text_of(more) } else { "wAEB" }, 10, Job { ask: .RadioChip })
     }
     else if what == b"RATE" { if is_video_id(one) && two { s.rate(text_of(one), text_of(word(more).0)) } }
@@ -1113,7 +1112,7 @@ fn Server.act_two(mut s: Server, conn: u64, what: [u8], one: str, more: [u8]) ne
 }
 /// Changes one of the owner's playlists.
 fn Server.edit(mut s: Server, conn: u64, list: str, action: str, a: str, between: str, b: str, song: bool) needs { lane.C, Net } {
-    s.change("browse/edit_playlist", asking_with("{\"playlistId\":${lane.quoted(bare(list))},\"actions\":[$action", a, between, b, "}],"), Job { ask: .EditPlaylist, conn, play: song })
+    s.change("browse/edit_playlist", asking_with(txt(["{\"playlistId\":", lane.quoted(bare(list)), ",\"actions\":[", action]), a, between, b, "}],"), Job { ask: .EditPlaylist, conn, play: song })
 }
 
 /// What the phone says in one word.
@@ -1191,7 +1190,7 @@ fn Server.play_json(mut s: Server, b: [u8]) needs { lane.C, Net } {
     s.idx = 0
     s.tell_queue()
     s.play_at(0)
-    if d.get(1, "radio") == 0 || d.is_true(d.get(1, "radio")) { s.ask_next(id, "RDAMVM$id", "wAEB", 10, Job { ask: .Radio }) }
+    if d.get(1, "radio") == 0 || d.is_true(d.get(1, "radio")) { s.ask_next(id, txt(["RDAMVM", id]), "wAEB", 10, Job { ask: .Radio }) }
 }
 fn Server.play_shared(mut s: Server, conn: u64, b: [u8]) needs { lane.C, Net } {
     let id = shared_song(b)
@@ -1201,9 +1200,9 @@ fn Server.play_shared(mut s: Server, conn: u64, b: [u8]) needs { lane.C, Net } {
         s.idx = 0
         s.tell_queue()
         s.play_at(0)
-        s.ask_next(id, "RDAMVM$id", "wAEB", 10, Job { ask: .Shared, id: id.clone() })
+        s.ask_next(id, txt(["RDAMVM", id]), "wAEB", 10, Job { ask: .Shared, id: id.clone() })
     } else if !list.is_empty() {
-        let full = if list.starts_with("VL") { list } else { "VL$list" }
+        let full = if list.starts_with("VL") { list } else { txt(["VL", list]) }
         s.browse(full, "", Job { ask: .Page, conn, tag: "share", a: full.clone() })
     } else { s.tell(conn, "E Could not find a YouTube song in that link") }
 }
@@ -1377,38 +1376,39 @@ fn Server.tend(mut s: Server) -> i64 needs { lane.C, Net } {
     next
 }
 
-fn setting(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+fn is_set(env: str, name: str, to: str) -> bool { (lane.value_of(env, name) ?? "") == to }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, lane.C, Net } {
+    provide { lane.C, Net } {
         lane.stay_in_memory()
         lean_heap()
-        let home = std.sys.Env.var("HOME") ?? "/home/acephos"
-        let run = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
-        let testing = setting("MUSIC_TEST") == "1"
+        let env = lane.surroundings()
+        let home = lane.value_of(env, "HOME") ?? "/home/acephos"
+        let run = lane.value_of(env, "XDG_RUNTIME_DIR") ?? "/tmp"
+        let testing = is_set(env, "MUSIC_TEST", "1")
         let ep = lane.C.epoll(0x80000)
         let now = lane.us()
         let s = Server {
-            now, ep, testing, cache: "$home/.cache/apportd-music"
-            state_path: std.sys.Env.var("MUSIC_STATE") ?? (if testing { "" } else { "$home/.config/apportd-music/state.json" })
+            now, ep, testing, cache: txt([home, "/.cache/apportd-music"])
+            state_path: lane.value_of(env, "MUSIC_STATE") ?? (if testing { "" } else { txt([home, "/.config/apportd-music/state.json"]) })
             port: lane.Port { ep, name: "apportd-music" }
-            kids: lane.Kids { ep, env: [std.text.from_utf8_lossy(e) for e in std.os.environ_bytes()] }
+            kids: lane.Kids { ep, environ: env.clone() }
             web: Web.new<Job>(ep)
-            auth: Auth.load(home)
+            auth: Auth.load(env, home)
             passer: Passer.start(ep, now)
-            mpv: Mpv { ep, path: std.sys.Env.var("MUSIC_SOCK") ?? "$run/apportd-music-mpv-${lane.C.me()}.sock", silent: testing || setting("MUSIC_AUDIO") == "null" }
-            mpris: Mpris { ep, on: !testing && setting("MUSIC_NO_MPRIS") != "1", path: "${std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/run/user/1000"}/bus" }
-            solver_path: if testing && setting("MUSIC_SOLVER").is_empty() { "" } else { find_solver(home) }
+            mpv: Mpv { ep, path: lane.value_of(env, "MUSIC_SOCK") ?? txt([run, "/apportd-music-mpv-", num(lane.C.me().to_i64()), ".sock"]), silent: testing || is_set(env, "MUSIC_AUDIO", "null") }
+            mpris: Mpris { ep, on: !testing && !is_set(env, "MUSIC_NO_MPRIS", "1"), path: txt([lane.value_of(env, "XDG_RUNTIME_DIR") ?? "/run/user/1000", "/bus"]) }
+            solver_path: lane.value_of(env, "MUSIC_SOLVER") ?? (if testing { "" } else { find_solver(home) })
             random: now.to_u64() ^ 0xA5A55A5AF0F00F0F
             warm_at: now + 50 * lane.MS
             home
         }
         s.load()
-        if std.sys.Env.var("MUSIC_BIND") is .Some(bind) {
+        if lane.value_of(env, "MUSIC_BIND") is .Some(bind) {
             let .Some(at) = lane.address(bind) else { lane.log("MUSIC_BIND is no address"); return 1 }
             s.port.doors.push(lane.Door { at, name: bind })
             s.find_at = lane.NEVER
-        } else { s.port.doors.push(lane.Door { at: lane.Address { port: net_port(PORT), ip: 0x0100007F }, name: "127.0.0.1:$PORT" }) }
+        } else { s.port.doors.push(lane.Door { at: lane.Address { port: net_port(PORT), ip: 0x0100007F }, name: txt(["127.0.0.1:", num(PORT.to_i64())]) }) }
 
         let on = lane.Events { at: [lane.Event {}; 64] }
         while true {

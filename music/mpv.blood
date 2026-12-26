@@ -28,7 +28,7 @@ pub struct Mpv {
 pub fn Mpv.words(m: Mpv) -> Vec<str> {
     [
         "mpv", "--idle=yes", "--no-video", "--audio-display=no", "--gapless-audio=yes", "--cache=yes", "--demuxer-max-bytes=16MiB"
-        "--demuxer-max-back-bytes=4MiB", "--terminal=no", "--no-config", "--ytdl=no", "--input-ipc-server=${m.path}"
+        "--demuxer-max-back-bytes=4MiB", "--terminal=no", "--no-config", "--ytdl=no", txt(["--input-ipc-server=", m.path])
         if m.silent { "--ao=null" } else { "--pipewire-buffer=45" }
     ]
 }
@@ -82,19 +82,19 @@ pub fn Mpv.flush(mut m: Mpv) needs { lane.C } {
     ()
 }
 
-pub fn Mpv.order(mut m: Mpv, words: str) needs { lane.C } { m.say("{\"command\":[$words]}\n"); if !m.hold { m.flush() } }
+pub fn Mpv.order(mut m: Mpv, words: str) needs { lane.C } { m.say(txt(["{\"command\":[", words, "]}\n"])); if !m.hold { m.flush() } }
 pub fn Mpv.pause(mut m: Mpv, on: bool) needs { lane.C } { m.order(if on { "\"set_property\",\"pause\",true" } else { "\"set_property\",\"pause\",false" }) }
 pub fn Mpv.stop(mut m: Mpv) needs { lane.C } { m.order("\"stop\"") }
 pub fn Mpv.clear(mut m: Mpv) needs { lane.C } { m.order("\"playlist-clear\"") }
-pub fn Mpv.append(mut m: Mpv, url: str) needs { lane.C } { m.order("\"loadfile\",${lane.quoted(url)},\"append\"") }
+pub fn Mpv.append(mut m: Mpv, url: str) needs { lane.C } { m.order(txt(["\"loadfile\",", lane.quoted(url), ",\"append\""])) }
 /// Louder or softer by so many tenths of a dB.
 pub fn Mpv.gain(mut m: Mpv, tenths: i64) needs { lane.C } {
     if tenths == 0 { m.order("\"set_property\",\"af\",\"\""); return }
     let t = std.num.clamp(tenths, -140, 60)
-    m.order("\"set_property\",\"af\",\"lavfi=[volume=${if t < 0 { "-" } else { "" }}${t.abs() / 10}.${t.abs() % 10}dB]\"")
+    m.order(txt(["\"set_property\",\"af\",\"lavfi=[volume=", if t < 0 { "-" } else { "" }, num(t.abs() / 10), ".", num(t.abs() % 10), "dB]\""]))
 }
-pub fn Mpv.seek(mut m: Mpv, ms: i64) needs { lane.C } { m.order("\"seek\",${seconds(ms)},\"absolute\"") }
-fn seconds(ms: i64) -> str { let r = std.num.max(ms % 1000, 0); "${ms / 1000}.${r / 100}${r / 10 % 10}${r % 10}" }
+pub fn Mpv.seek(mut m: Mpv, ms: i64) needs { lane.C } { m.order(txt(["\"seek\",", seconds(ms), ",\"absolute\""])) }
+fn seconds(ms: i64) -> str { let r = std.num.max(ms % 1000, 0); txt([num(ms / 1000), ".", num(r / 100), num(r / 10 % 10), num(r % 10)]) }
 
 /// Something happens at its socket: whether that was ours. `next` gives what it said.
 pub fn Mpv.on(mut m: Mpv, fd: i32, what: u32, mut room: Vec<u8>) -> bool needs { lane.C } {

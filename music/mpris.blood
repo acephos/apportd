@@ -76,7 +76,7 @@ fn Now.about(n: Now, mut b: std.bytes.Bytes) {
         b_str(mut b, "xesam:artist")
         if n.artist.is_empty() { v_strs(mut b, []) } else { v_strs(mut b, [n.artist]) }
         e_str(mut b, "xesam:album", "s", n.album)
-        e_str(mut b, "xesam:url", "s", "https://music.youtube.com/watch?v=${n.id}")
+        e_str(mut b, "xesam:url", "s", txt(["https://music.youtube.com/watch?v=", n.id]))
         if !n.art.is_empty() { e_str(mut b, "mpris:artUrl", "s", n.art) }
         if n.dur_us > 0 { even(mut b, 8); b_str(mut b, "mpris:length"); b_kind(mut b, "x"); b_u64(mut b, n.dur_us.to_u64()) }
     }

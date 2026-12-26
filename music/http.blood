@@ -351,7 +351,7 @@ pub fn Web.done<J>(mut w: Web<J>, now: i64) -> Option<Answer<J>> needs { lane.C,
             w.idle.push(Idle { host: r.url.host.clone(), port: r.url.port, tls: r.url.tls, fd: r.fd, ssl: r.ssl, since: now })
         } else { hang_up(w.ep, r.fd, r.ssl) }
         if ok && r.hops > 0 && !r.to.is_empty() && (r.status == 301 || r.status == 302 || r.status == 303 || r.status == 307 || r.status == 308) {
-            let to = if starts(r.to, "http") { r.to.clone() } else { "${if r.url.tls { "https" } else { "http" }}://${r.url.host}${r.to}" }
+            let to = if starts(r.to, "http") { r.to.clone() } else { txt([if r.url.tls { "https" } else { "http" }, "://", r.url.host, r.to]) }
             if read_url(to) is .Some(u) {
                 let post = r.status != 303 && starts(r.out.view_of(), "POST")
                 // Its own headers stand between the Host line and the one about the connection.
