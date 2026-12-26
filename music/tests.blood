@@ -123,3 +123,20 @@ test "json is read as strictly as it is written" {
     assert d.own(d.get(two, "c")) == "dé\n"
     assert d.next(l, two) == 0
 }
+
+test "json texts of every length, whatever stands where" {
+    let b: [u8; 70] = ['x'; 70]
+    for n in 0..70u64 {
+        for at in 0..n {
+            for c in [34u8, 92, 9, 120] {
+                b[at] = c
+                let out = std.bytes.Bytes.new()
+                quote(mut out, b[0..n])
+                assert out.len() == n + 2 + (if c == 120 { 0u64 } else if c == 9 { 5 } else { 1 })
+                let want = std.text.from_utf8_slice(b[0..n]) ?? ""
+                let d = Doc.new(move out)
+                assert d.own(1) == want
+            }
+        }
+    }
+}

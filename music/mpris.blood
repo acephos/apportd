@@ -46,7 +46,7 @@ pub struct Mpris {
 
 // How D-Bus writes things
 
-fn even(mut b: std.bytes.Bytes, to: u64) { while b.len() % to != 0 { b.push_byte(0) } }
+@inline(never) fn even(mut b: std.bytes.Bytes, to: u64) { let n = next_even(b.len(), to) - b.len(); if n != 0 { b.push_bytes(b"\0\0\0\0\0\0\0"[0..n]) } }
 @inline(never) fn b_u32(mut b: std.bytes.Bytes, n: u32) { even(mut b, 4); b.push_u32_le(n) }
 @inline(never) fn b_u64(mut b: std.bytes.Bytes, n: u64) { even(mut b, 8); b.push_u64_le(n) }
 @inline(never) fn b_str(mut b: std.bytes.Bytes, s: [u8]) { b_u32(mut b, s.len().to_u32()); b.push_bytes(s); b.push_byte(0) }

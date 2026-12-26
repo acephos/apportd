@@ -581,10 +581,12 @@ fn Server.play(mut s: Server) needs { lane.C, Net } {
     s.pos_at = unix_ms()
     s.told_pos = s.pos_ms
     s.err = ""
+    s.dirty()
+    if ready is .Some(i) { s.passer.warm(mut s.web, i, s.now); s.start(i, false); return }
     s.mpris.jumped(s.pos_ms * 1000)
     s.tell_state()
-    s.dirty()
-    if ready is .Some(i) { s.passer.warm(mut s.web, i, s.now); s.start(i, false) } else { s.find(id, true); s.preload() }
+    s.find(id, true)
+    s.preload()
 }
 fn Server.play_at(mut s: Server, i: i64) needs { lane.C, Net } { s.idx = i; s.seek_to = -1; s.play() }
 

@@ -387,17 +387,27 @@ pub fn piece(b: [u8], mut at: u64, mark: u8) -> [u8] from { b } {
 // Writing
 
 /// `b` as JSON.
-pub fn quote(mut out: std.bytes.Bytes, b: [u8]) {
+@overflow(wrap) pub fn quote(mut out: std.bytes.Bytes, b: [u8]) { // every sum is a place in `b`
     out.push_byte('"')
     let from: u64 = 0
     let i: u64 = 0
     while i < b.len() {
-        // Most of it stands as it is: 32 bytes are looked at together.
-        if i + 32 <= b.len() {
-            let v = std.simd.u8x32.load(b, i)
+        // Most of it stands as it is: 32 or 16 bytes are looked at together, the last ones once more with those before.
+        if b.len() >= 32 {
+            let at = std.num.min(i, b.len() - 32)
+            let v = std.simd.u8x32.load(b, at)
             let m = (v == std.simd.u8x32.splat('"')).bitmask() | (v == std.simd.u8x32.splat('\\')).bitmask()
                 | (std.simd.u8x32.max(v, std.simd.u8x32.splat(31)) == std.simd.u8x32.splat(31)).bitmask()
-            if m == 0 { i += 32; continue }
+            m = m >> (i - at).to_u32()
+            if m == 0 { i = at + 32; continue }
+            i += m.trailing_zeros().to_u64()
+        } else if b.len() >= 16 {
+            let at = std.num.min(i, b.len() - 16)
+            let v = std.simd.u8x16.load(b, at)
+            let m = (v == std.simd.u8x16.splat('"')).bitmask() | (v == std.simd.u8x16.splat('\\')).bitmask()
+                | (std.simd.u8x16.max(v, std.simd.u8x16.splat(31)) == std.simd.u8x16.splat(31)).bitmask()
+            m = m >> (i - at).to_u32()
+            if m == 0 { i = at + 16; continue }
             i += m.trailing_zeros().to_u64()
         }
         let c = b[i]

@@ -45,6 +45,7 @@ pub fn new_tls() -> u64 needs { Net } {
     Net.ctx_verify(ctx, 1, 0) // SSL_VERIFY_PEER
     // SSL_CTRL_MODE: PARTIAL_WRITE | MOVING_WRITE_BUFFER | RELEASE_BUFFERS
     Net.ctx_ctrl(ctx, 33, 0x13, 0)
+    Net.ctx_ctrl(ctx, 41, 1, 0) // SSL_CTRL_SET_READ_AHEAD: a record in one call, not its five first bytes on their own
     ctx
 }
 
@@ -98,9 +99,9 @@ pub fn make_dirs(path: str) needs { Net } {
 
 /// Puts a new file in the place of the one at `path`, whole or not at all. The folder is made when it is missing.
 pub fn write_file(path: str, data: [u8], mode: u32) -> bool needs { lane.C, Net } {
-    make_dirs(folder(path))
     let beside = lane.z("$path.tmp.${lane.C.me()}")
     let fd = lane.C.open(beside, 0x80241, mode) // O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC
+    if fd < 0 { make_dirs(folder(path)); fd = lane.C.open(beside, 0x80241, mode) }
     if fd < 0 { return false }
     Net.chmod(beside, mode)
     let at: u64 = 0
