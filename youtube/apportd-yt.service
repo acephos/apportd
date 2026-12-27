@@ -5,7 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/home/acephos/.local/bin/apportd-yt
+ExecStart=%h/.local/bin/apportd-yt
 Restart=always
 RestartSec=2
 CPUWeight=1000
